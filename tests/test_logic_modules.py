@@ -918,6 +918,112 @@ class TestSonosAdmin(unittest.TestCase):
             }
         self.assertEqual(self.mod.resolve_host("RINCON_AABBCC112233"), "10.0.0.99")
 
+    def test_resolve_host_prefers_uuid_match_over_name_match(self):
+        """IP-swap defense: when the Host input is a UUID and another
+        record happens to carry that string as its *name*, the UUID
+        match must still win. Otherwise a stale/leftover record could
+        hijack the resolution."""
+        with self.mod._registry_lock:
+            # Record A: name happens to equal the UUID string (unusual
+            # but possible if someone typed a UUID into a custom name).
+            self.mod._players["a"] = {
+                "id": "a", "name": "RINCON_AABBCC112233", "zoneName": "",
+                "ip": "10.0.0.11", "mac": "", "uuid": "",
+                "model": "", "source": "manual",
+            }
+            # Record B: the real device with that UUID, at its real IP.
+            self.mod._players["b"] = {
+                "id": "b", "name": "Bedroom", "zoneName": "Bedroom",
+                "ip": "10.0.0.22", "mac": "", "uuid": "RINCON_AABBCC112233",
+                "model": "PLAY:1", "source": "ssdp",
+            }
+        self.assertEqual(
+            self.mod.resolve_host("RINCON_AABBCC112233"), "10.0.0.22")
+
+    def test_scan_and_merge_updates_by_uuid_not_by_ip(self):
+        """IP-swap defense: when SSDP returns a device at a new IP
+        that matches an existing record's UUID, update that record's
+        IP — don't walk the registry looking for an IP match. Otherwise
+        a DHCP renumber where speaker A gets speaker B's old IP would
+        cause B's record (still at the old IP) to be rewritten with
+        A's data."""
+        with self.mod._registry_lock:
+            self.mod._players["a"] = {
+                "id": "a", "name": "A", "zoneName": "Kitchen",
+                "ip": "10.0.0.50", "mac": "", "uuid": "RINCON_AAAA",
+                "model": "PLAY:1", "source": "ssdp", "lastSeen": 0,
+            }
+            self.mod._players["b"] = {
+                "id": "b", "name": "B", "zoneName": "Office",
+                "ip": "10.0.0.60", "mac": "", "uuid": "RINCON_BBBB",
+                "model": "PLAY:1", "source": "ssdp", "lastSeen": 0,
+            }
+        # DHCP rotates: speaker B now answers at 10.0.0.50 (A's old
+        # IP). Only one scan hit arrives — for B at its new IP.
+        fake_hit = {
+            "ip": "10.0.0.50",
+            "uuid": "RINCON_BBBB",
+            "zoneName": "Office",
+            "model": "PLAY:1",
+        }
+        orig_scan = self.mod._ssdp_scan
+        orig_arp = self.mod._read_arp_table
+        orig_mac = self.mod._resolve_mac_for_ip
+        self.mod._ssdp_scan = lambda timeout_sec=4: [fake_hit]
+        self.mod._read_arp_table = lambda: {}
+        self.mod._resolve_mac_for_ip = lambda ip: ""
+        try:
+            self.mod.scan_and_merge(timeout_sec=0)
+        finally:
+            self.mod._ssdp_scan = orig_scan
+            self.mod._read_arp_table = orig_arp
+            self.mod._resolve_mac_for_ip = orig_mac
+        # B's record moved to the new IP…
+        self.assertEqual(self.mod._players["b"]["ip"], "10.0.0.50")
+        self.assertEqual(self.mod._players["b"]["uuid"], "RINCON_BBBB")
+        # …and A was NOT touched. This is the critical assertion: a
+        # pre-fix scan_and_merge would have overwritten A's record
+        # because its ip==10.0.0.50 matched the incoming scan.
+        self.assertEqual(self.mod._players["a"]["uuid"], "RINCON_AAAA")
+        self.assertEqual(self.mod._players["a"]["zoneName"], "Kitchen")
+        self.assertEqual(self.mod._players["a"]["ip"], "10.0.0.50")
+
+    def test_scan_and_merge_fills_identity_on_incomplete_record(self):
+        """The narrow IP-fallback remains: a manually-added record
+        that carries ONLY an IP (no UUID, no MAC) gets its identity
+        populated by the SSDP hit at that same IP, so hand-added
+        rows are discoverable and integrated rather than duplicated."""
+        with self.mod._registry_lock:
+            self.mod._players["manual"] = {
+                "id": "manual", "name": "", "zoneName": "",
+                "ip": "10.0.0.77", "mac": "", "uuid": "",
+                "model": "", "source": "manual", "lastSeen": 0,
+            }
+        fake_hit = {
+            "ip": "10.0.0.77",
+            "uuid": "RINCON_NEWFOUND",
+            "zoneName": "Guest Room",
+            "model": "PLAY:3",
+        }
+        orig_scan = self.mod._ssdp_scan
+        orig_arp = self.mod._read_arp_table
+        orig_mac = self.mod._resolve_mac_for_ip
+        self.mod._ssdp_scan = lambda timeout_sec=4: [fake_hit]
+        self.mod._read_arp_table = lambda: {"10.0.0.77": "00:0e:58:aa:bb:cc"}
+        self.mod._resolve_mac_for_ip = lambda ip: ""
+        try:
+            self.mod.scan_and_merge(timeout_sec=0)
+        finally:
+            self.mod._ssdp_scan = orig_scan
+            self.mod._read_arp_table = orig_arp
+            self.mod._resolve_mac_for_ip = orig_mac
+        rec = self.mod._players["manual"]
+        self.assertEqual(rec["uuid"], "RINCON_NEWFOUND")
+        self.assertEqual(rec["mac"], "00:0e:58:aa:bb:cc")
+        self.assertEqual(rec["zoneName"], "Guest Room")
+        # No duplicate created.
+        self.assertEqual(len(self.mod._players), 1)
+
     def test_player_record_carries_zone_name(self):
         """SSDP-discovered and manually-added records must carry zoneName
         so the Admin UI can display it."""
@@ -2919,6 +3025,80 @@ class TestPlayerHostResolution(unittest.TestCase):
 
     def test_unresolvable_returns_empty(self):
         self.assertEqual(self.player.resolve_host_spec("nope"), "")
+
+    def test_verify_host_identity_detects_mismatch(self):
+        """IP-swap defense: when the IP resolved from the admin
+        registry answers /xml/device_description.xml with a UDN that
+        differs from the UUID this block is bound to, _tick_work must
+        clear self._host and write HOST_IDENTITY_MISMATCH rather than
+        proceed to control whatever different speaker took that IP."""
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._host_spec = "RINCON_AAAA"
+        lm._host = "10.0.0.50"
+        # No admin record present → verify compares against the spec.
+        lm._fetch_device_xml = lambda: (
+            "<root><device><UDN>uuid:RINCON_BBBB</UDN></device></root>"
+        )
+        self.assertFalse(lm._verify_host_identity())
+
+    def test_verify_host_identity_confirms_match(self):
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._host_spec = "RINCON_AAAA"
+        lm._host = "10.0.0.50"
+        lm._fetch_device_xml = lambda: (
+            "<root><device><UDN>uuid:RINCON_AAAA</UDN></device></root>"
+        )
+        self.assertTrue(lm._verify_host_identity())
+
+    def test_verify_host_identity_trusts_when_nothing_to_compare(self):
+        """If no stable identity is known (admin has no record for
+        this spec, no cached UUID, spec isn't a RINCON_* literal),
+        the check must return True — otherwise a plain hand-added
+        name-based config would be falsely rejected every tick."""
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._host_spec = "kitchen"
+        lm._host = "10.0.0.50"
+        lm._fetch_device_xml = lambda: (
+            "<root><device><UDN>uuid:RINCON_BBBB</UDN></device></root>"
+        )
+        self.assertTrue(lm._verify_host_identity())
+
+    def test_verify_host_identity_tolerates_network_failure(self):
+        """A transient XML fetch failure must NOT fire a false
+        mismatch — the speaker could just be briefly unreachable."""
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._host_spec = "RINCON_AAAA"
+        lm._host = "10.0.0.50"
+        lm._fetch_device_xml = lambda: ""
+        self.assertTrue(lm._verify_host_identity())
+
+    def test_verify_host_identity_prefers_admin_record_uuid(self):
+        """When admin has a UUID for this spec (e.g. spec is a MAC or
+        name), verification compares against the admin record's UUID,
+        not against the spec string itself."""
+        with self.admin._registry_lock:
+            self.admin._players["x"] = {
+                "id": "x", "name": "kitchen", "zoneName": "Kitchen",
+                "ip": "10.0.0.50", "mac": "", "uuid": "RINCON_AAAA",
+                "model": "", "source": "ssdp",
+            }
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._host_spec = "kitchen"
+        lm._host = "10.0.0.50"
+        lm._fetch_device_xml = lambda: (
+            "<root><device><UDN>uuid:RINCON_WRONG</UDN></device></root>"
+        )
+        self.assertFalse(lm._verify_host_identity())
 
 
 # ---------------------------------------------------------------------------

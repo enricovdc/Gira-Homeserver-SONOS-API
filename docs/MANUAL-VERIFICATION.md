@@ -301,6 +301,16 @@ LBS 22002 onto the canvas.
 - [ ] DHCP renumber: change a player's IP (or wait for a lease
       renewal). `Host` set to a UUID/MAC keeps working — the registry
       re-resolves on every Tick.
+- [ ] IP-swap safety: with two players A and B on DHCP, force a
+      renumber where B takes A's old IP (reserve A's new lease in
+      the router, unplug A, wait, plug A back in). Within one SSDP
+      cycle both Player blocks still control their own speaker — A's
+      block follows A to its new IP, B's block stays with B at its
+      new IP. If the mismatch catches mid-cycle, the affected
+      Player's `Last error` reads `HOST_IDENTITY_MISMATCH` and
+      `Online` drops to 0 for one Tick, then recovers once the Admin
+      registry's next scan completes. `Host` set to a UUID gives the
+      cleanest recovery.
 
 ## Firmware compatibility
 

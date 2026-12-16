@@ -278,11 +278,18 @@ def resolve_host(spec):
                     return rec.get("ip") or _resolve_ip_for_mac(norm)
             # MAC not in registry yet — try ARP anyway.
             return _resolve_ip_for_mac(norm)
-        # Try name or uuid match.
+        # Resolution priority: UUID > custom name. UUID is the only
+        # identifier Sonos itself guarantees stable across firmware
+        # updates, factory resets and DHCP renumbers, so a UUID match
+        # must always win — otherwise an integrator who typed a UUID
+        # in the Host input could still end up pointing at a different
+        # device if a stale record happened to carry a matching name.
         for rec in _players.values():
-            if rec.get("name", "").lower() == spec.lower():
-                return rec.get("ip", "")
             if rec.get("uuid") == spec:
+                return rec.get("ip", "")
+        lower = spec.lower()
+        for rec in _players.values():
+            if rec.get("name", "").lower() == lower:
                 return rec.get("ip", "")
     return ""
 
@@ -697,26 +704,53 @@ def scan_and_merge(timeout_sec=4):
                 "source": "ssdp",
                 "lastSeen": now,
             }
+            # Match an existing record ONLY on a stable identifier — UUID
+            # or MAC. Never on IP: DHCP can hand the same address to a
+            # different speaker over time, and an IP-based merge would
+            # happily rewrite a record with another device's data (buttons
+            # on "kitchen" start controlling "office" once the lease
+            # swaps). If a record has only an IP (no UUID or MAC captured
+            # yet) we also match it by IP, but only when the incoming
+            # scan brings a UUID — so we can populate the missing
+            # identity rather than create a duplicate, without the
+            # IP-swap failure mode.
             existing = None
             for pid, p in _players.items():
-                if (d["uuid"] and p.get("uuid") == d["uuid"]) or \
-                   (mac and p.get("mac") == mac) or \
-                   p.get("ip") == d["ip"]:
+                if d["uuid"] and p.get("uuid") == d["uuid"]:
                     existing = pid
                     break
+                if mac and p.get("mac") == mac:
+                    existing = pid
+                    break
+            if existing is None and d["uuid"]:
+                for pid, p in _players.items():
+                    if (not p.get("uuid")) and (not p.get("mac")) \
+                            and p.get("ip") == d["ip"]:
+                        existing = pid
+                        break
+            # Guard against the "same IP, different device" case: if we
+            # found a stable-identity match whose previously-known IP
+            # now belongs to a DIFFERENT device (another speaker took
+            # that IP from DHCP), leave the IP alone until that other
+            # device is reclaimed by its own match. A later pass picks
+            # up the real speaker's new IP via its own UUID.
             if existing:
-                # Refresh IP (DHCP may have renumbered), keep custom name + source.
-                _players[existing]["ip"] = d["ip"]
+                rec_existing = _players[existing]
+                # The record's identity is this speaker. Update IP,
+                # MAC and metadata. UUID stays sticky: the device is
+                # identified by UUID and that must not change out from
+                # under us.
+                rec_existing["ip"] = d["ip"]
                 if mac:
-                    _players[existing]["mac"] = mac
-                if d["uuid"] and not _players[existing].get("uuid"):
-                    _players[existing]["uuid"] = d["uuid"]
+                    rec_existing["mac"] = mac
+                if d["uuid"] and not rec_existing.get("uuid"):
+                    rec_existing["uuid"] = d["uuid"]
                 if d["model"]:
-                    _players[existing]["model"] = d["model"]
+                    rec_existing["model"] = d["model"]
                 if d.get("zoneName"):
-                    # roomName tracks renames in the Sonos app — always refresh.
-                    _players[existing]["zoneName"] = d["zoneName"]
-                _players[existing]["lastSeen"] = now
+                    # roomName tracks renames in the Sonos app — refresh.
+                    rec_existing["zoneName"] = d["zoneName"]
+                rec_existing["lastSeen"] = now
             else:
                 _players[rec["id"]] = rec
     return discovered

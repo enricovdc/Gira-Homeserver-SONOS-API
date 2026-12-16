@@ -42,6 +42,14 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
 - **DHCP-resilient player references.** When Admin is present, LBS
   22000's `Host` input accepts UUID / MAC / name / IP. UUID is
   preferred — stable across firmware updates and DHCP renumbering.
+  Defense in depth against IP-swap confusion: the Admin SSDP merger
+  matches records by UUID/MAC only (never by IP alone, so a lease
+  rotation cannot cause one speaker's data to overwrite another's),
+  the `resolve_host` lookup prefers UUID over name, and every Player
+  block re-verifies its speaker's `<UDN>` against the expected UUID
+  whenever the resolved IP changes under it — a mismatch writes
+  `HOST_IDENTITY_MISMATCH` to `Last error` and takes the player
+  offline rather than silently controlling the wrong room.
 - **Group presets.** Predefine master + members in the Admin UI;
   trigger `GroupPreset` on any Player block to form the group.
   `Ungroup` breaks the player out again.
@@ -164,7 +172,7 @@ on a machine that has the SDK.
 python3 tests/test_logic_modules.py
 ```
 
-148 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
+161 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
 URI normalisation, play-mode composition, transport-actions parsing,
 iso-8859-15 encoding), the
 `LogicModule` IO contract (string outputs are bytes, numeric outputs

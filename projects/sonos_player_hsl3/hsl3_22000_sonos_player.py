@@ -917,6 +917,13 @@ class LogicModule:
         # every button as unavailable rather than incorrectly allowing them.
         self._last_allowed = dict(_DEFAULT_ALLOWED)
         self._uuid = ""           # Sonos RINCON UUID — needed to build queue URI
+        # Identity verification state. self._last_verified_host holds
+        # the IP that we last confirmed (via device_description.xml's
+        # <UDN>) actually belongs to the player this instance is bound
+        # to. _tick_work re-verifies whenever self._host changes under
+        # it so a DHCP IP-swap can't cause the block to start acting on
+        # a different speaker. See _verify_host_identity.
+        self._last_verified_host = ""
         # Preset-dispatch generation counter. on_calc bumps it for
         # each new preset request (StartRadio / StartRadioName /
         # PresetNextPrev); the worker captures the value at dispatch
@@ -1938,15 +1945,70 @@ class LogicModule:
                 self._uuid = m.group(1)
         return self._uuid
 
+    def _verify_host_identity(self):
+        """Confirm the resolved IP (self._host) still belongs to the
+        speaker this instance is bound to.
+
+        Returns True when the identity is confirmed OR when there is
+        nothing to compare against (no cached UUID anywhere, so we
+        can't tell); returns False only on a POSITIVE mismatch — the
+        device at self._host answered /xml/device_description.xml
+        with a UDN that doesn't match the UUID we expect for
+        self._host_spec. That means DHCP has given this IP to a
+        different Sonos speaker; the caller clears self._host so the
+        next tick re-resolves via the admin registry (which matches
+        by UUID/MAC, not IP) instead of silently controlling the
+        wrong room.
+        """
+        expected = ""
+        rec = _admin_player_record(self._host_spec)
+        if rec and rec.get("uuid"):
+            expected = rec["uuid"]
+        elif self._uuid:
+            expected = self._uuid
+        elif self._host_spec and self._host_spec.upper().startswith("RINCON_"):
+            expected = self._host_spec
+        if not expected:
+            return True  # Nothing to compare against — trust the resolver.
+        xml = self._fetch_device_xml()
+        if not xml:
+            # Transient network failure — don't falsely accuse. The
+            # tick retries next time; a persistently unreachable
+            # speaker is caught by the status poll that follows.
+            return True
+        m = re.search(r"<UDN>uuid:([A-Za-z0-9_-]+)</UDN>", xml)
+        if not m:
+            return True  # Non-Sonos reply or truncated — don't guess.
+        return m.group(1) == expected
+
     def _tick_work(self):
         # Re-resolve the host on each tick so DHCP renumbering is picked up
         # automatically when the admin registry refreshes.
         if self._host_spec:
             resolved = resolve_host_spec(self._host_spec)
-            if resolved:
+            if resolved and resolved != self._host:
+                # Resolver handed us a different IP than last tick.
+                # Treat the new IP as unverified until the UDN check
+                # below confirms it.
+                self._host = resolved
+                self._last_verified_host = ""
+            elif resolved:
                 self._host = resolved
         if not self._host:
             return
+
+        # Identity gate. We only pay for device_description.xml when
+        # the IP has actually changed since the last confirmed check,
+        # so steady-state cost is zero. A positive mismatch takes the
+        # player offline this tick; next tick re-resolves cleanly.
+        if self._host != self._last_verified_host:
+            if not self._verify_host_identity():
+                self.fw.run_in_context(
+                    self._write_error, ("HOST_IDENTITY_MISMATCH",))
+                self._host = ""
+                self._last_verified_host = ""
+                return
+            self._last_verified_host = self._host
 
         # Refresh the player's Sonos Zone Name. Cheap (one GET); also
         # picks up renames the user made in the Sonos app.
