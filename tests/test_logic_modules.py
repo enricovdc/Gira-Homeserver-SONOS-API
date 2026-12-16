@@ -3080,6 +3080,84 @@ class TestPlayerHostResolution(unittest.TestCase):
         lm._fetch_device_xml = lambda: ""
         self.assertTrue(lm._verify_host_identity())
 
+    def test_notify_listener_watchdog_rebinds_dead_thread(self):
+        """Long-term stability: BaseHTTPServer.serve_forever can
+        silently exit on an unhandled exception. The NOTIFY listener
+        is CLASS-LEVEL (shared across all Player instances), so a
+        single crash would blind every speaker in the project to
+        events until the HomeServer restarts. The watchdog must
+        detect the dead thread and rebind on the same port so active
+        Sonos subscriptions keep delivering."""
+        # Start with a fresh, clean listener module state.
+        self.player._listener_lock.acquire()
+        try:
+            self.player._listener_started = False
+            self.player._listener_server = None
+            self.player._listener_thread = None
+            self.player._listener_port = None
+            self.player._listener_rebinds = 0
+            self.player._listener_last_crash = ""
+        finally:
+            self.player._listener_lock.release()
+        # First start: binds a live server.
+        port = self.player._ensure_listener_started(0)
+        self.assertIsNotNone(port)
+        self.assertTrue(self.player._listener_started)
+        live_thread = self.player._listener_thread
+        self.assertIsNotNone(live_thread)
+        self.assertTrue(live_thread.is_alive())
+        first_server = self.player._listener_server
+        # Kill the thread by shutting down the server from the outside,
+        # as if serve_forever had thrown.
+        first_server.shutdown()
+        first_server.server_close()
+        live_thread.join(timeout=2.0)
+        self.assertFalse(live_thread.is_alive())
+        # Watchdog call rebinds.
+        rebound = self.player._ensure_listener_alive(0)
+        self.assertIsNotNone(rebound)
+        self.assertEqual(self.player._listener_rebinds, 1)
+        new_thread = self.player._listener_thread
+        self.assertIsNotNone(new_thread)
+        self.assertIsNot(new_thread, live_thread)
+        self.assertTrue(new_thread.is_alive())
+        # Clean up the rebound server so later tests don't inherit it.
+        try:
+            self.player._listener_server.shutdown()
+            self.player._listener_server.server_close()
+        except Exception:
+            pass
+
+    def test_notify_listener_watchdog_leaves_live_thread_alone(self):
+        """Steady-state cost: when the listener is up, repeated
+        watchdog calls must NOT rebind — otherwise every player's
+        tick would stomp on the live server. Idempotence is the
+        point."""
+        self.player._listener_lock.acquire()
+        try:
+            self.player._listener_started = False
+            self.player._listener_server = None
+            self.player._listener_thread = None
+            self.player._listener_port = None
+            self.player._listener_rebinds = 0
+        finally:
+            self.player._listener_lock.release()
+        self.player._ensure_listener_started(0)
+        thread_before = self.player._listener_thread
+        server_before = self.player._listener_server
+        # Three ticks' worth of watchdog calls — must not disturb the
+        # live server.
+        for _ in range(3):
+            self.player._ensure_listener_alive(0)
+        self.assertIs(self.player._listener_thread, thread_before)
+        self.assertIs(self.player._listener_server, server_before)
+        self.assertEqual(self.player._listener_rebinds, 0)
+        try:
+            self.player._listener_server.shutdown()
+            self.player._listener_server.server_close()
+        except Exception:
+            pass
+
     def test_verify_host_identity_prefers_admin_record_uuid(self):
         """When admin has a UUID for this spec (e.g. spec is a MAC or
         name), verification compares against the admin record's UUID,

@@ -50,6 +50,17 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
   whenever the resolved IP changes under it — a mismatch writes
   `HOST_IDENTITY_MISMATCH` to `Last error` and takes the player
   offline rather than silently controlling the wrong room.
+- **Designed for months/years of uptime without a restart.** Both the
+  Admin HTTP server and the shared NOTIFY listener run under a
+  watchdog that detects a dead `serve_forever` thread and rebinds on
+  the same port, so an FD-exhaustion or OOM blip no longer kills
+  event delivery until the next HomeServer reboot. Every timer that
+  measures an interval (SSDP scan deadlines, UPnP subscription
+  renewal thresholds, media-clip wait loops) uses `time.monotonic()`,
+  so NTP steps, DST transitions and manual clock changes can't
+  silently expire subscriptions or turn a short wait into an hours-
+  long hang. Debug fields `Notify rebinds` and `Notify last crash`
+  surface the watchdog's health at a glance.
 - **Group presets.** Predefine master + members in the Admin UI;
   trigger `GroupPreset` on any Player block to form the group.
   `Ungroup` breaks the player out again.
@@ -172,7 +183,7 @@ on a machine that has the SDK.
 python3 tests/test_logic_modules.py
 ```
 
-161 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
+163 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
 URI normalisation, play-mode composition, transport-actions parsing,
 iso-8859-15 encoding), the
 `LogicModule` IO contract (string outputs are bytes, numeric outputs

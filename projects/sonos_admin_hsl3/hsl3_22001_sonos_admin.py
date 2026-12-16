@@ -630,9 +630,12 @@ def _ssdp_scan(timeout_sec=4):
             except OSError:
                 pass
 
-        deadline = time.time() + timeout_sec
+        # Monotonic: a wall-clock step (NTP sync, DST, user setting
+        # the time) during an SSDP scan must not turn a 4-second scan
+        # into either an instant return or an hours-long hang.
+        deadline = time.monotonic() + timeout_sec
         found = {}
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             try:
                 data, addr = sock.recvfrom(4096)
             except socket.timeout:

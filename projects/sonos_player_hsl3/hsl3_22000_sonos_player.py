@@ -801,6 +801,16 @@ def resolve_host_spec(spec):
 _listener_lock = threading.Lock()
 _listener_started = False
 _listener_port = None
+# Handles to the running listener so the watchdog can tell live from
+# dead and tear a dead one down cleanly before rebinding. The listener
+# is CLASS-LEVEL (one per LogicModule) so a crash takes down event
+# delivery for EVERY player in the project at once — this is why we
+# need a watchdog here even more than for the admin HTTP server.
+_listener_server = None
+_listener_thread = None
+_listener_logger = None
+_listener_rebinds = 0
+_listener_last_crash = ""
 # Maps the player's *routing key* (raw Host input — typically a UUID like
 # RINCON_xxx) to its LogicModule instance. Using the spec rather than the
 # resolved IP keeps event delivery working across DHCP renumbering: the
@@ -842,29 +852,108 @@ class _NotifyHandler(BaseHTTPRequestHandler):
         return
 
 
-def _ensure_listener_started(preferred_port):
+def _notify_serve_until_dead(server):
+    """Wrap serve_forever so any exception that escapes BaseHTTPServer
+    (FD exhaustion in accept(), OOM in a worker, anything else the stdlib
+    doesn't catch) is recorded instead of causing a silent thread exit.
+    The watchdog in _ensure_listener_alive then rebinds."""
+    global _listener_last_crash
+    try:
+        server.serve_forever()
+    except Exception as exc:  # noqa: BLE001
+        _listener_last_crash = "{}: {}".format(type(exc).__name__, str(exc)[:120])
+        if _listener_logger is not None:
+            try:
+                _listener_logger.error(
+                    "Sonos NOTIFY listener crashed: %s: %s",
+                    type(exc).__name__, exc,
+                )
+            except Exception:
+                pass
+
+
+def _ensure_listener_started(preferred_port, logger=None):
     """Start the shared NOTIFY listener if not already running. Returns the
-    bound port number, or None if binding failed."""
-    global _listener_started, _listener_port
+    bound port number, or None if binding failed. Idempotent — a live
+    listener is left alone, a dead one gets re-bound on the same port so
+    event delivery recovers without a HomeServer reboot.
+
+    The listener is CLASS-LEVEL (shared across every LogicModule in the
+    project). BaseHTTPServer can silently exit its serve loop on certain
+    socket errors — same failure mode we fixed for the admin HTTP
+    server. Without this watchdog every speaker in the project would
+    stop receiving NOTIFY events the moment that happened, and only a
+    HomeServer restart would bring them back. That's exactly the
+    months-without-restart regression we're defending against.
+    """
+    global _listener_started, _listener_port, _listener_server
+    global _listener_thread, _listener_logger, _listener_rebinds
     with _listener_lock:
-        if _listener_started:
+        if logger is not None:
+            _listener_logger = logger
+        # Fast path: already up and the thread is still alive.
+        if _listener_started and _listener_thread is not None \
+                and _listener_thread.is_alive():
             return _listener_port
-        for port in (preferred_port, preferred_port + 1, preferred_port + 2, 0):
+        # Thread died under us (or was never started). Tear down whatever
+        # is left of the old server socket so we don't leak the FD.
+        if _listener_server is not None:
+            was_crash = _listener_started  # distinguishes rebind from first-start
+            try:
+                _listener_server.shutdown()
+            except Exception:
+                pass
+            try:
+                _listener_server.server_close()
+            except Exception:
+                pass
+            _listener_server = None
+            _listener_thread = None
+            if was_crash:
+                _listener_rebinds += 1
+                if _listener_logger is not None:
+                    try:
+                        _listener_logger.warning(
+                            "Sonos NOTIFY listener thread died — "
+                            "rebinding (rebind #%d)", _listener_rebinds,
+                        )
+                    except Exception:
+                        pass
+        # Prefer the port we were running on so existing Sonos
+        # subscriptions still deliver to the right URL after a rebind.
+        if _listener_port:
+            candidates = [_listener_port, preferred_port,
+                          preferred_port + 1, preferred_port + 2, 0]
+        else:
+            candidates = [preferred_port, preferred_port + 1,
+                          preferred_port + 2, 0]
+        for port in candidates:
             try:
                 server = HTTPServer(("0.0.0.0", port), _NotifyHandler)
             except OSError:
                 continue
             actual_port = server.server_address[1]
             t = threading.Thread(
-                target=server.serve_forever,
+                target=_notify_serve_until_dead,
+                args=(server,),
                 name="sonos-notify-listener",
                 daemon=True,
             )
             t.start()
             _listener_started = True
             _listener_port = actual_port
+            _listener_server = server
+            _listener_thread = t
             return actual_port
         return None
+
+
+def _ensure_listener_alive(preferred_port, logger=None):
+    """Called from every player's tick. Fast path returns immediately
+    when the listener thread is alive; otherwise rebinds. Same contract
+    as _ensure_listener_started but intended for periodic health checks
+    rather than one-shot startup."""
+    return _ensure_listener_started(preferred_port, logger=logger)
 
 
 def _get_local_lan_ip():
@@ -987,7 +1076,7 @@ class LogicModule:
         # collide with the Admin block's HTTP listener key in the shared
         # sonos_bridge debug section — the HS web UI merges debug values
         # across instances by key.
-        bound = _ensure_listener_started(self._notify_port)
+        bound = _ensure_listener_started(self._notify_port, logger=self.logger)
         if bound is not None:
             self._notify_port = bound
             self.debug.set("Notify port", float(bound))
@@ -1848,8 +1937,11 @@ class LogicModule:
         expires. The clip's actual length is unknown to us — Sonos
         flips to STOPPED at EOF for direct SetAVTransportURI sources,
         which is the unambiguous signal that playback finished."""
-        deadline = time.time() + timeout_s
-        while time.time() < deadline:
+        # Monotonic clock: a wall-clock step (NTP sync, DST, user
+        # setting the HS time) must not turn a 2-minute wait into
+        # either an instant return or a 25-hour hang.
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
             ok, body, _err = self._soap(
                 "AVTransport", "GetTransportInfo", ENV_GET_TRANSPORT
             )
@@ -1982,6 +2074,31 @@ class LogicModule:
         return m.group(1) == expected
 
     def _tick_work(self):
+        # Keep the shared NOTIFY listener alive. It's class-level, so a
+        # single crash blinds EVERY player in the project to events
+        # until the HomeServer restarts — months-without-restart class
+        # of bug. This fast-pathed watchdog costs one is_alive() call
+        # in steady state and rebinds (on the same port, so existing
+        # Sonos subscriptions keep delivering) when the thread died.
+        try:
+            rebound = _ensure_listener_alive(self._notify_port,
+                                             logger=self.logger)
+            if rebound is not None and rebound != self._notify_port:
+                self._notify_port = rebound
+            # Surface counters so the integrator can see in the debug
+            # page whether rebinds are happening.
+            try:
+                if _listener_rebinds:
+                    self.debug.set("Notify rebinds", int(_listener_rebinds))
+                if _listener_last_crash:
+                    self.debug.set("Notify last crash", _listener_last_crash)
+            except Exception:
+                pass
+        except Exception:
+            # The watchdog must never cause a tick to fail — if the
+            # rebind itself threw, the next tick tries again.
+            pass
+
         # Re-resolve the host on each tick so DHCP renumbering is picked up
         # automatically when the admin registry refreshes.
         if self._host_spec:
@@ -2067,7 +2184,20 @@ class LogicModule:
     def _maintain_subscriptions(self):
         if not self._callback_base or not self._host_spec:
             return
-        now = time.time()
+        # Monotonic clock here is critical for long-term stability:
+        # the renewal deadline math (self._sub_*_exp - now) drives
+        # every subscription refresh. If wall-clock stepped backward
+        # by an hour (NTP sync after a bad RTC boot, DST on a HS
+        # misconfigured with a floating-tz, or an integrator setting
+        # the time by hand), the deadline suddenly looks far in the
+        # future for the next hour of real time. Meanwhile the Sonos
+        # device's own 300-second subscription timer keeps counting
+        # forward and silently drops our subscription — NOTIFY events
+        # stop arriving until wall-clock catches up to the old
+        # timestamp. Using time.monotonic() for both the deadline and
+        # the comparison makes renewal behavior immune to wall-clock
+        # steps in either direction.
+        now = time.monotonic()
         # URL-encode the routing key (typically a UUID; may also be a MAC
         # with colons). The NotifyHandler URL-decodes before lookup.
         rk = urllib.parse.quote(self._host_spec, safe="")
@@ -2102,7 +2232,12 @@ class LogicModule:
                 if m:
                     granted = int(m.group(1))
                 setattr(self, sid_attr, new_sid)
-                setattr(self, exp_attr, time.time() + granted)
+                # Monotonic — paired with the time.monotonic() in
+                # _maintain_subscriptions and _publish_sub_state. Do
+                # NOT mix with time.time() anywhere these fields are
+                # compared, or the deadline arithmetic goes wrong on
+                # wall-clock steps.
+                setattr(self, exp_attr, time.monotonic() + granted)
                 self.fw.run_in_context(self._publish_sub_state, ())
                 return
 
@@ -2126,7 +2261,7 @@ class LogicModule:
         if m:
             granted = int(m.group(1))
         setattr(self, sid_attr, new_sid)
-        setattr(self, exp_attr, time.time() + granted)
+        setattr(self, exp_attr, time.monotonic() + granted)
         self.fw.run_in_context(self._publish_sub_state, ())
 
     # ----- Output marshalling (runs in node context) -----------------------
@@ -2289,7 +2424,12 @@ class LogicModule:
         self._publish_text("ZoneName", self._last_zone_name)
 
     def _publish_sub_state(self):
-        now = time.time()
+        # Monotonic — the _sub_*_exp fields are stored on the monotonic
+        # clock; comparing them against time.time() would produce
+        # nonsense readings on a HomeServer whose wall clock has
+        # stepped away from monotonic (every NTP sync does this a
+        # little, every DST change a lot).
+        now = time.monotonic()
         subscribed = bool(self._sid_av and self._sid_rc
                           and self._sub_av_exp > now and self._sub_rc_exp > now)
         self.fw.set_output("Subscribed", 1 if subscribed else 0)
