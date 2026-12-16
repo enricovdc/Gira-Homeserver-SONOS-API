@@ -1391,13 +1391,19 @@ class TestSonosAdmin(unittest.TestCase):
             self.mod._cloud["clientSecret"] = "topsecret"
         # Persist (runs synchronously in test because run_in_context is sync).
         lm._persist()
-        # Captured store bytes.
-        self.assertIn("PersistedPlayers", fw.stores)
-        self.assertIn("PersistedStations", fw.stores)
-        self.assertIn("PersistedGroups", fw.stores)
-        self.assertIn("PersistedCloud", fw.stores)
-        # Each value is iso-8859-15 bytes containing JSON.
-        self.assertIsInstance(fw.stores["PersistedPlayers"], bytes)
+        # One envelope store — atomic write; the old per-registry stores
+        # are gone so a crash mid-persist can't leave half-updated state.
+        self.assertIn("PersistedRegistry", fw.stores)
+        self.assertIsInstance(fw.stores["PersistedRegistry"], bytes)
+        # Legacy stores must NOT be written any more: that was the whole
+        # point of the envelope. (They're still declared in config.json
+        # so the migration path can read them from an older install.)
+        self.assertNotIn("PersistedPlayers", fw.stores)
+        self.assertNotIn("PersistedStations", fw.stores)
+        self.assertNotIn("PersistedGroups", fw.stores)
+        self.assertNotIn("PersistedCloud", fw.stores)
+        self.assertNotIn("PersistedPlayerDefaults", fw.stores)
+        self.assertNotIn("PersistedSounds", fw.stores)
         # Wipe registries to simulate a fresh start.
         with self.mod._registry_lock:
             self.mod._players.clear()
@@ -1438,20 +1444,64 @@ class TestSonosAdmin(unittest.TestCase):
             self.mod._players.clear()
             self.mod._stations.clear()
             self.mod._groups.clear()
-        # Mix of empty, garbage, and one valid blob.
-        valid_player = json.dumps([{"id": "x", "name": "X", "zoneName": "X",
-            "ip": "1.1.1.1", "mac": "", "uuid": "U", "model": "", "source": "ssdp"}])
+        # Garbage envelope → legacy fallback also garbage → nothing loads.
         store = _Store({
-            "PersistedPlayers":  valid_player.encode("iso-8859-15"),
+            "PersistedRegistry": b"\xff\xfe not json {{{{",
             "PersistedStations": b"not json {{{{",
             "PersistedGroups":   b"",
             "PersistedCloud":    b"\xff\xfe garbage",
         })
         lm._load_persisted(store)  # must not raise
         with self.mod._registry_lock:
-            self.assertEqual(len(self.mod._players), 1)
+            self.assertEqual(len(self.mod._players), 0)
             self.assertEqual(len(self.mod._stations), 0)
             self.assertEqual(len(self.mod._groups), 0)
+
+    def test_load_persisted_migrates_from_legacy_stores(self):
+        """Upgrade path: an installation that persisted under the old
+        six-store layout (PersistedPlayers + PersistedStations + …)
+        must still load correctly on first boot after the upgrade.
+        Absence of PersistedRegistry is the signal to read the legacy
+        stores as fallback; the next _persist writes the envelope and
+        the legacy stores become dead data."""
+        class _Slot:
+            def __init__(self, v): self.value = v
+        class _Store:
+            def __init__(self, d): self._d = d
+            def __getitem__(self, k): return _Slot(self._d.get(k, b""))
+        fw = StubFramework()
+        lm = self.mod.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        with self.mod._registry_lock:
+            self.mod._players.clear()
+            self.mod._stations.clear()
+            self.mod._groups.clear()
+            for k in list(self.mod._cloud.keys()):
+                if isinstance(self.mod._cloud[k], str):
+                    self.mod._cloud[k] = ""
+        legacy_players = json.dumps([
+            {"id": "legacy", "name": "L", "zoneName": "Legacy",
+             "ip": "1.2.3.4", "mac": "", "uuid": "RINCON_LEGACY",
+             "model": "", "source": "ssdp"},
+        ])
+        legacy_stations = json.dumps([
+            {"id": "ls", "name": "Legacy FM", "uri": "http://legacy.fm",
+             "metadata": ""},
+        ])
+        legacy_cloud = json.dumps({"clientId": "legacy_id"})
+        store = _Store({
+            # NOTE: no PersistedRegistry entry — simulates the first
+            # boot after the upgrade.
+            "PersistedPlayers":  legacy_players.encode("iso-8859-15"),
+            "PersistedStations": legacy_stations.encode("iso-8859-15"),
+            "PersistedCloud":    legacy_cloud.encode("iso-8859-15"),
+        })
+        lm._load_persisted(store)
+        with self.mod._registry_lock:
+            self.assertIn("legacy", self.mod._players)
+            self.assertEqual(self.mod._players["legacy"]["zoneName"], "Legacy")
+            self.assertIn("ls", self.mod._stations)
+            self.assertEqual(self.mod._cloud["clientId"], "legacy_id")
 
     def test_admin_group_crud_and_lookup(self):
         """Group presets: add, list, get by index, get by name,
@@ -1589,8 +1639,10 @@ class TestSonosAdmin(unittest.TestCase):
         self.assertEqual(snap["pollInterval"], 30)
         self.assertEqual(snap["callbackBase"], "http://hs:8082")
 
-        # Persistence — _sync_async should have written the dict via _persist.
-        self.assertIn("PersistedPlayerDefaults", fw.stores)
+        # Persistence — _sync_async should have written the dict as part
+        # of the atomic PersistedRegistry envelope.
+        self.assertIn("PersistedRegistry", fw.stores)
+        self.assertIn(b'"defaults"', fw.stores["PersistedRegistry"])
         # Wipe and reload through _load_persisted; values must come back.
         with self.mod._registry_lock:
             self.mod._player_defaults.update({
@@ -2336,8 +2388,10 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
         # Module-level get_sound_bytes returns the bytes
         sid = r["sound"]["id"]
         self.assertEqual(self.admin.get_sound_bytes(sid), payload)
-        # The publish/persist happened in node context
-        self.assertIn("PersistedSounds", fw.stores)
+        # The publish/persist happened in node context — sounds ride
+        # along in the atomic PersistedRegistry envelope.
+        self.assertIn("PersistedRegistry", fw.stores)
+        self.assertIn(b'"sounds"', fw.stores["PersistedRegistry"])
         # Round-trip through the retentive store
         with self.admin._registry_lock:
             self.admin._sounds.clear()

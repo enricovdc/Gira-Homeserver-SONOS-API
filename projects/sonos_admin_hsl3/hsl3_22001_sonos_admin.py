@@ -36,7 +36,7 @@ import socket
 import threading
 import time
 import urllib.parse
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
 
@@ -692,10 +692,21 @@ def scan_and_merge(timeout_sec=4):
     Returns the raw scan list."""
     discovered = _ssdp_scan(timeout_sec)
     arp = _read_arp_table()
+    # Pre-resolve every MAC OUTSIDE the registry lock. _resolve_mac_for_ip
+    # falls back to a ~0.3s TCP connect when the ARP cache is cold, and
+    # doing that inside the lock would block every HTTP API handler and
+    # every other discovery pass for the duration — 10 cold speakers
+    # after a Sonos network reset = 3 s of lock-held UI freeze. The
+    # resolution is a pure read against the OS; the result dict is
+    # immutable from here on so the merge below only takes the lock
+    # for the fast mutation work.
+    mac_lookup = {}
+    for d in discovered:
+        mac_lookup[d["ip"]] = arp.get(d["ip"], "") or _resolve_mac_for_ip(d["ip"])
     now = time.time()
     with _registry_lock:
         for d in discovered:
-            mac = arp.get(d["ip"], "") or _resolve_mac_for_ip(d["ip"])
+            mac = mac_lookup.get(d["ip"], "")
             rec = {
                 "id": d.get("uuid") or mac or d["ip"],
                 "name": "",
@@ -2649,7 +2660,16 @@ class LogicModule:
         candidates.append(0)  # ephemeral
         for port in candidates:
             try:
-                server = HTTPServer(("0.0.0.0", port), _AdminHandler)
+                # ThreadingHTTPServer: the admin UI issues many
+                # requests in parallel (favorites per player, players
+                # list, presets, defaults). A single blocking handler
+                # — e.g. api_player_favorites doing a 5-second SOAP
+                # browse against a hung speaker — would freeze the
+                # entire UI for everyone until that one timeout ran
+                # out. Threading isolates slow upstream speakers from
+                # unrelated requests.
+                server = ThreadingHTTPServer(("0.0.0.0", port), _AdminHandler)
+                server.daemon_threads = True
             except OSError:
                 continue
             server.admin = self
@@ -2747,14 +2767,32 @@ class LogicModule:
     # ----- Persistence to HSL3 retentive stores ---------------------------
 
     def _load_persisted(self, store):
-        """Restore registry state from the four retentive stores. Called
-        from on_init, which is the only context that receives the
-        ``store`` Hsl3Slots object. Failures (missing stores, malformed
-        JSON) are swallowed so a corrupted store can never block startup
-        — the registries simply start empty and the next discovery /
-        UI add re-populates them. Source flag for restored SSDP entries
-        is left as 'ssdp' so re-discovery merges them in place rather
-        than appending a duplicate."""
+        """Restore registry state from the envelope store. Called from
+        on_init, which is the only context that receives the ``store``
+        Hsl3Slots object.
+
+        The envelope store (``PersistedRegistry``) contains ALL six
+        registries in one JSON document, written atomically in a
+        single ``set_store`` call. This is what defends against the
+        classic failure mode of the old six-store layout: a HomeServer
+        that lost power between ``set_store("PersistedPlayers", …)``
+        and ``set_store("PersistedStations", …)`` would come back up
+        with new players but old presets, and the presets'
+        ``playerId`` references would dangle — "unknown player id" in
+        the UI and vanished per-player presets. One store, one write,
+        no half-updated state.
+
+        Backwards compatibility: an installation upgrading from an
+        earlier version has data in the six individual stores but
+        nothing in the envelope. We transparently read the old stores
+        as a migration fallback; the next ``_persist`` writes the
+        envelope and subsequent boots use it.
+
+        Failures (missing stores, malformed JSON) are swallowed so a
+        corrupted store can never block startup — the registries
+        simply start empty and the next discovery / UI add re-
+        populates them.
+        """
         def _read_str(key):
             try:
                 v = store[key].value
@@ -2775,17 +2813,45 @@ class LogicModule:
             except (ValueError, TypeError):
                 return fallback
 
+        # Envelope first. Its presence is the signal that this
+        # installation has been persisted at least once by the new
+        # code; absence (or empty) means fall back to the legacy
+        # six-store layout and migrate on the next write.
+        envelope = _safe_json(_read_str("PersistedRegistry"), None)
+        if isinstance(envelope, dict):
+            players_data  = envelope.get("players", [])
+            stations_data = envelope.get("stations", [])
+            groups_data   = envelope.get("groups", [])
+            cloud_data    = envelope.get("cloud", {})
+            defaults_data = envelope.get("defaults", {})
+            sounds_data   = envelope.get("sounds", [])
+        else:
+            # Legacy per-store layout. Each store can be out of sync
+            # with the others (that's exactly the bug we're fixing),
+            # but we read them anyway — the first _persist after
+            # on_init re-writes everything into the envelope, so any
+            # inconsistency clears itself within one node-context
+            # cycle.
+            players_data  = _safe_json(_read_str("PersistedPlayers"), [])
+            stations_data = _safe_json(_read_str("PersistedStations"), [])
+            groups_data   = _safe_json(_read_str("PersistedGroups"), [])
+            cloud_data    = _safe_json(_read_str("PersistedCloud"), {})
+            defaults_data = _safe_json(_read_str("PersistedPlayerDefaults"), {})
+            sounds_data   = _safe_json(_read_str("PersistedSounds"), [])
+
         with _registry_lock:
-            for rec in _safe_json(_read_str("PersistedPlayers"), []):
-                if isinstance(rec, dict) and rec.get("id"):
-                    _players[rec["id"]] = rec
-            for rec in _safe_json(_read_str("PersistedStations"), []):
-                if isinstance(rec, dict) and rec.get("id"):
-                    _stations[rec["id"]] = rec
-            for rec in _safe_json(_read_str("PersistedGroups"), []):
-                if isinstance(rec, dict) and rec.get("id"):
-                    _groups[rec["id"]] = rec
-            cloud_data = _safe_json(_read_str("PersistedCloud"), {})
+            if isinstance(players_data, list):
+                for rec in players_data:
+                    if isinstance(rec, dict) and rec.get("id"):
+                        _players[rec["id"]] = rec
+            if isinstance(stations_data, list):
+                for rec in stations_data:
+                    if isinstance(rec, dict) and rec.get("id"):
+                        _stations[rec["id"]] = rec
+            if isinstance(groups_data, list):
+                for rec in groups_data:
+                    if isinstance(rec, dict) and rec.get("id"):
+                        _groups[rec["id"]] = rec
             if isinstance(cloud_data, dict):
                 for k in ("clientId", "clientSecret", "redirectBase",
                           "accessToken", "refreshToken"):
@@ -2801,16 +2867,15 @@ class LogicModule:
             # Player tunable defaults — written from the Admin UI, read by
             # LBS 22000 as a fallback for its PollInterval / SubTimeout /
             # HttpTimeout / CallbackBase inputs.
-            defaults = _safe_json(_read_str("PersistedPlayerDefaults"), {})
-            if isinstance(defaults, dict):
+            if isinstance(defaults_data, dict):
                 for k in ("pollInterval", "subTimeout", "httpTimeout"):
-                    v = defaults.get(k)
+                    v = defaults_data.get(k)
                     try:
                         if v is not None:
                             _player_defaults[k] = int(v)
                     except (TypeError, ValueError):
                         pass
-                cb = defaults.get("callbackBase")
+                cb = defaults_data.get("callbackBase")
                 if isinstance(cb, str):
                     _player_defaults["callbackBase"] = cb
             # Uploaded sounds — the audio bytes ride along as base64 in
@@ -2819,27 +2884,35 @@ class LogicModule:
             # NOT persisted; they're re-seeded from _BUILTIN_SOUNDS on
             # every on_init.
             import base64 as _b64
-            for rec in _safe_json(_read_str("PersistedSounds"), []):
-                if not isinstance(rec, dict) or not rec.get("id"):
-                    continue
-                if rec.get("source") == "builtin":
-                    continue  # defensive — never restore over a builtin
-                b64 = rec.pop("data_b64", "") or ""
-                if not b64:
-                    continue
-                try:
-                    data = _b64.b64decode(b64)
-                except Exception:
-                    continue
-                rec["_data"] = data
-                rec["size"] = len(data)
-                _sounds[rec["id"]] = rec
+            if isinstance(sounds_data, list):
+                for rec in sounds_data:
+                    if not isinstance(rec, dict) or not rec.get("id"):
+                        continue
+                    if rec.get("source") == "builtin":
+                        continue  # defensive — never restore over a builtin
+                    b64 = rec.pop("data_b64", "") or ""
+                    if not b64:
+                        continue
+                    try:
+                        data = _b64.b64decode(b64)
+                    except Exception:
+                        continue
+                    rec["_data"] = data
+                    rec["size"] = len(data)
+                    _sounds[rec["id"]] = rec
 
     def _persist(self):
-        """Serialize the four registries to retentive stores. Must run in
-        node context (set_store is a node-context API). Records are
-        encoded as compact JSON then iso-8859-15 bytes per the HSL3 SDK
-        string-output contract."""
+        """Serialize every registry to the single envelope store
+        ``PersistedRegistry``. Must run in node context (set_store is a
+        node-context API).
+
+        One envelope = one atomic write. If the HomeServer loses power
+        mid-write the OS either committed all six registries together
+        or none — never a half-updated inconsistency like the old
+        six-store layout, where a crash between the Players write and
+        the Stations write would leave presets with dangling
+        ``playerId`` references.
+        """
         with _registry_lock:
             # Build the uploaded-sounds payload: skip built-ins (they
             # re-seed on each boot) and re-encode the audio bytes as
@@ -2859,13 +2932,17 @@ class LogicModule:
                     "mime":     rec.get("mime", "audio/wav"),
                     "data_b64": _b64.b64encode(data).decode("ascii"),
                 })
+            envelope = {
+                "v":        1,
+                "players":  list(_players.values()),
+                "stations": list(_stations.values()),
+                "groups":   list(_groups.values()),
+                "cloud":    dict(_cloud),
+                "defaults": dict(_player_defaults),
+                "sounds":   sound_payload,
+            }
             try:
-                p = json.dumps(list(_players.values()), separators=(",", ":"))
-                s = json.dumps(list(_stations.values()), separators=(",", ":"))
-                g = json.dumps(list(_groups.values()), separators=(",", ":"))
-                c = json.dumps(_cloud, separators=(",", ":"))
-                d = json.dumps(_player_defaults, separators=(",", ":"))
-                sounds_json = json.dumps(sound_payload, separators=(",", ":"))
+                payload = json.dumps(envelope, separators=(",", ":"))
             except (TypeError, ValueError) as exc:
                 # Should never happen — every record is plain str/int/bool/
                 # list/dict — but never let a JSON encode failure break the
@@ -2876,12 +2953,10 @@ class LogicModule:
                     pass
                 return
         try:
-            self.fw.set_store("PersistedPlayers",        p.encode("iso-8859-15", "replace"))
-            self.fw.set_store("PersistedStations",       s.encode("iso-8859-15", "replace"))
-            self.fw.set_store("PersistedGroups",         g.encode("iso-8859-15", "replace"))
-            self.fw.set_store("PersistedCloud",          c.encode("iso-8859-15", "replace"))
-            self.fw.set_store("PersistedPlayerDefaults", d.encode("iso-8859-15", "replace"))
-            self.fw.set_store("PersistedSounds",         sounds_json.encode("iso-8859-15", "replace"))
+            self.fw.set_store(
+                "PersistedRegistry",
+                payload.encode("iso-8859-15", "replace"),
+            )
         except Exception as exc:  # noqa: BLE001
             try:
                 self.logger.warning("Persist set_store failed: %s", exc)

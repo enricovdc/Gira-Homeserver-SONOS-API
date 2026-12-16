@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
 
@@ -929,7 +929,19 @@ def _ensure_listener_started(preferred_port, logger=None):
                           preferred_port + 2, 0]
         for port in candidates:
             try:
-                server = HTTPServer(("0.0.0.0", port), _NotifyHandler)
+                # ThreadingHTTPServer: Sonos fires NOTIFYs in parallel —
+                # with a single-threaded HTTPServer a slow callback
+                # (big queue-update, OS-blocked thread) queues all
+                # other callbacks behind it, and if the Sonos device
+                # doesn't get a 200 back inside its own timeout it
+                # drops the subscription server-side. Events then stop
+                # for THAT speaker while the thread is still "alive",
+                # so the watchdog doesn't catch it. Threading makes
+                # each callback independent.
+                server = ThreadingHTTPServer(("0.0.0.0", port), _NotifyHandler)
+                # daemon_threads so a slow handler can't hold the
+                # process open past shutdown.
+                server.daemon_threads = True
             except OSError:
                 continue
             actual_port = server.server_address[1]

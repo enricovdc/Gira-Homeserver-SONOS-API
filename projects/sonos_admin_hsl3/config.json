@@ -26,6 +26,7 @@
       { "type": "string", "identifier": "LastError",           "init_value": "", "label": "Last Error" }
     ],
     "stores": [
+      { "type": "string", "identifier": "PersistedRegistry",       "init_value": "" },
       { "type": "string", "identifier": "PersistedPlayers",        "init_value": "" },
       { "type": "string", "identifier": "PersistedStations",       "init_value": "" },
       { "type": "string", "identifier": "PersistedGroups",         "init_value": "" },
