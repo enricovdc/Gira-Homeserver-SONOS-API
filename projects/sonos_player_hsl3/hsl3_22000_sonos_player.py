@@ -632,6 +632,9 @@ META_REJECT_CODES = {"714", "716", "402", "501", "800"}
 # disabled and the module falls back to timer polling.
 NOTIFY_PORT_DEFAULT = 8081
 
+# Minimum time LastError stays visible before a healthy poll clears it.
+ERROR_HOLD_S = 30
+
 
 # ---------------------------------------------------------------------------
 # Pure helpers (no framework calls — safely testable in isolation)
@@ -1025,6 +1028,7 @@ class LogicModule:
         # it so a DHCP IP-swap can't cause the block to start acting on
         # a different speaker. See _verify_host_identity.
         self._last_verified_host = ""
+        self._error_at = 0.0  # monotonic time LastError was last set; 0 = clear
         # Preset-dispatch generation counter. on_calc bumps it for
         # each new preset request (StartRadio / StartRadioName /
         # PresetNextPrev); the worker captures the value at dispatch
@@ -1200,7 +1204,7 @@ class LogicModule:
 
         # Start a radio station from the admin's central library OR from
         # the per-player StationNUri inputs. Two routes:
-        #   - StartRadio     (number) selects by alphabetical index 1..N
+        #   - StartRadio     (number) selects by preset number
         #   - StartRadioName (string) selects by name (case-insensitive)
         # Every preset dispatch bumps the version BEFORE the worker
         # is spawned, so even rapid fire (PresetNextPrev mashed) gives
@@ -1265,7 +1269,7 @@ class LogicModule:
                 lambda d=direction, ver=v: self._action_step_preset(d, version=ver)
             )
 
-        # PlaySound — write the alphabetical index of a sound in the
+        # PlaySound — write the number of a sound in the
         # Admin library. Sound playback snapshots the current state,
         # plays the clip via Sonos's standard SetAVTransportURI + Play,
         # then restores whatever was playing before (preset / queue /
@@ -1399,8 +1403,22 @@ class LogicModule:
 
     # ----- HTTP / SOAP -----------------------------------------------------
 
-    def _soap(self, service, action, envelope):
-        url = "http://{}:1400{}".format(self._host, SERVICE_PATHS[service])
+    def _soap(self, service, action, envelope, host=None):
+        # host lets an action address another speaker (group members)
+        # without touching self._host, which other worker threads read.
+        if host is None:
+            target = self._host
+            # Identity gate for every command, not just the tick: on_calc
+            # re-resolves self._host, so a KNX press right after a DHCP
+            # swap would otherwise reach the wrong room before the next
+            # tick notices.
+            if not self._gate_host(target):
+                if self._host == target:
+                    self._host = ""
+                return False, "", "HOST_IDENTITY_MISMATCH"
+        else:
+            target = host
+        url = "http://{}:1400{}".format(target, SERVICE_PATHS[service])
         headers = {
             "Content-Type": 'text/xml; charset="utf-8"',
             "SOAPACTION": '"{}#{}"'.format(SERVICE_TYPES[service], action),
@@ -1653,14 +1671,8 @@ class LogicModule:
             if not mrec or not mrec.get("ip"):
                 failed.append(member_id)
                 continue
-            # Issue SetAVTransportURI directly on the member by
-            # temporarily swapping our host for the SOAP call.
-            saved_host = self._host
-            try:
-                self._host = mrec["ip"]
-                ok, _b, err = self._soap("AVTransport", "SetAVTransportURI", env_join)
-            finally:
-                self._host = saved_host
+            ok, _b, err = self._soap("AVTransport", "SetAVTransportURI",
+                                     env_join, host=mrec["ip"])
             if not ok:
                 failed.append(member_id)
         if failed:
@@ -1681,7 +1693,7 @@ class LogicModule:
 
     def _action_start_radio(self, spec, version=None):
         """Start a preset identified either by a positive integer
-        (alphabetical index into the Admin preset library) OR by the
+        (preset number from the Admin library) OR by the
         preset name (case-insensitive lookup in the same library).
 
         The Admin block (LBS 22001) MUST be on the canvas for preset
@@ -2004,15 +2016,16 @@ class LogicModule:
 
     # ----- Periodic tick ----------------------------------------------------
 
-    def _fetch_device_xml(self):
+    def _fetch_device_xml(self, host=None):
         """One-shot GET of the player's UPnP device description. Cached
         only at the call site (callers cache the parsed result). Runs in
         a worker thread — never call from node context."""
-        if not self._host:
+        host = host or self._host
+        if not host:
             return ""
         try:
             resp = requests.get(
-                "http://{}:1400/xml/device_description.xml".format(self._host),
+                "http://{}:1400/xml/device_description.xml".format(host),
                 timeout=self._http_timeout_s,
             )
             return resp.text
@@ -2049,20 +2062,20 @@ class LogicModule:
                 self._uuid = m.group(1)
         return self._uuid
 
-    def _verify_host_identity(self):
-        """Confirm the resolved IP (self._host) still belongs to the
-        speaker this instance is bound to.
+    def _verify_host_identity(self, host=None):
+        """Confirm the resolved IP (``host``, default self._host) still
+        belongs to the speaker this instance is bound to.
 
         Returns True when the identity is confirmed OR when there is
-        nothing to compare against (no cached UUID anywhere, so we
-        can't tell); returns False only on a POSITIVE mismatch — the
-        device at self._host answered /xml/device_description.xml
-        with a UDN that doesn't match the UUID we expect for
-        self._host_spec. That means DHCP has given this IP to a
-        different Sonos speaker; the caller clears self._host so the
-        next tick re-resolves via the admin registry (which matches
-        by UUID/MAC, not IP) instead of silently controlling the
-        wrong room.
+        nothing to compare against (no cached UUID anywhere); None when
+        the check could not run (speaker didn't answer) — the caller
+        proceeds but must not treat the IP as verified; False only on a
+        POSITIVE mismatch — the device answered with a UDN that doesn't
+        match the UUID we expect for self._host_spec. That means DHCP
+        has given this IP to a different Sonos speaker; the caller
+        clears self._host so the next tick re-resolves via the admin
+        registry (which matches by UUID/MAC, not IP) instead of
+        silently controlling the wrong room.
         """
         expected = ""
         rec = _admin_player_record(self._host_spec)
@@ -2074,16 +2087,27 @@ class LogicModule:
             expected = self._host_spec
         if not expected:
             return True  # Nothing to compare against — trust the resolver.
-        xml = self._fetch_device_xml()
+        xml = self._fetch_device_xml(host)
         if not xml:
-            # Transient network failure — don't falsely accuse. The
-            # tick retries next time; a persistently unreachable
-            # speaker is caught by the status poll that follows.
-            return True
+            # Transient network failure — don't falsely accuse, but don't
+            # vouch for the IP either; the next call checks again.
+            return None
         m = re.search(r"<UDN>uuid:([A-Za-z0-9_-]+)</UDN>", xml)
         if not m:
-            return True  # Non-Sonos reply or truncated — don't guess.
+            return None  # Non-Sonos reply or truncated — don't guess.
         return m.group(1) == expected
+
+    def _gate_host(self, host):
+        """Run the identity check for ``host`` unless it is already
+        verified. Returns False only on a positive mismatch."""
+        if not host or host == self._last_verified_host:
+            return True
+        result = self._verify_host_identity(host)
+        if result is False:
+            return False
+        if result is True:
+            self._last_verified_host = host
+        return True
 
     def _tick_work(self):
         # Keep the shared NOTIFY listener alive. It's class-level, so a
@@ -2099,13 +2123,8 @@ class LogicModule:
                 self._notify_port = rebound
             # Surface counters so the integrator can see in the debug
             # page whether rebinds are happening.
-            try:
-                if _listener_rebinds:
-                    self.debug.set("Notify rebinds", int(_listener_rebinds))
-                if _listener_last_crash:
-                    self.debug.set("Notify last crash", _listener_last_crash)
-            except Exception:
-                pass
+            if _listener_rebinds or _listener_last_crash:
+                self.fw.run_in_context(self._publish_listener_health, ())
         except Exception:
             # The watchdog must never cause a tick to fail — if the
             # rebind itself threw, the next tick tries again.
@@ -2130,14 +2149,12 @@ class LogicModule:
         # the IP has actually changed since the last confirmed check,
         # so steady-state cost is zero. A positive mismatch takes the
         # player offline this tick; next tick re-resolves cleanly.
-        if self._host != self._last_verified_host:
-            if not self._verify_host_identity():
-                self.fw.run_in_context(
-                    self._write_error, ("HOST_IDENTITY_MISMATCH",))
-                self._host = ""
-                self._last_verified_host = ""
-                return
-            self._last_verified_host = self._host
+        if not self._gate_host(self._host):
+            self.fw.run_in_context(
+                self._write_error, ("HOST_IDENTITY_MISMATCH",))
+            self._host = ""
+            self._last_verified_host = ""
+            return
 
         # Refresh the player's Sonos Zone Name. Cheap (one GET); also
         # picks up renames the user made in the Sonos app.
@@ -2435,6 +2452,14 @@ class LogicModule:
     def _publish_zone_name(self):
         self._publish_text("ZoneName", self._last_zone_name)
 
+    def _publish_listener_health(self):
+        if self.debug is None:
+            return
+        if _listener_rebinds:
+            self.debug.set("Notify rebinds", int(_listener_rebinds))
+        if _listener_last_crash:
+            self.debug.set("Notify last crash", _listener_last_crash)
+
     def _publish_sub_state(self):
         # Monotonic — the _sub_*_exp fields are stored on the monotonic
         # clock; comparing them against time.time() would produce
@@ -2456,6 +2481,8 @@ class LogicModule:
             self.debug.inc("Status polls")
             self.debug.timestamp("Last poll")
         self._online = online
+        if online:
+            self._clear_error_if_stale()
         if state:
             self._last_state = _normalize_state(state)
         if volume is not None:
@@ -2530,7 +2557,7 @@ class LogicModule:
 
     def _mark_active_station(self, idx, name=""):
         """Update the ActiveStation + ActiveStationName outputs after a
-        successful preset start. ``idx`` is the 1-based alphabetical
+        successful preset start. ``idx`` is the preset number
         position in the Admin library (0 = unknown); ``name`` is the
         preset's display name. Also persists the pair to the retentive
         store so the choice survives a HomeServer restart."""
@@ -2625,7 +2652,18 @@ class LogicModule:
             # every error write, which the HomeServer surfaced as a noisy
             # exception counter in the debug page.
             self.debug.set("Last error", str(code))
+        self._error_at = time.monotonic()
         self._publish_text("LastError", str(code))
+
+    def _clear_error_if_stale(self):
+        """LastError is "empty when healthy": a successful poll clears it,
+        but only once it has been visible for ERROR_HOLD_S so a KNX
+        visualisation actually gets to show a failed command."""
+        if self._error_at and time.monotonic() - self._error_at >= ERROR_HOLD_S:
+            self._error_at = 0.0
+            if self.debug is not None:
+                self.debug.set("Last error", "-")
+            self._publish_text("LastError", "")
 
     def _inc_debug(self, key):
         if self.debug is not None:

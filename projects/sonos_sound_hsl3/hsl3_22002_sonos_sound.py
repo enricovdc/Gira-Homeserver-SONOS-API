@@ -17,6 +17,7 @@ runs.
 import re
 import sys
 import threading
+import time
 
 import requests
 
@@ -401,6 +402,7 @@ class LogicModule:
         self._last_sleep_remaining = -1
         self._last_tv_mode = None
         self._last_led = None
+        self._error_at = 0.0  # monotonic time LastError was last set; 0 = clear
         self._last_battery_pct = None
         self._last_battery_charging = None
         self._last_group_volume = None
@@ -838,6 +840,13 @@ class LogicModule:
         if online != self._online:
             self._online = bool(online)
             self.fw.set_output("Online", 1 if self._online else 0)
+        # LastError is "empty when healthy": a good poll clears it once it
+        # has been visible long enough for a visualisation to show it.
+        if online and self._error_at and time.monotonic() - self._error_at >= 30:
+            self._error_at = 0.0
+            if self.debug is not None:
+                self.debug.set("Last error", "-")
+            self.fw.set_output("LastError", b"")
 
     def _mark_bass(self, val):
         v = int(val)
@@ -988,6 +997,7 @@ class LogicModule:
         # every error write.
         if self.debug is not None:
             self.debug.set("Last error", str(code))
+        self._error_at = time.monotonic()
         self.fw.set_output("LastError", to_iso_bytes(str(code)))
 
     def _inc_poll(self):

@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -371,6 +372,22 @@ class TestSonosPlayerLogicModule(unittest.TestCase):
         lm.debug = fw.create_debug_section()
         lm._write_error("PLAYER_UNREACHABLE")
         self.assertEqual(fw.outputs["LastError"], b"PLAYER_UNREACHABLE")
+
+    def test_last_error_clears_after_healthy_poll(self):
+        """One transient UNREACHABLE at night must not stay on LastError
+        until the next reboot — but a fresh error must stay visible long
+        enough for a visualisation to show it."""
+        fw = StubFramework()
+        lm = self.mod.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._write_error("UNREACHABLE")
+        lm._apply_status_poll(True, "PLAYING", 20, False, "", "")
+        self.assertEqual(fw.outputs["LastError"], b"UNREACHABLE")
+        lm._error_at -= self.mod.ERROR_HOLD_S + 1
+        lm._apply_status_poll(False, "", None, None, "", "")
+        self.assertEqual(fw.outputs["LastError"], b"UNREACHABLE")
+        lm._apply_status_poll(True, "PLAYING", 20, False, "", "")
+        self.assertEqual(fw.outputs["LastError"], b"")
 
     def test_mark_state_writes_bytes(self):
         fw = StubFramework()
@@ -1403,7 +1420,9 @@ class TestSonosAdmin(unittest.TestCase):
         self.assertNotIn("PersistedGroups", fw.stores)
         self.assertNotIn("PersistedCloud", fw.stores)
         self.assertNotIn("PersistedPlayerDefaults", fw.stores)
-        self.assertNotIn("PersistedSounds", fw.stores)
+        # Uploaded sounds have their own store so megabytes of audio
+        # can never block persisting players/presets.
+        self.assertIn("PersistedSounds", fw.stores)
         # Wipe registries to simulate a fresh start.
         with self.mod._registry_lock:
             self.mod._players.clear()
@@ -1456,6 +1475,58 @@ class TestSonosAdmin(unittest.TestCase):
             self.assertEqual(len(self.mod._players), 0)
             self.assertEqual(len(self.mod._stations), 0)
             self.assertEqual(len(self.mod._groups), 0)
+
+    def test_persist_writes_only_on_real_change(self):
+        """A discovery scan that only bumps lastSeen must not rewrite
+        flash; sounds are only re-encoded when the sound set changes."""
+        writes = []
+
+        class _CountingFw(StubFramework):
+            def set_store(inner, key, value):
+                writes.append(key)
+                StubFramework.set_store(inner, key, value)
+
+        fw = _CountingFw()
+        lm = self.mod.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        with self.mod._registry_lock:
+            self.mod._players["p1"] = {"id": "p1", "name": "", "ip": "10.0.0.1",
+                "mac": "", "uuid": "RINCON_P1", "model": "", "source": "ssdp",
+                "lastSeen": 1.0}
+        lm._persist()
+        self.assertEqual(sorted(writes), ["PersistedRegistry", "PersistedSounds"])
+        writes.clear()
+        with self.mod._registry_lock:
+            self.mod._players["p1"]["lastSeen"] = 2.0
+        lm._persist()
+        self.assertEqual(writes, [])
+        with self.mod._registry_lock:
+            self.mod._players["p1"]["zoneName"] = "Keuken"
+        lm._persist()
+        self.assertEqual(writes, ["PersistedRegistry"])
+
+    def test_add_sound_rejects_over_total_budget(self):
+        import base64
+        fw = StubFramework()
+        lm = self.mod.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        with self.mod._registry_lock:
+            for k in [k for k, r in self.mod._sounds.items()
+                      if r.get("source") != "builtin"]:
+                del self.mod._sounds[k]
+        chunk = base64.b64encode(b"x" * self.mod.MAX_SOUND_BYTES).decode()
+        n = self.mod.MAX_SOUNDS_TOTAL_BYTES // self.mod.MAX_SOUND_BYTES
+        for i in range(n):
+            lm.api_add_sound({"name": "s%d" % i, "data_b64": chunk})
+            time.sleep(0.002)  # ids are millisecond timestamps
+        try:
+            with self.assertRaises(ValueError):
+                lm.api_add_sound({"name": "one too many", "data_b64": chunk})
+        finally:
+            with self.mod._registry_lock:
+                for k in [k for k, r in self.mod._sounds.items()
+                          if r.get("source") != "builtin"]:
+                    del self.mod._sounds[k]
 
     def test_load_persisted_migrates_from_legacy_stores(self):
         """Upgrade path: an installation that persisted under the old
@@ -1882,6 +1953,72 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
         # First "prev" from a never-started player → wraps to last preset.
         lm._active_station = 0
         lm._action_step_preset(-1); self.assertEqual(calls[-1], 3)
+
+    def test_global_preset_numbers_are_stable(self):
+        """A KNX button wired to StartRadio=12 must keep playing the same
+        station when someone adds a preset that sorts before it, removes
+        another one, or renames it."""
+        fw = StubFramework()
+        lm = self.admin.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        with self.admin._registry_lock:
+            self.admin._stations.clear()
+        lm.api_add_station({"name": "Radio 2", "uri": "http://r2"})
+        time.sleep(0.002)
+        lm.api_add_station({"name": "Radio 1", "uri": "http://r1"})
+        time.sleep(0.002)
+        self.assertEqual(self.admin.get_station(1)["uri"], "http://r2")
+        self.assertEqual(self.admin.get_station(2)["uri"], "http://r1")
+        # "100% NL" sorts first alphabetically — must NOT renumber.
+        lm.api_add_station({"name": "100% NL", "uri": "http://nl"})
+        self.assertEqual(self.admin.get_station(1)["uri"], "http://r2")
+        self.assertEqual(self.admin.get_station(2)["uri"], "http://r1")
+        self.assertEqual(self.admin.get_station(3)["uri"], "http://nl")
+        # Removing #1 leaves a gap instead of shifting #2 down.
+        sid1 = self.admin.get_station(1)["id"]
+        lm.api_remove_station(sid1)
+        self.assertIsNone(self.admin.get_station(1))
+        self.assertEqual(self.admin.get_station(2)["uri"], "http://r1")
+        self.assertEqual(self.admin.get_station_indices(), [2, 3])
+        # The UI list carries the StartRadio number (global = num + 10).
+        listed = lm.api_list_stations()["stations"]
+        self.assertEqual([s["index"] for s in listed], [12, 13])
+        # Renumber from the UI; collisions are refused.
+        sid_nl = self.admin.get_station(3)["id"]
+        with self.assertRaises(ValueError):
+            lm.api_update_station(sid_nl, {"index": 12})
+        with self.assertRaises(ValueError):
+            lm.api_update_station(sid_nl, {"index": 5})
+        lm.api_update_station(sid_nl, {"index": 11})
+        self.assertEqual(self.admin.get_station(1)["uri"], "http://nl")
+
+    def test_legacy_library_keeps_alphabetical_numbers(self):
+        """A library persisted before stable numbers existed must load with
+        exactly the alphabetical numbering it used to have, so existing KNX
+        wiring keeps working after the upgrade."""
+        class _Slot:
+            def __init__(self, v): self.value = v
+        class _Store:
+            def __init__(self, d): self._d = d
+            def __getitem__(self, k): return _Slot(self._d.get(k, b""))
+        fw = StubFramework()
+        lm = self.admin.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        with self.admin._registry_lock:
+            self.admin._stations.clear()
+        envelope = {"v": 1, "players": [], "groups": [], "cloud": {},
+                    "defaults": {}, "stations": [
+                        {"id": "s_b", "name": "Bravo", "uri": "http://b"},
+                        {"id": "s_c", "name": "charlie", "uri": "http://c"},
+                        {"id": "s_a", "name": "Alpha", "uri": "http://a"},
+                    ]}
+        lm._load_persisted(_Store({
+            "PersistedRegistry": json.dumps(envelope).encode("iso-8859-15")}))
+        self.assertEqual(self.admin.get_station(1)["uri"], "http://a")
+        self.assertEqual(self.admin.get_station(2)["uri"], "http://b")
+        self.assertEqual(self.admin.get_station(3)["uri"], "http://c")
+        with self.admin._registry_lock:
+            self.admin._stations.clear()
 
     def test_per_player_preset_lookup_isolated_from_global(self):
         """With a player_spec, slots 1..10 are per-player; global presets
@@ -2388,10 +2525,10 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
         # Module-level get_sound_bytes returns the bytes
         sid = r["sound"]["id"]
         self.assertEqual(self.admin.get_sound_bytes(sid), payload)
-        # The publish/persist happened in node context — sounds ride
-        # along in the atomic PersistedRegistry envelope.
-        self.assertIn("PersistedRegistry", fw.stores)
-        self.assertIn(b'"sounds"', fw.stores["PersistedRegistry"])
+        # The publish/persist happened in node context; sounds have
+        # their own store, outside the players/presets envelope.
+        self.assertIn("PersistedSounds", fw.stores)
+        self.assertNotIn(b'"sounds"', fw.stores["PersistedRegistry"])
         # Round-trip through the retentive store
         with self.admin._registry_lock:
             self.admin._sounds.clear()
@@ -2832,13 +2969,18 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
         lm._host = "10.0.0.11"
 
         calls = []
-        def fake_soap(service, action, envelope):
-            # Capture (current self._host, action, payload-substring).
-            calls.append((lm._host, action, envelope))
+        own_host_seen = set()
+        def fake_soap(service, action, envelope, host=None):
+            # Capture (target host, action, payload-substring).
+            calls.append((host or lm._host, action, envelope))
+            own_host_seen.add(lm._host)
             return (True, "", "")
         lm._soap = fake_soap
 
         lm._action_group_form(1)  # Form by index
+        # The player's own host must never be swapped out mid-action:
+        # other worker threads (tick, volume) read it concurrently.
+        self.assertEqual(own_host_seen, {"10.0.0.11"})
 
         # Each member got exactly one SetAVTransportURI; master did not.
         member_hosts = {h for (h, a, _) in calls if a == "SetAVTransportURI"}
@@ -3092,7 +3234,7 @@ class TestPlayerHostResolution(unittest.TestCase):
         lm._host_spec = "RINCON_AAAA"
         lm._host = "10.0.0.50"
         # No admin record present → verify compares against the spec.
-        lm._fetch_device_xml = lambda: (
+        lm._fetch_device_xml = lambda *a: (
             "<root><device><UDN>uuid:RINCON_BBBB</UDN></device></root>"
         )
         self.assertFalse(lm._verify_host_identity())
@@ -3103,7 +3245,7 @@ class TestPlayerHostResolution(unittest.TestCase):
         lm.debug = fw.create_debug_section()
         lm._host_spec = "RINCON_AAAA"
         lm._host = "10.0.0.50"
-        lm._fetch_device_xml = lambda: (
+        lm._fetch_device_xml = lambda *a: (
             "<root><device><UDN>uuid:RINCON_AAAA</UDN></device></root>"
         )
         self.assertTrue(lm._verify_host_identity())
@@ -3118,7 +3260,7 @@ class TestPlayerHostResolution(unittest.TestCase):
         lm.debug = fw.create_debug_section()
         lm._host_spec = "kitchen"
         lm._host = "10.0.0.50"
-        lm._fetch_device_xml = lambda: (
+        lm._fetch_device_xml = lambda *a: (
             "<root><device><UDN>uuid:RINCON_BBBB</UDN></device></root>"
         )
         self.assertTrue(lm._verify_host_identity())
@@ -3131,8 +3273,37 @@ class TestPlayerHostResolution(unittest.TestCase):
         lm.debug = fw.create_debug_section()
         lm._host_spec = "RINCON_AAAA"
         lm._host = "10.0.0.50"
-        lm._fetch_device_xml = lambda: ""
-        self.assertTrue(lm._verify_host_identity())
+        lm._fetch_device_xml = lambda *a: ""
+        # None = "couldn't check": not a mismatch, but not a pass either.
+        self.assertIsNone(lm._verify_host_identity())
+        # The command still goes out, but the IP stays unverified so the
+        # next call checks again once the speaker answers.
+        self.assertTrue(lm._gate_host("10.0.0.50"))
+        self.assertEqual(lm._last_verified_host, "")
+
+    def test_command_soap_blocked_on_identity_mismatch(self):
+        """A KNX command right after a DHCP swap (on_calc re-resolved
+        self._host to an IP now owned by another speaker) must not
+        reach that speaker — the gate lives in _soap, not just the tick."""
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._host_spec = "RINCON_AAAA"
+        lm._host = "10.0.0.50"
+        lm._fetch_device_xml = lambda *a: (
+            "<root><device><UDN>uuid:RINCON_BBBB</UDN></device></root>"
+        )
+        posted = []
+        orig_post = self.player.requests.post
+        self.player.requests.post = lambda *a, **kw: posted.append(a) or None
+        try:
+            ok, _body, err = lm._soap("AVTransport", "Play", self.player.ENV_PLAY)
+        finally:
+            self.player.requests.post = orig_post
+        self.assertFalse(ok)
+        self.assertEqual(err, "HOST_IDENTITY_MISMATCH")
+        self.assertEqual(posted, [])
+        self.assertEqual(lm._host, "")
 
     def test_notify_listener_watchdog_rebinds_dead_thread(self):
         """Long-term stability: BaseHTTPServer.serve_forever can
@@ -3227,7 +3398,7 @@ class TestPlayerHostResolution(unittest.TestCase):
         lm.debug = fw.create_debug_section()
         lm._host_spec = "kitchen"
         lm._host = "10.0.0.50"
-        lm._fetch_device_xml = lambda: (
+        lm._fetch_device_xml = lambda *a: (
             "<root><device><UDN>uuid:RINCON_WRONG</UDN></device></root>"
         )
         self.assertFalse(lm._verify_host_identity())

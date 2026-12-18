@@ -294,8 +294,63 @@ def resolve_host(spec):
     return ""
 
 
+def _assign_nums(registry):
+    """Give every record a stable ``num`` — the number a KNX button sends.
+    Caller holds _registry_lock. Numbers never change once assigned, so
+    adding "100% NL" can't shift what StartRadio=13 plays. Records that
+    lack one get numbers after the highest in use, in alphabetical order:
+    a library saved before numbers existed keeps exactly the alphabetical
+    numbering it had."""
+    used = set()
+    missing = []
+    for rec in registry.values():
+        n = rec.get("num")
+        if type(n) is int and n >= 1 and n not in used:
+            used.add(n)
+        else:
+            missing.append(rec)
+    nxt = max(used) if used else 0
+    for rec in sorted(missing, key=lambda r: (r.get("name") or "").lower()):
+        nxt += 1
+        rec["num"] = nxt
+
+
+def _by_num(registry):
+    """Records sorted by their stable number. Caller holds _registry_lock."""
+    _assign_nums(registry)
+    return sorted(registry.values(), key=lambda r: r["num"])
+
+
+def _find_num(registry, n):
+    _assign_nums(registry)
+    for rec in registry.values():
+        if rec["num"] == n:
+            return rec
+    return None
+
+
+def _max_num(registry):
+    _assign_nums(registry)
+    return max((r["num"] for r in registry.values()), default=0)
+
+
+def _set_num(registry, rec, value):
+    """Renumber ``rec`` (from the admin UI). Caller holds _registry_lock."""
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("number must be a whole number")
+    if not 1 <= n <= 9999:
+        raise ValueError("number out of range")
+    for other in registry.values():
+        if other is not rec and other.get("num") == n:
+            raise ValueError("number {} is already used by '{}'".format(
+                n, other.get("name", "")))
+    rec["num"] = n
+
+
 def get_group(index_or_name):
-    """Return a group preset by alphabetical index (1..N) or by name
+    """Return a group preset by its stable number or by name
     (case-insensitive). The record is a dict:
 
         {
@@ -315,11 +370,8 @@ def get_group(index_or_name):
         return None
     with _registry_lock:
         if key.isdigit():
-            idx = int(key)
-            sorted_groups = sorted(_groups.values(), key=lambda g: g["name"].lower())
-            if 1 <= idx <= len(sorted_groups):
-                return dict(sorted_groups[idx - 1])
-            return None
+            rec = _find_num(_groups, int(key))
+            return dict(rec) if rec else None
         for rec in _groups.values():
             if rec["name"].lower() == key.lower():
                 return dict(rec)
@@ -349,9 +401,13 @@ def get_player_record(spec):
                 if rec.get("mac") == norm:
                     return dict(rec)
             return None
+        # UUID before name, same priority as resolve_host.
+        for rec in _players.values():
+            if rec.get("uuid") == spec:
+                return dict(rec)
         lower = spec.lower()
         for rec in _players.values():
-            if rec.get("name", "").lower() == lower or rec.get("uuid") == spec:
+            if rec.get("name", "").lower() == lower:
                 return dict(rec)
     return None
 
@@ -416,7 +472,7 @@ def get_station(index_or_name, player_spec=None):
     if not key:
         return None
     with _registry_lock:
-        sorted_stations = sorted(_stations.values(), key=lambda s: s["name"].lower())
+        sorted_stations = _by_num(_stations)
         player_presets = []
         if player_spec:
             prec = get_player_record(player_spec) or {}
@@ -437,17 +493,18 @@ def get_station(index_or_name, player_spec=None):
                                     "index":    idx,
                                     "scope":    "player"}
                     return None
-                # ≥11 → global at offset (idx - 10).
-                gidx = idx - PER_PLAYER_PRESET_SLOTS
-                if 1 <= gidx <= len(sorted_stations):
-                    rec = dict(sorted_stations[gidx - 1])
+                # ≥11 → global preset number (idx - 10).
+                found = _find_num(_stations, idx - PER_PLAYER_PRESET_SLOTS)
+                if found:
+                    rec = dict(found)
                     rec["index"] = idx
                     rec["scope"] = "global"
                     return rec
                 return None
             # Legacy global-only mapping.
-            if 1 <= idx <= len(sorted_stations):
-                rec = dict(sorted_stations[idx - 1])
+            found = _find_num(_stations, idx)
+            if found:
+                rec = dict(found)
                 rec["index"] = idx
                 rec["scope"] = "global"
                 return rec
@@ -463,10 +520,10 @@ def get_station(index_or_name, player_spec=None):
                         "type":     p["type"],
                         "index":    p["slot"],
                         "scope":    "player"}
-        for i, rec in enumerate(sorted_stations, start=1):
+        for rec in sorted_stations:
             if rec["name"].lower() == lower:
                 r = dict(rec)
-                r["index"] = (PER_PLAYER_PRESET_SLOTS + i) if player_spec else i
+                r["index"] = rec["num"] + (PER_PLAYER_PRESET_SLOTS if player_spec else 0)
                 r["scope"] = "global"
                 return r
     return None
@@ -480,8 +537,8 @@ def get_station_count(player_spec=None):
     count for backward compatibility."""
     with _registry_lock:
         if player_spec:
-            return PER_PLAYER_PRESET_SLOTS + len(_stations)
-        return len(_stations)
+            return PER_PLAYER_PRESET_SLOTS + _max_num(_stations)
+        return _max_num(_stations)
 
 
 def get_station_indices(player_spec=None):
@@ -491,14 +548,12 @@ def get_station_indices(player_spec=None):
     per-player slots (1..10) come first, then every global preset
     starting at 11. Without ``player_spec``: 1..len(global)."""
     with _registry_lock:
-        gcount = len(_stations)
+        nums = [r["num"] for r in _by_num(_stations)]
         if not player_spec:
-            return list(range(1, gcount + 1))
+            return nums
         prec = get_player_record(player_spec) or {}
         player_slots = sorted(p["slot"] for p in _player_preset_list(prec))
-        global_idxs = list(range(PER_PLAYER_PRESET_SLOTS + 1,
-                                 PER_PLAYER_PRESET_SLOTS + 1 + gcount))
-        return player_slots + global_idxs
+        return player_slots + [PER_PLAYER_PRESET_SLOTS + n for n in nums]
 
 
 # ---------------------------------------------------------------------------
@@ -515,10 +570,14 @@ def get_station_indices(player_spec=None):
 # budget; 2 MB is plenty for a 10-second clip at decent quality. The
 # upload form in the web UI shows the limit.
 MAX_SOUND_BYTES = 2 * 1024 * 1024
+# Total budget for all uploaded sounds together. They live base64-encoded
+# in one retentive store; the SDK documents no store size limit, so stay
+# conservative.
+MAX_SOUNDS_TOTAL_BYTES = 8 * 1024 * 1024
 
 
 def get_sound(index_or_name):
-    """Return a sound record (incl. 1-based alphabetical ``index``) by
+    """Return a sound record (incl. its stable ``index``) by
     numeric index or by case-insensitive name. None when not found."""
     if index_or_name is None:
         return None
@@ -526,25 +585,24 @@ def get_sound(index_or_name):
     if not key:
         return None
     with _registry_lock:
-        sorted_sounds = sorted(_sounds.values(), key=lambda s: s["name"].lower())
         if key.isdigit():
-            idx = int(key)
-            if 1 <= idx <= len(sorted_sounds):
-                rec = _public_sound(sorted_sounds[idx - 1])
-                rec["index"] = idx
+            found = _find_num(_sounds, int(key))
+            if found:
+                rec = _public_sound(found)
+                rec["index"] = found["num"]
                 return rec
             return None
-        for i, rec in enumerate(sorted_sounds, start=1):
+        for rec in _by_num(_sounds):
             if rec["name"].lower() == key.lower():
                 r = _public_sound(rec)
-                r["index"] = i
+                r["index"] = rec["num"]
                 return r
     return None
 
 
 def get_sound_count():
     with _registry_lock:
-        return len(_sounds)
+        return _max_num(_sounds)
 
 
 def _public_sound(rec):
@@ -1121,6 +1179,7 @@ details.group-add .row { margin-top: 6px; }
             letter-spacing: 0.5px; }
 .fav-title { font-size: 12px; color: #202020; word-break: break-word; }
 .fav-actions { display: flex; gap: 4px; flex-wrap: nowrap; }
+input.num { width: 64px; font-weight: bold; }
 .fav-actions button.small { white-space: nowrap; }
 
 /* Two-column "grid" used by the Cloud section */
@@ -1179,9 +1238,11 @@ details.group-add .row { margin-top: 6px; }
       <code>StartRadioName</code> (string, case-insensitive).
       Global presets start at index <strong>11</strong> — indices 1..10
       are reserved for the <em>per-player presets</em> configured on
-      each player card above. So <code>StartRadio = 14</code> always
-      means "the third global preset" on every player.
-      Adding or removing entries re-numbers the alphabetical index.
+      each player card above. <code>StartRadio = 14</code> plays the
+      preset shown as #14, on every player.
+      Each preset keeps its number: adding or removing other presets
+      never shifts it. Edit the <strong>#</strong> to move a preset to
+      a specific number.
     </p>
     <table id="stations">
       <thead><tr>
@@ -1532,18 +1593,16 @@ async function refreshStations() {
   const r = await api('GET', '/api/stations');
   const tbody = document.querySelector('#stations tbody');
   tbody.innerHTML = '';
-  // The Admin sorts stations alphabetically by name (case-insensitive)
-  // before exposing them to LBS 22000's get_station(idx). Renders the
-  // same order here so the # column matches what the Player block sees.
-  const sorted = [...r.stations].sort(
-    (a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase())
-  );
-  sorted.forEach((s, i) => {
+  // s.index is the fixed number StartRadio expects (11+); the server
+  // already returns the list in that order. Editable so a preset can be
+  // moved to a specific KNX number.
+  const sorted = r.stations;
+  sorted.forEach((s) => {
     const tr = document.createElement('tr');
     const hasMeta = !!(s.metadata && s.metadata.length > 0);
     const ptype = s.type || '';
     tr.innerHTML =
-      '<td><strong>' + (i + 1) + '</strong></td>' +
+      '<td><input class="num" type="number" min="11" data-sedit="' + esc(s.id) + '" data-field="index" value="' + esc(s.index) + '"></td>' +
       '<td>' + (ptype ? '<span class="fav-type">' + esc(ptype) + '</span>' : '<span class="muted">—</span>') + '</td>' +
       '<td><input data-sedit="' + esc(s.id) + '" data-field="name" value="' + esc(s.name) + '"></td>' +
       '<td><input data-sedit="' + esc(s.id) + '" data-field="uri"  value="' + esc(s.uri)  + '"></td>' +
@@ -1586,7 +1645,7 @@ async function refreshSounds() {
   for (const s of (r.sounds || [])) {
     const tr = document.createElement('tr');
     tr.innerHTML =
-      '<td><strong>' + s.index + '</strong></td>' +
+      '<td><input class="num" type="number" min="1" data-snd-edit="' + esc(s.id) + '" data-field="index" value="' + esc(s.index) + '"></td>' +
       '<td><input data-snd-edit="' + esc(s.id) + '" data-field="name" value="' + esc(s.name) + '"></td>' +
       '<td><code>' + esc(s.filename) + '</code></td>' +
       '<td>' + fmtSize(s.size) + '</td>' +
@@ -1682,10 +1741,8 @@ async function refreshGroups() {
   // Now the table itself.
   const tbody = document.querySelector('#groups tbody');
   tbody.innerHTML = '';
-  const sorted = [...r.groups].sort(
-    (a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase())
-  );
-  sorted.forEach((g, i) => {
+  const sorted = r.groups;
+  sorted.forEach((g) => {
     const tr = document.createElement('tr');
     const masterLabel = _playerIndex[g.master] || g.master || '(?)';
     const memberLabels = (g.members || []).map(id => _playerIndex[id] || id);
@@ -1693,7 +1750,7 @@ async function refreshGroups() {
       ? memberLabels.map(l => esc(l)).join(', ')
       : '<span class="empty">none</span>';
     tr.innerHTML =
-      '<td><strong>' + (i + 1) + '</strong></td>' +
+      '<td><input class="num" type="number" min="1" data-gedit="' + esc(g.id) + '" data-field="index" value="' + esc(g.index) + '"></td>' +
       '<td><input data-gedit="' + esc(g.id) + '" data-field="name" value="' + esc(g.name) + '"></td>' +
       '<td>' + esc(masterLabel) + '</td>' +
       '<td class="group-members-display">' + memberHtml + '</td>' +
@@ -1826,6 +1883,8 @@ document.addEventListener('change', async (ev) => {
     try { await api('PATCH', '/api/groups/' + encodeURIComponent(t.dataset.gedit),
                     { [t.dataset.field]: t.value }); toast('Saved'); }
     catch (e) { toast(e.message, true); }
+    // Re-sort after a renumber, or put the old number back on error.
+    if (t.dataset.field === 'index') await refreshGroups();
   }
 });
 
@@ -1846,11 +1905,13 @@ document.addEventListener('change', async (ev) => {
     try { await api('PATCH', '/api/stations/' + encodeURIComponent(t.dataset.sedit),
                     { [t.dataset.field]: t.value }); toast('Saved'); }
     catch (e) { toast(e.message, true); }
+    if (t.dataset.field === 'index') await refreshStations();
   }
   if (t.dataset.sndEdit) {
     try { await api('PATCH', '/api/sounds/' + encodeURIComponent(t.dataset.sndEdit),
                     { [t.dataset.field]: t.value }); toast('Saved'); }
     catch (e) { toast(e.message, true); }
+    if (t.dataset.field === 'index') await refreshSounds();
   }
   // Per-player preset inline edit: name OR uri changed on an already-
   // configured slot. Re-PUT the whole record (name + uri are both
@@ -2496,6 +2557,11 @@ class LogicModule:
         self._discovery_timeout = 4
         self._last_discovery_at = 0.0
         self._last_discovered = []   # list of {ip, uuid, model}
+        # What was last written to each store, so _persist only touches
+        # flash when the content actually changed.
+        self._persisted_core = None
+        self._persisted_sound_sig = None
+        self._has_error = False
 
     # ----- HSL3 entry points -----------------------------------------------
 
@@ -2527,7 +2593,7 @@ class LogicModule:
         # Start HTTP server.
         bound = self._start_server(port)
         if bound is None:
-            self.fw.set_output("LastError", b"PORT_BIND_FAILED")
+            self._write_error("PORT_BIND_FAILED")
             self.debug.set("Admin URL", "PORT_BIND_FAILED")
             self.logger.error("Admin: could not bind HTTP port; UI disabled")
             return
@@ -2623,7 +2689,7 @@ class LogicModule:
         bound = self._start_server(self.listener_port or 0)
         if bound is None:
             try:
-                self.fw.set_output("LastError", b"PORT_BIND_FAILED")
+                self._write_error("PORT_BIND_FAILED")
             except Exception:
                 pass
             try:
@@ -2632,6 +2698,7 @@ class LogicModule:
                 pass
             return
         self.listener_port = bound
+        self._clear_error()
         try:
             self.fw.set_output("ListenPort", float(bound))
         except Exception:
@@ -2728,6 +2795,7 @@ class LogicModule:
 
     def _post_discovery(self, discovered):
         n = len(discovered)
+        self._clear_error()
         if self.debug is not None:
             self.debug.set("Last discovery", time.strftime("%H:%M:%S"))
             self.debug.set("Discovered", float(n))
@@ -2824,7 +2892,11 @@ class LogicModule:
             groups_data   = envelope.get("groups", [])
             cloud_data    = envelope.get("cloud", {})
             defaults_data = envelope.get("defaults", {})
-            sounds_data   = envelope.get("sounds", [])
+            # Sounds live in their own store; an envelope written by the
+            # short-lived build that bundled them is still honoured.
+            sounds_data   = _safe_json(_read_str("PersistedSounds"), None)
+            if sounds_data is None:
+                sounds_data = envelope.get("sounds", [])
         else:
             # Legacy per-store layout. Each store can be out of sync
             # with the others (that's exactly the bug we're fixing),
@@ -2900,6 +2972,10 @@ class LogicModule:
                     rec["_data"] = data
                     rec["size"] = len(data)
                     _sounds[rec["id"]] = rec
+            # Libraries saved before stable numbers existed get them now,
+            # in the alphabetical order they were numbered by until then.
+            for reg in (_stations, _groups, _sounds):
+                _assign_nums(reg)
 
     def _persist(self):
         """Serialize every registry to the single envelope store
@@ -2914,35 +2990,33 @@ class LogicModule:
         ``playerId`` references.
         """
         with _registry_lock:
-            # Build the uploaded-sounds payload: skip built-ins (they
-            # re-seed on each boot) and re-encode the audio bytes as
-            # base64 so the value is JSON-safe.
-            import base64 as _b64
-            sound_payload = []
-            for rec in _sounds.values():
-                if rec.get("source") == "builtin":
-                    continue
-                data = rec.get("_data") or b""
-                sound_payload.append({
-                    "id":       rec["id"],
-                    "name":     rec["name"],
-                    "filename": rec.get("filename", ""),
-                    "source":   rec.get("source", "uploaded"),
-                    "size":     len(data),
-                    "mime":     rec.get("mime", "audio/wav"),
-                    "data_b64": _b64.b64encode(data).decode("ascii"),
-                })
+            for reg in (_stations, _groups, _sounds):
+                _assign_nums(reg)
             envelope = {
                 "v":        1,
-                "players":  list(_players.values()),
+                # lastSeen changes on every discovery scan but nothing
+                # reads it; persisting it would force a flash write every
+                # AutoDiscoverInterval even when nothing else changed.
+                "players":  [{k: v for k, v in r.items() if k != "lastSeen"}
+                             for r in _players.values()],
                 "stations": list(_stations.values()),
                 "groups":   list(_groups.values()),
                 "cloud":    dict(_cloud),
                 "defaults": dict(_player_defaults),
-                "sounds":   sound_payload,
             }
+            # Uploaded sounds go to their own store: they can be megabytes
+            # of base64, and keeping them out of the envelope means a
+            # sound problem can never block persisting players/presets.
+            # Bytes are immutable, so the refs stay valid outside the lock.
+            uploaded = [
+                (r["id"], r["name"], r.get("filename", ""),
+                 r.get("source", "uploaded"), r.get("mime", "audio/wav"),
+                 r["num"], r.get("_data") or b"")
+                for r in _sounds.values() if r.get("source") != "builtin"
+            ]
             try:
-                payload = json.dumps(envelope, separators=(",", ":"))
+                core_json = json.dumps(envelope, separators=(",", ":"),
+                                       sort_keys=True)
             except (TypeError, ValueError) as exc:
                 # Should never happen — every record is plain str/int/bool/
                 # list/dict — but never let a JSON encode failure break the
@@ -2952,16 +3026,38 @@ class LogicModule:
                 except Exception:
                     pass
                 return
-        try:
-            self.fw.set_store(
-                "PersistedRegistry",
-                payload.encode("iso-8859-15", "replace"),
-            )
-        except Exception as exc:  # noqa: BLE001
+        if core_json != self._persisted_core:
             try:
-                self.logger.warning("Persist set_store failed: %s", exc)
-            except Exception:
-                pass
+                self.fw.set_store(
+                    "PersistedRegistry",
+                    core_json.encode("iso-8859-15", "replace"),
+                )
+                self._persisted_core = core_json
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    self.logger.warning("Persist set_store failed: %s", exc)
+                except Exception:
+                    pass
+        sound_sig = tuple(sorted((sid, name, fn, src, mime, num, len(data))
+                                 for sid, name, fn, src, mime, num, data in uploaded))
+        if sound_sig != self._persisted_sound_sig:
+            import base64 as _b64
+            payload = [{
+                "id": sid, "name": name, "filename": fn, "source": src,
+                "size": len(data), "mime": mime, "num": num,
+                "data_b64": _b64.b64encode(data).decode("ascii"),
+            } for sid, name, fn, src, mime, num, data in uploaded]
+            try:
+                self.fw.set_store(
+                    "PersistedSounds",
+                    json.dumps(payload, separators=(",", ":")).encode("ascii"),
+                )
+                self._persisted_sound_sig = sound_sig
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    self.logger.warning("Persist sounds failed: %s", exc)
+                except Exception:
+                    pass
 
     def _sync_async(self):
         """Convenience for HTTP-thread mutations: re-publish counters AND
@@ -2973,7 +3069,15 @@ class LogicModule:
         self.fw.run_in_context(_do, ())
 
     def _write_error(self, msg):
+        self._has_error = True
         self.fw.set_output("LastError", msg.encode("iso-8859-15", "replace"))
+
+    def _clear_error(self):
+        """LastError is "empty when healthy" — cleared once the failing
+        thing (discovery, HTTP bind) works again."""
+        if self._has_error:
+            self._has_error = False
+            self.fw.set_output("LastError", b"")
 
     def _decode(self, value):
         if value is None:
@@ -3019,8 +3123,12 @@ class LogicModule:
 
     def api_list_stations(self):
         with _registry_lock:
-            stations = list(_stations.values())
-        return {"ok": True, "stations": sorted(stations, key=lambda s: s["name"].lower())}
+            stations = [dict(r) for r in _by_num(_stations)]
+        # "index" is the number a Player block's StartRadio expects:
+        # global presets sit above the per-player slots 1..10.
+        for s in stations:
+            s["index"] = s["num"] + PER_PLAYER_PRESET_SLOTS
+        return {"ok": True, "stations": stations}
 
     def api_add_player(self, body):
         name = (body.get("name") or "").strip()
@@ -3146,6 +3254,7 @@ class LogicModule:
                "metadata": metadata, "type": ptype}
         with _registry_lock:
             _stations[sid] = rec
+            _assign_nums(_stations)
         self._sync_async()
         return {"ok": True, "station": rec}
 
@@ -3224,6 +3333,15 @@ class LogicModule:
                 rec["metadata"] = body["metadata"] or ""
             if "uri" in body:
                 rec["uri"] = (body["uri"] or "").strip()
+            if "index" in body:
+                try:
+                    idx = int(body["index"])
+                except (TypeError, ValueError):
+                    raise ValueError("number must be a whole number")
+                if idx <= PER_PLAYER_PRESET_SLOTS:
+                    raise ValueError("global preset numbers start at {}".format(
+                        PER_PLAYER_PRESET_SLOTS + 1))
+                _set_num(_stations, rec, idx - PER_PLAYER_PRESET_SLOTS)
         self._sync_async()
         return {"ok": True}
 
@@ -3307,11 +3425,10 @@ class LogicModule:
 
     def api_list_groups(self):
         with _registry_lock:
-            groups = list(_groups.values())
-        return {
-            "ok": True,
-            "groups": sorted(groups, key=lambda g: g["name"].lower()),
-        }
+            groups = [dict(r) for r in _by_num(_groups)]
+        for g in groups:
+            g["index"] = g["num"]
+        return {"ok": True, "groups": groups}
 
     def api_add_group(self, body):
         name = (body.get("name") or "").strip()
@@ -3335,6 +3452,7 @@ class LogicModule:
             gid = "g_" + str(int(time.time() * 1000))
             rec = {"id": gid, "name": name, "master": master, "members": members}
             _groups[gid] = rec
+            _assign_nums(_groups)
         self._sync_async()
         return {"ok": True, "group": rec}
 
@@ -3362,6 +3480,8 @@ class LogicModule:
                     if pid not in known:
                         raise ValueError("unknown player id: {}".format(pid))
                 rec["members"] = [m for m in v if m != rec.get("master")]
+            if "index" in body:
+                _set_num(_groups, rec, body["index"])
         self._sync_async()
         return {"ok": True, "group": rec}
 
@@ -3431,11 +3551,11 @@ class LogicModule:
 
     def api_list_sounds(self):
         with _registry_lock:
-            sorted_sounds = sorted(_sounds.values(), key=lambda s: s["name"].lower())
+            sorted_sounds = _by_num(_sounds)
         out = []
-        for i, rec in enumerate(sorted_sounds, start=1):
+        for rec in sorted_sounds:
             pub = _public_sound(rec)
-            pub["index"] = i
+            pub["index"] = rec["num"]
             out.append(pub)
         return {"ok": True, "sounds": out, "maxBytes": MAX_SOUND_BYTES}
 
@@ -3477,7 +3597,15 @@ class LogicModule:
             "_data":    data,
         }
         with _registry_lock:
+            used = sum(len(r.get("_data") or b"") for r in _sounds.values()
+                       if r.get("source") != "builtin")
+            if used + len(data) > MAX_SOUNDS_TOTAL_BYTES:
+                raise ValueError(
+                    "total uploaded audio would exceed {} bytes; "
+                    "remove a sound first".format(MAX_SOUNDS_TOTAL_BYTES)
+                )
             _sounds[sid] = rec
+            _assign_nums(_sounds)
         self._sync_async()
         return {"ok": True, "sound": _public_sound(rec)}
 
@@ -3491,6 +3619,8 @@ class LogicModule:
                 if not v:
                     raise ValueError("name cannot be empty")
                 rec["name"] = v
+            if "index" in body:
+                _set_num(_sounds, rec, body["index"])
         self._sync_async()
         return {"ok": True, "sound": _public_sound(rec)}
 
