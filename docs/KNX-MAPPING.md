@@ -64,15 +64,15 @@ KNX group address whose flipping drives the action.
 
 | GA | DPT | Input | Description |
 | --- | --- | --- | --- |
-| 5/0/40 | 5.010 | `StartRadio`     | 1..10 = per-player preset slot configured on this player's Admin card; 11..(10+N) = global preset (alphabetical). The same global index points at the same preset on every player. |
+| 5/0/40 | 5.010 | `StartRadio`     | 1..10 = per-player preset slot configured on this player's Admin card; 11+ = global preset with that number (the `#` column in the Admin UI). The same global index points at the same preset on every player. |
 | 5/0/41 | 16.001 | `StartRadioName` | Preset name (case-insensitive). Per-player names win over a global of the same name. |
-| 5/0/45 | 5.010 | `PlaySound`       | Alphabetical index of a notification clip in the Admin Sounds library. Triggers the Sonos native announcement (or snapshot/restore on S1). |
+| 5/0/45 | 5.010 | `PlaySound`       | Number (`#` column) of a notification clip in the Admin Sounds library. Triggers the Sonos native announcement (or snapshot/restore on S1). |
 
 ### Group presets
 
 | GA | DPT | Input | Description |
 | --- | --- | --- | --- |
-| 5/0/50 | 5.010 | `GroupPreset`     | Alphabetical index of a group preset (master + members defined in the Admin UI) |
+| 5/0/50 | 5.010 | `GroupPreset`     | Number (`#` column) of a group preset (master + members defined in the Admin UI) |
 | 5/0/51 | 16.001 | `GroupPresetName` | Group preset by name |
 | 5/0/52 | 1.001 | `Ungroup`         | Rising edge breaks this player out of its zone group |
 
@@ -241,7 +241,8 @@ Wall plates with discrete physical buttons:
 Each button triggers a small logic block that writes the corresponding
 index to `StartRadio`. The Admin holds two registries: each player's
 **per-player presets** (slots 1..10, shown on the player card) and the
-**global preset library** (indices 11+, alphabetical). Choose buttons
+**global preset library** (indices 11+, each with a fixed number you
+can edit in the Admin UI; adding or renaming never renumbers others). Choose buttons
 1..10 to drive that player's own slots, or 11+ to drive shared globals
 — both can coexist on the same Player block.
 

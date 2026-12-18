@@ -294,6 +294,20 @@ def resolve_host(spec):
     return ""
 
 
+def _new_id(prefix, registry):
+    """Unique record id. A bare millisecond timestamp collides when two
+    requests land in the same ms on the threaded HTTP server — the
+    second add would silently overwrite the first. Call under
+    _registry_lock so the check-then-insert is atomic."""
+    base = prefix + str(int(time.time() * 1000))
+    rid = base
+    n = 1
+    while rid in registry:
+        rid = "{}_{}".format(base, n)
+        n += 1
+    return rid
+
+
 def _assign_nums(registry):
     """Give every record a stable ``num`` — the number a KNX button sends.
     Caller holds _registry_lock. Numbers never change once assigned, so
@@ -659,8 +673,13 @@ def get_sound_url(index_or_name, lan_ip, port):
     rec = get_sound(index_or_name)
     if not rec:
         return ""
+    # Percent-encode both path parts: an uploaded "Deur bel #2.mp3"
+    # would otherwise turn into a fragment / broken URL that Sonos
+    # refuses (and "&" would break the DIDL/SOAP XML it's embedded in).
     return "http://{}:{}/sounds/{}/{}".format(
-        lan_ip, port, rec["id"], rec["filename"]
+        lan_ip, port,
+        urllib.parse.quote(str(rec["id"]), safe=""),
+        urllib.parse.quote(str(rec.get("filename") or "sound"), safe=""),
     )
 
 
@@ -2001,25 +2020,14 @@ document.addEventListener('click', async (ev) => {
     }
     if (t.dataset.addFavPlayer) {
       // Add a favorite as a per-player preset on this card's player.
-      // Walk slots 1..10, pick the first free one. If every slot is
-      // taken surface a clear error so the user knows to delete one
-      // first.
+      // Slot 0 asks the server to pick the first free slot atomically
+      // (two quick clicks can't both land on the same slot). A full
+      // player comes back as a clear error.
       const pid = t.dataset.pid;
       const payload = JSON.parse(decodeURIComponent(escape(atob(t.dataset.addFavPlayer))));
-      const cur = await api('GET', '/api/players/' + encodeURIComponent(pid) + '/presets');
-      const used = new Set((cur.presets || []).map(p => p.slot));
-      const total = cur.slots || 10;
-      let free = 0;
-      for (let n = 1; n <= total; n++) {
-        if (!used.has(n)) { free = n; break; }
-      }
-      if (!free) {
-        toast('No free per-player slot on this player (all ' + total + ' are taken). Remove one first.', true);
-        return;
-      }
-      await api('PUT', '/api/players/' + encodeURIComponent(pid) +
-                       '/presets/' + free, payload);
-      toast('Added to slot ' + free + ': ' + payload.name);
+      const res = await api('PUT', '/api/players/' + encodeURIComponent(pid) +
+                                   '/presets/0', payload);
+      toast('Added to slot ' + res.slot + ': ' + payload.name);
       refreshPlayers();
     }
   } catch (e) { toast(e.message, true); }
@@ -2312,8 +2320,25 @@ class _AdminHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _json_content_type_ok(self):
+        """Mutating requests must declare JSON. A browser can send a
+        cross-site "simple" POST (text/plain, form) without a CORS
+        preflight, so a malicious web page opened anywhere on the LAN
+        could otherwise drive the admin API. application/json forces a
+        preflight, which this server never answers — the request dies
+        in the browser. The admin UI always sends this header."""
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0]
+        return ctype.strip().lower() == "application/json"
+
     def _read_json(self):
-        length = int(self.headers.get("Content-Length", "0") or "0")
+        """Parse the request body. Returns a dict, or None when the
+        body is not a JSON object (callers answer 400)."""
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            return None
+        if length < 0:
+            return None
         if not length:
             return {}
         # Cap a hair above MAX_SOUND_BYTES so a max-size upload still
@@ -2322,9 +2347,24 @@ class _AdminHandler(BaseHTTPRequestHandler):
         if length > MAX_SOUND_BYTES * 2:
             return None
         try:
-            return json.loads(self.rfile.read(length).decode("utf-8"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             return None
+        # The API functions call body.get(...): a list, string or number
+        # would otherwise surface as a 500 instead of a clear 400.
+        return body if isinstance(body, dict) else None
+
+    def _read_mutation_body(self):
+        """Content-Type gate + JSON parse for POST/PUT/PATCH. Sends the
+        error response itself and returns None on failure."""
+        if not self._json_content_type_ok():
+            self._err(415, "UNSUPPORTED_MEDIA_TYPE",
+                      "Content-Type must be application/json")
+            return None
+        body = self._read_json()
+        if body is None:
+            self._err(400, "BAD_JSON", "request body must be a JSON object")
+        return body
 
     def _err(self, status, code, message):
         self._send(status, {"ok": False, "error": code, "message": message})
@@ -2407,9 +2447,9 @@ class _AdminHandler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         try:
             path = urllib.parse.urlparse(self.path).path
-            body = self._read_json()
+            body = self._read_mutation_body()
             if body is None:
-                return self._err(400, "BAD_JSON", "request body is not valid JSON")
+                return
             if path == "/api/players":
                 return self._send(200, self.server.admin.api_add_player(body))
             if path == "/api/players/discover":
@@ -2429,9 +2469,9 @@ class _AdminHandler(BaseHTTPRequestHandler):
     def do_PUT(self):  # noqa: N802
         try:
             path = urllib.parse.urlparse(self.path).path
-            body = self._read_json()
+            body = self._read_mutation_body()
             if body is None:
-                return self._err(400, "BAD_JSON", "request body is not valid JSON")
+                return
             if path == "/api/cloud":
                 return self._send(200, self.server.admin.api_set_cloud(body))
             if path == "/api/player-defaults":
@@ -2450,9 +2490,9 @@ class _AdminHandler(BaseHTTPRequestHandler):
     def do_PATCH(self):  # noqa: N802
         try:
             path = urllib.parse.urlparse(self.path).path
-            body = self._read_json()
+            body = self._read_mutation_body()
             if body is None:
-                return self._err(400, "BAD_JSON", "request body is not valid JSON")
+                return
             m = re.match(r"^/api/players/(.+)$", path)
             if m:
                 return self._send(200, self.server.admin.api_update_player(urllib.parse.unquote(m.group(1)), body))
@@ -2509,7 +2549,10 @@ class _AdminHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Accept-Ranges", "bytes")
+        # No Accept-Ranges: Range requests are not implemented, and
+        # advertising them makes some decoders seek with a Range header
+        # and then choke on the full-body 200.
+        self.send_header("Accept-Ranges", "none")
         self.send_header("Cache-Control", "max-age=3600")
         self.end_headers()
         self.wfile.write(data)
@@ -2543,6 +2586,13 @@ class _AdminHandler(BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 # LogicModule
 # ---------------------------------------------------------------------------
+
+# The one live admin HTTP server of this process. Every LogicModule
+# instance of this module shares it: a second (accidentally placed)
+# Admin block, or a re-instantiated one, adopts the running server
+# instead of binding a second port and publishing a different URL.
+_http_holder = {"server": None, "thread": None, "port": 0}
+
 
 class LogicModule:
 
@@ -2667,6 +2717,13 @@ class LogicModule:
                        or not self.server_thread.is_alive())
         if not thread_dead:
             return
+        # Another Admin instance may already have rebound the shared
+        # server — adopt it rather than binding a second port.
+        adopted = self._adopt_live_server()
+        if adopted:
+            self.listener_port = adopted
+            self._publish_admin_url(adopted)
+            return
         try:
             self.logger.warning("Admin HTTP server thread died — rebinding")
         except Exception:
@@ -2715,7 +2772,22 @@ class LogicModule:
 
     # ----- HTTP server lifecycle ------------------------------------------
 
+    def _adopt_live_server(self):
+        """Take over the module-wide server if its thread is still
+        running. Returns the bound port, or None."""
+        thread = _http_holder.get("thread")
+        server = _http_holder.get("server")
+        if server is None or thread is None or not thread.is_alive():
+            return None
+        server.admin = self
+        self.server = server
+        self.server_thread = thread
+        return _http_holder.get("port") or None
+
     def _start_server(self, preferred_port):
+        adopted = self._adopt_live_server()
+        if adopted:
+            return adopted
         # Try the preferred port first, then the default fallback range, then
         # an OS-assigned ephemeral port as a last resort.
         candidates = []
@@ -2753,7 +2825,9 @@ class LogicModule:
                 daemon=True,
             )
             self.server_thread.start()
-            return port
+            bound = server.server_address[1] if port == 0 else port
+            _http_holder.update(server=server, thread=self.server_thread, port=bound)
+            return bound
         return None
 
     def _serve_until_dead(self, server):
@@ -2770,14 +2844,22 @@ class LogicModule:
                 )
             except Exception:
                 pass
-            if self.debug is not None:
-                try:
-                    self.debug.set(
-                        "HTTP crash",
-                        "{}: {}".format(type(exc).__name__, str(exc)[:120]),
-                    )
-                except Exception:
-                    pass
+            # Debug sections are node-context objects; this runs on the
+            # server thread, so hand the update over.
+            try:
+                self.fw.run_in_context(
+                    self._note_http_crash,
+                    ("{}: {}".format(type(exc).__name__, str(exc)[:120]),),
+                )
+            except Exception:
+                pass
+
+    def _note_http_crash(self, text):
+        if self.debug is not None:
+            try:
+                self.debug.set("HTTP crash", text)
+            except Exception:
+                pass
 
     # ----- Discovery -------------------------------------------------------
 
@@ -3162,19 +3244,44 @@ class LogicModule:
                     uuid = m.group(1)
             except Exception:
                 pass
-        rec = {
-            "id": uuid or mac or ip,
-            "name": name,
-            "zoneName": zone_name,
-            "ip": ip,
-            "mac": mac,
-            "uuid": uuid,
-            "model": model,
-            "source": "manual",
-            "lastSeen": time.time(),
-        }
+        new_id = uuid or mac or ip
         with _registry_lock:
-            _players[rec["id"]] = rec
+            # Re-adding a speaker that's already known (by id, UUID or
+            # MAC) must update it in place: replacing the record would
+            # silently wipe its per-player presets, custom name and
+            # tunables.
+            existing = _players.get(new_id)
+            if existing is None:
+                for r in _players.values():
+                    if ((uuid and r.get("uuid") == uuid)
+                            or (mac and _norm_mac(r.get("mac") or "") == mac)):
+                        existing = r
+                        break
+            if existing is not None:
+                if name:
+                    existing["name"] = name
+                if ip:
+                    existing["ip"] = ip
+                for key, val in (("mac", mac), ("uuid", uuid),
+                                 ("model", model), ("zoneName", zone_name)):
+                    if val:
+                        existing[key] = val
+                existing["lastSeen"] = time.time()
+                rec = dict(existing)
+            else:
+                rec = {
+                    "id": new_id,
+                    "name": name,
+                    "zoneName": zone_name,
+                    "ip": ip,
+                    "mac": mac,
+                    "uuid": uuid,
+                    "model": model,
+                    "source": "manual",
+                    "lastSeen": time.time(),
+                }
+                _players[new_id] = rec
+                rec = dict(rec)
         self._sync_async()
         return {"ok": True, "player": rec}
 
@@ -3249,10 +3356,10 @@ class LogicModule:
         ptype = (body.get("type") or "").strip()
         if not name or not uri:
             raise ValueError("name and uri required")
-        sid = "s_" + str(int(time.time() * 1000))
-        rec = {"id": sid, "name": name, "uri": uri,
-               "metadata": metadata, "type": ptype}
         with _registry_lock:
+            sid = _new_id("s_", _stations)
+            rec = {"id": sid, "name": name, "uri": uri,
+                   "metadata": metadata, "type": ptype}
             _stations[sid] = rec
             _assign_nums(_stations)
         self._sync_async()
@@ -3378,32 +3485,51 @@ class LogicModule:
         """Upsert a per-player preset at the given slot (1..10). Body
         carries name + uri (required) plus optional metadata + type —
         same shape as the global preset record. Empty name/uri clears
-        the slot (same effect as DELETE)."""
+        the slot (same effect as DELETE).
+
+        Slot 0 means "first free slot", picked under the registry lock
+        so concurrent adds can't collide on the same slot."""
         try:
             slot = int(slot)
         except (TypeError, ValueError):
             raise ValueError("slot must be 1..{}".format(PER_PLAYER_PRESET_SLOTS))
-        if not (1 <= slot <= PER_PLAYER_PRESET_SLOTS):
+        if not (0 <= slot <= PER_PLAYER_PRESET_SLOTS):
             raise ValueError("slot out of range 1..{}".format(PER_PLAYER_PRESET_SLOTS))
         name = (body.get("name") or "").strip()
         uri = (body.get("uri") or "").strip()
         metadata = body.get("metadata") or ""
         ptype = (body.get("type") or "").strip()
+        if slot == 0 and not (name and uri):
+            raise ValueError("name and uri required")
         with _registry_lock:
             rec = _players.get(pid)
             if rec is None:
                 raise ValueError("unknown player id")
-            presets = [p for p in (rec.get("presets") or [])
-                       if isinstance(p, dict) and int(p.get("slot") or 0) != slot]
+            current = [p for p in (rec.get("presets") or []) if isinstance(p, dict)]
+            if slot == 0:
+                used = set()
+                for p in current:
+                    try:
+                        used.add(int(p.get("slot") or 0))
+                    except (TypeError, ValueError):
+                        pass
+                free = [n for n in range(1, PER_PLAYER_PRESET_SLOTS + 1) if n not in used]
+                if not free:
+                    raise ValueError(
+                        "no free per-player slot on this player (all {} are taken); "
+                        "remove one first".format(PER_PLAYER_PRESET_SLOTS))
+                slot = free[0]
+            presets = [p for p in current if int(p.get("slot") or 0) != slot]
             if name and uri:
                 presets.append({"slot": slot, "name": name, "uri": uri,
                                 "metadata": metadata, "type": ptype})
             rec["presets"] = presets
+            listed = _player_preset_list(rec)
         self._sync_async()
         return {"ok": True,
                 "playerId": pid,
                 "slot": slot,
-                "presets": _player_preset_list(rec)}
+                "presets": listed}
 
     def api_remove_player_preset(self, pid, slot):
         try:
@@ -3449,7 +3575,7 @@ class LogicModule:
                 if pid not in known:
                     raise ValueError("unknown player id: {}".format(pid))
             members = [m for m in members_raw if m != master]
-            gid = "g_" + str(int(time.time() * 1000))
+            gid = _new_id("g_", _groups)
             rec = {"id": gid, "name": name, "master": master, "members": members}
             _groups[gid] = rec
             _assign_nums(_groups)
@@ -3586,9 +3712,8 @@ class LogicModule:
             )
         filename = (body.get("filename") or "").strip() or (name + ".bin")
         mime = (body.get("mime") or "").strip() or _guess_audio_mime(filename)
-        sid = "snd_" + str(int(time.time() * 1000))
         rec = {
-            "id":       sid,
+            "id":       "",
             "name":     name,
             "filename": filename,
             "mime":     mime,
@@ -3604,6 +3729,8 @@ class LogicModule:
                     "total uploaded audio would exceed {} bytes; "
                     "remove a sound first".format(MAX_SOUNDS_TOTAL_BYTES)
                 )
+            sid = _new_id("snd_", _sounds)
+            rec["id"] = sid
             _sounds[sid] = rec
             _assign_nums(_sounds)
         self._sync_async()

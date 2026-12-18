@@ -83,8 +83,8 @@ Trigger the corresponding KNX address (or simulate the input in Experte):
       presets" section: a direct radio stream (paste URL), a Sonos
       Favorite via the *Favorites* button on a player card, and a
       saved playlist via *Playlists*. These occupy indices 11+.
-- [ ] Write `11` to `StartRadio` → the alphabetically-first global
-      preset starts within ~3 s. `State` → `Playing`, `Title`
+- [ ] Write `11` to `StartRadio` → the global preset shown as `#11`
+      in the Admin UI starts within ~3 s. `State` → `Playing`, `Title`
       populates, `ActiveStation` reads 11, `ActiveStationName`
       matches the preset's display name.
 - [ ] Write a non-existent index (e.g. `99`) → `LastError` reads

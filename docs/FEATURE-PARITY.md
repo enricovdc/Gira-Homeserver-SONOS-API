@@ -25,10 +25,10 @@ stores.
 | Mute toggle (button) | `MuteToggle` (E14) | **Rising-edge only** — each write of 1 reads the current mute state and flips it. For a KNX push button that always sends value 1 on press. Use `SetMute` instead for a regular switch that sends both 0 and 1. |
 | Set shuffle on / off | `SetShuffle` (E15) | Composed with `SetRepeat` into Sonos `PlayMode`; changing one input preserves the other |
 | Set repeat-all on / off | `SetRepeat` (E16) | REPEAT_ONE surfaces on `RepeatState` but is not exposed as a separate input |
-| Start preset by index | `StartRadio` (E17) | Slots 1..10 = per-player presets configured on this player's card in the Admin UI; 11..(10+N) = global library entries (alphabetical). Same global index on every player. |
+| Start preset by index | `StartRadio` (E17) | Slots 1..10 = per-player presets configured on this player's card in the Admin UI; 11+ = global library entries by their stable number (`#` in the Admin UI). Same global index on every player. |
 | Start preset by name | `StartRadioName` (E18) | Case-insensitive. Per-player presets win over a global of the same name. |
 | Next / Previous preset toggle | `PresetNextPrev` (E19) | Cycles through the configured per-player slots (skipping empty ones) then every global preset. Wraps at both ends. NO_PRESETS on LastError when nothing is configured. |
-| Form group preset by index | `GroupPreset` (E20) | Alphabetical 1..N into the Admin group-preset library; master + members come from the Admin definition |
+| Form group preset by index | `GroupPreset` (E20) | Stable number (`#` in the Admin UI) into the Admin group-preset library; master + members come from the Admin definition |
 | Form group preset by name | `GroupPresetName` (E21) | Case-insensitive |
 | Break out of current group | `Ungroup` (E22) | Rising edge → `BecomeCoordinatorOfStandaloneGroup` |
 | Play notification sound | `PlaySound` (E23) | Equivalent to Home Assistant's Sonos `announce: true`. Plays a clip from the Admin Sounds library. Primary path is `AudioClip.LoadAudioClip` (S2); falls back to snapshot/restore on S1. |
@@ -106,7 +106,7 @@ Two registries cooperate to drive `StartRadio` / `StartRadioName` /
 | Maintain the global preset library | LBS 22001 Admin web UI ("Global presets" section) | One source of truth across every player. Captures URI + DIDL-Lite metadata + type tag (radio / playlist / source / track). |
 | Maintain per-player presets | LBS 22001 Admin web UI, "Per-player presets" pane on each player card | Up to 10 slots per player. Slots survive across HomeServer restarts via `PersistedPlayers`. |
 | Import a player's Favorites | Admin UI "Favorites" button on a player card | Browses FV:2 (Sonos Favorites), AI: (audio inputs — Line-In on Connect:Amp / Bluetooth on Era 100 / TV on Beam …), and SQ: (saved Sonos playlists). Adds the picked item to the **global** library. |
-| Start preset by index | LBS 22000 input `StartRadio` | 1..10 → this player's slot; 11+ → global at `(idx - 10)` alphabetically |
+| Start preset by index | LBS 22000 input `StartRadio` | 1..10 → this player's slot; 11+ → global preset with number `idx` |
 | Start preset by name | LBS 22000 input `StartRadioName` | Case-insensitive. Per-player names win over a global of the same name. |
 | Direct-stream presets | `_action_start_radio` direct-play path | `x-rincon-mp3radio://` rewrite + metadata-rejection fallback ladder (UPnP error codes 714/716/402/501/800) |
 | Cloud-service presets (TuneIn / Spotify / Apple) | `_action_start_radio` cloud path | Preserves the music-service binding from the captured `<r:resMD>` metadata — without it Sonos can't resolve the URI |
@@ -118,11 +118,11 @@ Two registries cooperate to drive `StartRadio` / `StartRadioName` /
 
 | Function | Location | Notes |
 | --- | --- | --- |
-| Upload an audio file | Admin web UI "Sounds" section, `POST /api/sounds` | Accepts MP3 / WAV / AAC / OGG / FLAC up to `MAX_SOUND_BYTES` (2 MB). Body is base64-encoded so the upload survives the existing JSON HTTP API. |
+| Upload an audio file | Admin web UI "Sounds" section, `POST /api/sounds` | Accepts MP3 / WAV / AAC / OGG / FLAC up to `MAX_SOUND_BYTES` (2 MB) per clip and `MAX_SOUNDS_TOTAL_BYTES` (8 MB) in total. Body is base64-encoded so the upload survives the existing JSON HTTP API. |
 | List sounds | `GET /api/sounds` | Returns `[{id, name, filename, size, mime, index}]` — `data_b64` is never echoed back to keep listing payloads small. |
 | Rename / delete | `PATCH` / `DELETE /api/sounds/{id}` | Standard CRUD. |
 | Serve audio to Sonos | `GET /sounds/{id}/{filename}` | Public route the Sonos player fetches when LBS 22000 plays the clip. Sets the right `Content-Type` from the upload's MIME so decoders pick the right codec. |
-| Trigger from KNX / Player block | LBS 22000 input `PlaySound` (E24) | Writes alphabetical index → `_action_play_sound` → tries native `AudioClip.LoadAudioClip` first → falls back to snapshot/play/restore on failure. |
+| Trigger from KNX / Player block | LBS 22000 input `PlaySound` (E24) | Writes the sound's number (`#`) → `_action_play_sound` → tries native `AudioClip.LoadAudioClip` first → falls back to snapshot/play/restore on failure. |
 | Native announcement (S2) | `AudioClip.LoadAudioClip` SOAP at `/AudioClip/Control` | Service `urn:schemas-sonos-com:service:AudioClip:1`. `ClipType=CUSTOM` + `StreamUrl` makes Sonos fetch the audio and play it on top of the current source — ducking + auto-resume handled by the player firmware. The same service Home Assistant's `announce: true` uses on modern hardware. |
 | Cross-LBS URL resolution | `get_sound_url` module-level helper | Returns `http://<hs-ip>:<admin-port>/sounds/<id>/<filename>` using the Admin's bound port. |
 | Fallback for S1 / older firmware | `_snapshot_transport` + `_wait_until_stopped` + `_restore_transport` | Captures CurrentURI + metadata, RelTime, TransportState, Volume, Mute. After the clip ends restores via SetAVTransportURI → Seek(REL_TIME) → SetVolume → SetMute → Play (only if the snapshot was PLAYING). Radio-stream Seek rejection (UPnP 711) is ignored — radio resumes "from now" rather than the original timestamp. |

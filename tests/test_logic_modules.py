@@ -2191,13 +2191,93 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
         with self.assertRaises(ValueError):
             lm.api_set_player_preset("pA", 11, {"name": "x", "uri": "x"})
         with self.assertRaises(ValueError):
-            lm.api_set_player_preset("pA", 0, {"name": "x", "uri": "x"})
+            lm.api_set_player_preset("pA", -1, {"name": "x", "uri": "x"})
+        # Slot 0 = "first free slot", chosen server-side: 1, 2, 4, …
+        self.assertEqual(lm.api_set_player_preset("pA", 0, {"name": "a", "uri": "u"})["slot"], 1)
+        self.assertEqual(lm.api_set_player_preset("pA", 0, {"name": "b", "uri": "u"})["slot"], 2)
+        self.assertEqual(lm.api_set_player_preset("pA", 0, {"name": "c", "uri": "u"})["slot"], 4)
+        # Slot 0 without a payload is an error, not a silent no-op.
+        with self.assertRaises(ValueError):
+            lm.api_set_player_preset("pA", 0, {})
+        for s in (1, 2, 4):
+            lm.api_remove_player_preset("pA", s)
         # Delete.
         resp = lm.api_remove_player_preset("pA", 3)
         self.assertTrue(resp["ok"])
         with adm._registry_lock:
             stored = adm._players["pA"].get("presets") or []
         self.assertEqual(stored, [])
+
+    def test_auto_slot_reports_full_player(self):
+        adm = self.admin
+        with adm._registry_lock:
+            adm._players.clear()
+            adm._players["pA"] = {
+                "id": "pA", "name": "kitchen", "ip": "10.0.0.10",
+                "presets": [{"slot": n, "name": str(n), "uri": "u"}
+                            for n in range(1, adm.PER_PLAYER_PRESET_SLOTS + 1)],
+            }
+        lm = adm.LogicModule(StubFramework())
+        with self.assertRaises(ValueError) as ctx:
+            lm.api_set_player_preset("pA", 0, {"name": "x", "uri": "x"})
+        self.assertIn("no free", str(ctx.exception))
+
+    def test_readd_player_keeps_presets_and_name(self):
+        """Adding a speaker that's already in the registry (same UUID)
+        must update it, not replace it — replacing used to wipe its
+        per-player presets and custom name."""
+        adm = self.admin
+        with adm._registry_lock:
+            adm._players.clear()
+            adm._players["RINCON_AA"] = {
+                "id": "RINCON_AA", "name": "Keuken", "uuid": "RINCON_AA",
+                "ip": "10.0.0.10", "mac": "", "source": "ssdp",
+                "presets": [{"slot": 1, "name": "R1", "uri": "x-rincon-mp3radio://r1"}],
+            }
+        lm = adm.LogicModule(StubFramework())
+        orig_info = adm._fetch_device_info
+        orig_get = adm.requests.get
+        orig_mac = adm._resolve_mac_for_ip
+
+        class _Resp:
+            text = "<UDN>uuid:RINCON_AA</UDN>"
+        adm._fetch_device_info = lambda url: {"model": "One", "zoneName": "Kitchen"}
+        adm.requests.get = lambda *a, **k: _Resp()
+        adm._resolve_mac_for_ip = lambda ip: ""
+        try:
+            resp = lm.api_add_player({"ip": "10.0.0.99"})
+        finally:
+            adm._fetch_device_info = orig_info
+            adm.requests.get = orig_get
+            adm._resolve_mac_for_ip = orig_mac
+        self.assertTrue(resp["ok"])
+        with adm._registry_lock:
+            self.assertEqual(list(adm._players.keys()), ["RINCON_AA"])
+            rec = adm._players["RINCON_AA"]
+            self.assertEqual(rec["ip"], "10.0.0.99")
+            self.assertEqual(rec["name"], "Keuken")
+            self.assertEqual(len(rec["presets"]), 1)
+
+    def test_new_id_never_collides(self):
+        adm = self.admin
+        # Pre-fill the registry with the ids the current millisecond
+        # would produce, so every call has to step past a collision.
+        base = "s_" + str(int(time.time() * 1000))
+        reg = {base: 1, base + "_1": 1}
+        rid = adm._new_id("s_", reg)
+        self.assertNotIn(rid, reg)
+        reg[rid] = 1
+        self.assertNotIn(adm._new_id("s_", reg), reg)
+
+    def test_sound_url_is_percent_encoded(self):
+        adm = self.admin
+        orig = adm.get_sound
+        adm.get_sound = lambda key: {"id": "snd_1", "filename": "Deur bel #2&co.mp3"}
+        try:
+            url = adm.get_sound_url(1, "10.0.0.2", 8080)
+        finally:
+            adm.get_sound = orig
+        self.assertEqual(url, "http://10.0.0.2:8080/sounds/snd_1/Deur%20bel%20%232%26co.mp3")
 
     def test_ensure_server_alive_rebinds_dead_thread(self):
         """When BaseHTTPServer's worker thread exits (FD exhaustion,
@@ -2227,6 +2307,46 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
         self.assertEqual(rebind_calls, [8080],
             "watchdog must call _start_server with the previously-bound port")
         self.assertEqual(fw.outputs.get("ListenPort"), 8080.0)
+
+    def test_http_server_shared_and_mutations_require_json(self):
+        """Live HTTP check: a second Admin instance adopts the running
+        server (same port, no second bind); POST/PUT/PATCH without
+        application/json is refused (CSRF via text/plain form posts);
+        a non-object JSON body is a 400, not a 500."""
+        import http.client
+        adm = self.admin
+        a = adm.LogicModule(StubFramework())
+        b = adm.LogicModule(StubFramework())
+        port = a._start_server(0)
+        self.assertTrue(port)
+        try:
+            self.assertEqual(b._start_server(0), port)
+            self.assertIs(b.server, a.server)
+            self.assertIs(a.server.admin, b)
+
+            def req(method, path, body, ctype):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                headers = {"Content-Type": ctype} if ctype else {}
+                conn.request(method, path, body=body, headers=headers)
+                r = conn.getresponse()
+                data = r.read()
+                conn.close()
+                return r.status, data
+
+            st, _ = req("POST", "/api/stations",
+                        '{"name":"x","uri":"y"}', "text/plain")
+            self.assertEqual(st, 415)
+            st, _ = req("PATCH", "/api/players/x", '{"name":"x"}', None)
+            self.assertEqual(st, 415)
+            st, _ = req("POST", "/api/stations", "[1,2]", "application/json")
+            self.assertEqual(st, 400)
+            st, _ = req("POST", "/api/stations", '"str"',
+                        "application/json; charset=utf-8")
+            self.assertEqual(st, 400)
+        finally:
+            a.server.shutdown()
+            a.server.server_close()
+            adm._http_holder.update(server=None, thread=None, port=0)
 
     def test_publish_admin_url_writes_browsable_url_to_debug(self):
         """The integrator looks at the HS debug page for a clickable
@@ -2475,6 +2595,78 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
         play_count = sum(1 for (_s, a, _e) in calls if a == "Play")
         self.assertGreaterEqual(play_count, 2,
                                 "expected at least two Play actions: one for sound, one for restore")
+
+    def test_s1_sound_restore_skipped_when_preset_started_meanwhile(self):
+        """A preset pressed while an S1 fallback clip plays must win:
+        the clip worker may not restore the old source on top of it.
+        And a clip started during another clip must restore the state
+        from before the FIRST clip, not the first clip itself."""
+        for mod_name, mod in list(sys.modules.items()):
+            if mod is not None and "sonos_admin" in mod_name and hasattr(mod, "_sounds"):
+                with mod._registry_lock:
+                    mod._sounds.clear()
+                    mod._sounds["snd_1"] = {
+                        "id": "snd_1", "name": "Doorbell", "filename": "doorbell.wav",
+                        "mime": "audio/wav", "source": "uploaded", "size": 4,
+                        "_data": b"RIFF",
+                    }
+                ref = getattr(mod, "_admin_instance_ref", None)
+                if ref is not None:
+                    class _FakeAdmin:
+                        listener_port = 8080
+                    ref["instance"] = _FakeAdmin()
+
+        def make(on_sound_play):
+            fw = StubFramework()
+            lm = self.player.LogicModule(fw)
+            lm.debug = fw.create_debug_section()
+            lm._host = "10.0.0.5"
+            calls = []
+
+            def fake_soap(service, action, envelope, host=None):
+                calls.append((action, envelope))
+                if action == "LoadAudioClip":
+                    return (False, "", "401")
+                if action == "GetMediaInfo":
+                    return (True, "<CurrentURI>x-sonosapi-stream:s1</CurrentURI>", "")
+                if action == "GetTransportInfo":
+                    return (True, "<CurrentTransportState>STOPPED</CurrentTransportState>", "")
+                if action == "Play":
+                    on_sound_play(lm)
+                return (True, "", "")
+            lm._soap = fake_soap
+            return lm, calls
+
+        orig_sleep = self.player.time.sleep
+        self.player.time.sleep = lambda *_a, **_kw: None
+        try:
+            # 1) Preset bumped while the clip plays → no restore at all.
+            lm, calls = make(lambda m: m._bump_preset_version())
+            lm._action_play_sound(1)
+            restores = [e for (a, e) in calls
+                        if a == "SetAVTransportURI" and "s1" in e]
+            self.assertEqual(restores, [])
+            self.assertNotIn("SetVolume", [a for (a, _e) in calls])
+            self.assertIsNone(lm._sound_snapshot)
+
+            # 2) Clip during clip: the inner clip reuses the outer
+            # snapshot; only the newest clip restores, exactly once.
+            state = {"nested": False}
+
+            def nested(m):
+                if not state["nested"]:
+                    state["nested"] = True
+                    m._action_play_sound(1)
+            lm, calls = make(nested)
+            lm._action_play_sound(1)
+            snaps = [a for (a, _e) in calls if a == "GetMediaInfo"]
+            self.assertEqual(len(snaps), 1, "second clip must not re-snapshot")
+            restores = [e for (a, e) in calls
+                        if a == "SetAVTransportURI" and "s1" in e]
+            self.assertEqual(len(restores), 1)
+            self.assertIsNone(lm._sound_snapshot)
+        finally:
+            self.player.time.sleep = orig_sleep
 
     def test_action_play_sound_unknown_writes_error(self):
         """Unknown sound (empty library or out-of-range index) surfaces

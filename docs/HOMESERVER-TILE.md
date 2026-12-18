@@ -58,13 +58,19 @@ text widget. The end user clicks the URL.
 | Endpoint | Returns |
 | --- | --- |
 | `GET /` | Full Sonos Admin web UI (Gira-styled). |
-| `GET /info` | JSON with `adminUrl`, `listenPort`, registry counts. |
+| `GET /api/info` | JSON with `adminUrl`, `listenPort`, registry counts. |
 | `GET /tile.fragment` | Bare `<a class="box">` HTML for `/main-site/index.html`. |
 | `GET /tile.html` | Standalone Gira-styled page containing one tile. |
 | `GET /icon.svg` | Speaker icon used by the tile. |
 | `GET /api/players` | JSON list with `zoneName`, `name`, `ip`, `mac`, `uuid`, `model`, `source`. |
 | `GET /api/stations` | JSON list of configured radio stations. |
 | `GET /api/cloud` | OAuth state (client secret is never echoed). |
+
+Changing requests (`POST` / `PUT` / `PATCH`) must send
+`Content-Type: application/json` with a JSON object body; anything
+else is refused with `415` / `400`. This stops a random web page in a
+LAN browser from changing the configuration behind your back. The
+Admin UI itself always sends the right header.
 
 ## Why three paths?
 

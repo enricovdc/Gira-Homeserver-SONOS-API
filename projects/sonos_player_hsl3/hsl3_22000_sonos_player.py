@@ -1038,6 +1038,13 @@ class LogicModule:
         # is followed by a rapid Next press to a different preset.
         self._preset_version = 0
         self._preset_lock = threading.Lock()
+        # S1 sound fallback (snapshot → clip → restore). _sound_gen
+        # identifies the newest clip; _sound_snapshot is the state from
+        # BEFORE the first of a run of back-to-back clips, so a second
+        # clip doesn't snapshot (and later "restore") the first clip.
+        self._sound_gen = 0
+        self._sound_snapshot = None
+        self._sound_lock = threading.Lock()
         # Marquee scroll state for the long text outputs. Keyed by
         # output name. Each entry has the full text, the current
         # scroll position, and the last view actually emitted (SBC
@@ -1913,19 +1920,47 @@ class LogicModule:
             return
 
         # Fallback for S1 / older firmware: snapshot, play, restore.
-        snapshot = self._snapshot_transport()
+        # A preset started while the clip plays (KNX button, Next/Prev)
+        # bumps _preset_version; the restore must then NOT put the old
+        # source back on top of the user's newer choice.
+        preset_ver = self._preset_version
+        with self._sound_lock:
+            self._sound_gen += 1
+            gen = self._sound_gen
+            if self._sound_snapshot is None:
+                self._sound_snapshot = self._snapshot_transport()
+            snapshot = self._sound_snapshot
+
+        def superseded():
+            return (gen != self._sound_gen
+                    or not self._preset_still_current(preset_ver))
+
         env_set = ENV_SET_URI.replace("{uri}", _xml_escape(url)).replace("{meta}", "")
         ok, _b, err = self._soap("AVTransport", "SetAVTransportURI", env_set)
+        if ok:
+            ok, _b, err = self._soap("AVTransport", "Play", ENV_PLAY)
+            if not ok:
+                err = err or "SOUND_PLAY_FAILED"
+        else:
+            err = err or "SOUND_SETURI_FAILED"
         if not ok:
-            self.fw.run_in_context(self._write_error, (err or "SOUND_SETURI_FAILED",))
+            self.fw.run_in_context(self._write_error, (err,))
+        else:
+            # Sonos transitions to STOPPED at end-of-file for
+            # SetAVTransportURI'd clips.
+            self._wait_until_stopped(timeout_s=120, abort=superseded)
+        self._finish_sound(gen, preset_ver, snapshot)
+
+    def _finish_sound(self, gen, preset_ver, snapshot):
+        """Restore the pre-clip state — unless a newer clip took over
+        (it inherits the snapshot and restores when IT ends) or a
+        preset was started meanwhile (the user's newer choice wins)."""
+        with self._sound_lock:
+            if gen != self._sound_gen:
+                return
+            self._sound_snapshot = None
+        if not self._preset_still_current(preset_ver):
             return
-        ok, _b, err = self._soap("AVTransport", "Play", ENV_PLAY)
-        if not ok:
-            self.fw.run_in_context(self._write_error, (err or "SOUND_PLAY_FAILED",))
-            self._restore_transport(snapshot)
-            return
-        # Sonos transitions to STOPPED at end-of-file for SetAVTransportURI'd clips.
-        self._wait_until_stopped(timeout_s=120)
         self._restore_transport(snapshot)
 
     def _snapshot_transport(self):
@@ -1956,7 +1991,7 @@ class LogicModule:
             snap["mute"] = (extract_response_field(body, "CurrentMute") == "1")
         return snap
 
-    def _wait_until_stopped(self, timeout_s=120, poll_interval_s=1.0):
+    def _wait_until_stopped(self, timeout_s=120, poll_interval_s=1.0, abort=None):
         """Poll TransportState until the clip ends or the timeout
         expires. The clip's actual length is unknown to us — Sonos
         flips to STOPPED at EOF for direct SetAVTransportURI sources,
@@ -1966,6 +2001,8 @@ class LogicModule:
         # either an instant return or a 25-hour hang.
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
+            if abort is not None and abort():
+                return
             ok, body, _err = self._soap(
                 "AVTransport", "GetTransportInfo", ENV_GET_TRANSPORT
             )
