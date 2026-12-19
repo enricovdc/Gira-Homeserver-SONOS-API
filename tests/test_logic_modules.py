@@ -324,6 +324,112 @@ class TestSonosPlayerHelpers(unittest.TestCase):
         self.assertEqual(r["trackUri"],    "x-rincon:RINCON_MASTER")
 
 
+class TestSerialRunner(unittest.TestCase):
+    """Ordered, coalesced command execution shared by LBS 22000/22002."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.modules.setdefault("requests", _make_requests_stub())
+        cls.mod = load_module(PLAYER_PY, "sonos_player_22000_runner")
+
+    def _runner(self, **kw):
+        done = []
+        gate = threading.Event()
+        r = self.mod._SerialRunner(lambda fn: fn(), "test-runner", **kw)
+        return r, done, gate
+
+    def _drain(self, r, timeout=5):
+        end = time.monotonic() + timeout
+        while r.pending() and time.monotonic() < end:
+            time.sleep(0.01)
+        time.sleep(0.05)
+
+    def test_runs_in_order_and_coalesces_by_key(self):
+        r, done, gate = self._runner()
+        # Block the worker so the rest queues up behind it.
+        r.submit(lambda: gate.wait(5))
+        time.sleep(0.05)
+        r.submit(lambda: done.append("vol30"), key="volume")
+        r.submit(lambda: done.append("up"))
+        r.submit(lambda: done.append("vol35"), key="volume")
+        r.submit(lambda: done.append("play"))
+        r.submit(lambda: done.append("vol40"), key="volume")
+        gate.set()
+        self._drain(r)
+        # Only the newest volume, and after the commands given before it.
+        self.assertEqual(done, ["up", "play", "vol40"])
+
+    def test_queue_is_bounded(self):
+        dropped = []
+        r, done, gate = self._runner(on_drop=lambda: dropped.append(1))
+        r.submit(lambda: gate.wait(5))
+        time.sleep(0.05)
+        for i in range(r.MAX_PENDING + 5):
+            r.submit(lambda i=i: done.append(i))
+        self.assertEqual(r.pending(), r.MAX_PENDING)
+        self.assertEqual(r.dropped, 5)
+        self.assertEqual(len(dropped), 5)
+        gate.set()
+        self._drain(r)
+        self.assertEqual(done, list(range(5, r.MAX_PENDING + 5)))
+
+    def test_worker_survives_errors_and_exits_when_idle(self):
+        r, done, gate = self._runner()
+        r.IDLE_EXIT_S = 0.1
+
+        def boom():
+            raise RuntimeError("x")
+        r.submit(boom)
+        r.submit(lambda: done.append("after"))
+        self._drain(r)
+        self.assertEqual(done, ["after"])
+        time.sleep(0.4)
+        self.assertIsNone(r._thread)          # idle worker went away
+        r.submit(lambda: done.append("again"))  # …and comes back
+        self._drain(r)
+        self.assertEqual(done, ["after", "again"])
+
+    def test_notify_listener_rejects_oversized_body(self):
+        import http.client
+        from http.server import ThreadingHTTPServer
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), self.mod._NotifyHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+            conn.putrequest("NOTIFY", "/upnp/RINCON_X/AVTransport")
+            conn.putheader("Content-Length", str(500 * 1024 * 1024))
+            conn.endheaders()
+            r = conn.getresponse()
+            self.assertEqual(r.status, 413)
+            conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_http_handlers_time_out_idle_connections(self):
+        self.assertTrue(0 < self.mod._NotifyHandler.timeout <= 60)
+        adm = load_module(ADMIN_PY, "sonos_admin_22001_timeout")
+        self.assertTrue(0 < adm._AdminHandler.timeout <= 60)
+
+    def test_player_tick_does_not_stack(self):
+        fw = StubFramework()
+        lm = self.mod.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        runs = []
+        gate = threading.Event()
+        lm._tick_work = lambda: (runs.append(1), gate.wait(5))
+        t = threading.Thread(target=lm._tick_guarded)
+        t.start()
+        time.sleep(0.05)
+        lm._tick_guarded()   # previous tick still busy -> skipped
+        gate.set()
+        t.join(5)
+        self.assertEqual(len(runs), 1)
+        lm._tick_guarded()   # free again
+        self.assertEqual(len(runs), 2)
+
+
 class TestSonosPlayerLogicModule(unittest.TestCase):
     """LogicModule lifecycle and IO contract tests with a stub framework."""
 
@@ -417,7 +523,7 @@ class TestSonosPlayerLogicModule(unittest.TestCase):
         lm._soap = lambda s, a, e: (soap_calls.append((a, e)) or (True, "<CurrentVolume>50</CurrentVolume>", ""))
         # Run actions inline so the output write happens before the
         # next loop iteration.
-        lm._run_control_threaded = lambda fn: fn()
+        lm._run_control_threaded = lambda fn, key=None: fn()
         # Step 1: integrator sets a new volume via KNX (50, different
         # from init -1). SetVolume input fires; SOAP dispatches.
         ins = make_player_inputs(host="10.0.0.1")
@@ -444,7 +550,7 @@ class TestSonosPlayerLogicModule(unittest.TestCase):
         lm._host = "10.0.0.1"
         soap_calls = []
         lm._soap = lambda s, a, e: (soap_calls.append(a) or (True, "<CurrentMute>1</CurrentMute>", ""))
-        lm._run_control_threaded = lambda fn: fn()
+        lm._run_control_threaded = lambda fn, key=None: fn()
         ins = make_player_inputs(host="10.0.0.1")
         ins["SetMute"] = StubSlot(1, changed=True)
         lm.on_calc(ins)
@@ -569,7 +675,7 @@ class TestSonosPlayerLogicModule(unittest.TestCase):
         lm._action_play = lambda: actions.append("play")
         lm._action_pause = lambda: actions.append("pause")
         # Run inline rather than spawning threads.
-        lm._run_control_threaded = lambda fn: fn()
+        lm._run_control_threaded = lambda fn, key=None: fn()
         lm._host = "10.0.0.1"
         # Value 1 — should dispatch play.
         ins = make_player_inputs(host="10.0.0.1")
@@ -592,7 +698,7 @@ class TestSonosPlayerLogicModule(unittest.TestCase):
         lm.debug = fw.create_debug_section()
         deltas = []
         lm._action_adjust_volume = lambda d: deltas.append(d)
-        lm._run_control_threaded = lambda fn: fn()
+        lm._run_control_threaded = lambda fn, key=None: fn()
         lm._host = "10.0.0.1"
         # VolStep is reloaded from inputs on every on_calc, so set it
         # via the slot map rather than via the attribute.
@@ -613,7 +719,7 @@ class TestSonosPlayerLogicModule(unittest.TestCase):
         actions = []
         lm._action_next = lambda: actions.append("next")
         lm._action_previous = lambda: actions.append("prev")
-        lm._run_control_threaded = lambda fn: fn()
+        lm._run_control_threaded = lambda fn, key=None: fn()
         lm._host = "10.0.0.1"
         ins = make_player_inputs(host="10.0.0.1")
         ins["NextPrev"] = StubSlot(1, changed=True)
@@ -2473,6 +2579,25 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
             adm.LOGIN_FAIL_DELAY_S = orig_delay
             stop()
 
+    def test_discovery_scans_never_overlap(self):
+        adm = self.admin
+        lm = adm.LogicModule(StubFramework())
+        calls = []
+        orig = adm.scan_and_merge
+        adm.scan_and_merge = lambda timeout: calls.append(timeout) or []
+        try:
+            adm._scan_lock.acquire()
+            try:
+                lm._run_discovery()          # periodic scan: skipped
+                self.assertEqual(calls, [])
+            finally:
+                adm._scan_lock.release()
+            lm._run_discovery()              # free: runs
+            self.assertEqual(len(calls), 1)
+            self.assertFalse(adm._scan_lock.locked())
+        finally:
+            adm.scan_and_merge = orig
+
     def test_is_forwarded_detection(self):
         adm = self.admin
         lm = adm.LogicModule(StubFramework())
@@ -3857,7 +3982,51 @@ class TestSonosSoundLogicModule(unittest.TestCase):
         lm._http_timeout_s = 5
         # Run actions inline so each on_calc test is deterministic.
         lm._run_threaded = lambda fn: fn()
+        lm._run_serial = lambda key, fn: fn()
         return fw, lm
+
+    def test_sound_soap_blocked_on_identity_mismatch(self):
+        """After a DHCP swap the IP may belong to another speaker; the
+        Sound block must not change bass/night mode in the wrong room."""
+        fw, lm = self._make()
+        lm._uuid = "RINCON_AA"
+        posted = []
+
+        class _Resp:
+            text = "<root><UDN>uuid:RINCON_BB</UDN></root>"
+            status_code = 200
+        req = self.mod.requests
+        orig_get, orig_post = req.get, req.post
+        req.get = lambda *a, **k: _Resp()
+        req.post = lambda *a, **k: posted.append(a) or _Resp()
+        try:
+            ok, _b, err = lm._soap("RenderingControl", "SetBass", "<x/>")
+        finally:
+            req.get, req.post = orig_get, orig_post
+        self.assertFalse(ok)
+        self.assertEqual(err, "HOST_IDENTITY_MISMATCH")
+        self.assertEqual(posted, [])
+        self.assertEqual(lm._host, "")
+
+    def test_sound_soap_verifies_once_then_caches(self):
+        fw, lm = self._make()
+        lm._uuid = "RINCON_AA"
+        gets = []
+
+        class _Resp:
+            text = "<root><UDN>uuid:RINCON_AA</UDN></root>"
+            status_code = 200
+        req = self.mod.requests
+        orig_get, orig_post = req.get, req.post
+        req.get = lambda *a, **k: gets.append(a) or _Resp()
+        req.post = lambda *a, **k: _Resp()
+        try:
+            self.assertTrue(lm._soap("RenderingControl", "SetBass", "<x/>")[0])
+            self.assertTrue(lm._soap("RenderingControl", "SetBass", "<x/>")[0])
+        finally:
+            req.get, req.post = orig_get, orig_post
+        self.assertEqual(len(gets), 1)
+        self.assertEqual(lm._last_verified_host, "10.0.0.5")
 
     def test_set_bass_clamps_and_dispatches(self):
         fw, lm = self._make()

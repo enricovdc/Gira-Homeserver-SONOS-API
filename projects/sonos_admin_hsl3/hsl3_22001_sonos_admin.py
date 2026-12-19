@@ -139,6 +139,7 @@ _FORWARD_HEADERS = ("X-Forwarded-For", "X-Forwarded-Host",
 
 _web_access = {"pwHash": "", "salt": ""}   # persisted in the envelope
 _auth_lock = threading.Lock()
+_scan_lock = threading.Lock()   # one SSDP discovery scan at a time
 _sessions = {}         # token -> monotonic expiry (in memory: reboot = log in again)
 _login_failures = []   # monotonic timestamps of recent failed logins
 
@@ -2545,6 +2546,12 @@ def _tile_page(base_url):
 class _AdminHandler(BaseHTTPRequestHandler):
     """Routes HTTP requests for the admin UI."""
 
+    # Socket timeout per connection. The stdlib default (None) lets a
+    # client that disappears mid-request (sleeping phone, dropped Wi-Fi,
+    # port scanner) hold a handler thread forever; over months those
+    # pile up. 30 s is far above any real request on the LAN.
+    timeout = 30
+
     server_version = "SonosAdmin/1.0"
 
     # Requests through the HS forwarding that need no login.
@@ -3368,6 +3375,11 @@ class LogicModule:
         threading.Thread(target=self._run_discovery, daemon=True).start()
 
     def _run_discovery(self):
+        # One scan at a time: the periodic tick, the KNX trigger and the
+        # UI button can otherwise run overlapping SSDP scans (each with
+        # per-speaker HTTP fetches) that pile up when the LAN is slow.
+        if not _scan_lock.acquire(blocking=False):
+            return
         try:
             discovered = scan_and_merge(self._discovery_timeout)
             self._last_discovery_at = time.time()
@@ -3375,6 +3387,8 @@ class LogicModule:
             self.fw.run_in_context(self._post_discovery, (discovered,))
         except Exception as exc:  # noqa: BLE001
             self.fw.run_in_context(self._write_error, ("DISCOVERY: " + str(exc),))
+        finally:
+            _scan_lock.release()
 
     def _post_discovery(self, discovered):
         n = len(discovered)
@@ -3848,7 +3862,14 @@ class LogicModule:
         return {"ok": True}
 
     def api_discover_now(self):
-        discovered = scan_and_merge(self._discovery_timeout)
+        # Wait for a scan that is already running instead of starting a
+        # second one in parallel.
+        if not _scan_lock.acquire(timeout=60):
+            raise ValueError("a discovery scan is still running; try again shortly")
+        try:
+            discovered = scan_and_merge(self._discovery_timeout)
+        finally:
+            _scan_lock.release()
         self._last_discovery_at = time.time()
         self._last_discovered = discovered
         # Mirror the same outputs the periodic scan publishes so KNX-side

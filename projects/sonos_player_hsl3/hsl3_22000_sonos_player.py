@@ -820,14 +820,31 @@ _listener_last_crash = ""
 # subscription URL embeds the spec, the listener routes by the spec, and
 # the IP can change underneath without the listener's mapping going stale.
 _instances_by_host = {}
+NOTIFY_MAX_BODY = 1024 * 1024
 
 
 class _NotifyHandler(BaseHTTPRequestHandler):
     """Handles NOTIFY callbacks. URL format: /upnp/<routing-key>/<service>."""
 
+    # Socket timeout per connection. The stdlib default (None) lets a
+    # client that disappears mid-request (sleeping phone, dropped Wi-Fi,
+    # port scanner) hold a handler thread forever; over months those
+    # pile up. 30 s is far above any real request on the LAN.
+    timeout = 30
+
     def do_NOTIFY(self):  # noqa: N802 — UPnP uses this method name
         try:
             length = int(self.headers.get("Content-Length", "0") or "0")
+            # Real Sonos events are a few KB (queue/metadata ~100 KB at
+            # most). A bogus or hostile Content-Length must not make the
+            # listener allocate/await gigabytes.
+            if length < 0 or length > NOTIFY_MAX_BODY:
+                self.send_response(413)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                return
             body = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
             parts = self.path.strip("/").split("/")
             # Expect ["upnp", "<routing-key>", "<service>"]
@@ -991,6 +1008,80 @@ def _get_local_lan_ip():
 # Mandatory class
 # ===========================================================================
 
+class _SerialRunner:
+    """Runs one block's commands strictly in arrival order on a single
+    worker thread.
+
+    One thread per command (the old model) let a slider's 30 -> 35 -> 40
+    reach the speaker in network-timing order (final volume 35), let
+    three quick VolUp presses all read the same "20" and set "22", and
+    let threads pile up behind an unreachable speaker for months.
+
+    - ``key``: a newer command with the same key replaces a still-
+      pending one and moves to the back (a slider only sends its last
+      position, and order relative to other commands is preserved).
+    - At most MAX_PENDING commands wait; beyond that the oldest is
+      dropped (an offline speaker can't absorb a flood anyway).
+    - The worker exits after IDLE_EXIT_S without work and is restarted
+      on the next command, so idle blocks hold no thread.
+    """
+
+    MAX_PENDING = 20
+    IDLE_EXIT_S = 60.0
+
+    def __init__(self, run, name, on_drop=None):
+        self._run = run
+        self._name = name
+        self._on_drop = on_drop
+        self._cv = threading.Condition()
+        self._q = []          # [(key, fn)]
+        self._thread = None
+        self.dropped = 0
+
+    def submit(self, fn, key=None):
+        dropped = False
+        with self._cv:
+            if key is not None:
+                self._q = [item for item in self._q if item[0] != key]
+            if len(self._q) >= self.MAX_PENDING:
+                self._q.pop(0)
+                self.dropped += 1
+                dropped = True
+            self._q.append((key, fn))
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._loop, name=self._name, daemon=True)
+                self._thread.start()
+            self._cv.notify()
+        if dropped and self._on_drop is not None:
+            try:
+                self._on_drop()
+            except Exception:
+                pass
+
+    def pending(self):
+        with self._cv:
+            return len(self._q)
+
+    def _loop(self):
+        me = threading.current_thread()
+        while True:
+            with self._cv:
+                deadline = time.monotonic() + self.IDLE_EXIT_S
+                while not self._q:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        if self._thread is me:
+                            self._thread = None
+                        return
+                    self._cv.wait(remaining)
+                _key, fn = self._q.pop(0)
+            try:
+                self._run(fn)
+            except Exception:
+                pass  # _run is _run_safely; never let the worker die
+
+
 class LogicModule:
 
     def __init__(self, hsl3):
@@ -1038,6 +1129,11 @@ class LogicModule:
         # is followed by a rapid Next press to a different preset.
         self._preset_version = 0
         self._preset_lock = threading.Lock()
+        # Ordered command execution (see _SerialRunner) + a guard so a
+        # slow poll (speaker hanging on every request) can't stack ticks.
+        self._serial = _SerialRunner(self._run_safely, "sonos-player-cmd",
+                                     on_drop=self._note_cmd_dropped)
+        self._tick_lock = threading.Lock()
         # S1 sound fallback (snapshot → clip → restore). _sound_gen
         # identifies the newest clip; _sound_snapshot is the state from
         # BEFORE the first of a run of back-to-back clips, so a second
@@ -1078,6 +1174,8 @@ class LogicModule:
         self.debug.set("Status polls", 0)
         self.debug.set("Subscribe attempts", 0)
         self.debug.set("Last error", "-")
+        self.debug.set("Commands dropped", 0)
+        self.debug.set("Ticks skipped", 0)
 
         self._reload_config(inputs)
         # Restore the last-known active preset from the retentive store
@@ -1168,7 +1266,8 @@ class LogicModule:
         if inputs["SetVolume"].changed:
             level = max(0, min(100, int(inputs["SetVolume"].value or 0)))
             if level != self._last_volume:
-                self._run_control_threaded(lambda v=level: self._action_set_volume(v))
+                self._run_control_threaded(lambda v=level: self._action_set_volume(v),
+                                           key="volume")
 
         if inputs["VolUp"].changed and inputs["VolUp"].value != 0:
             self._run_control_threaded(lambda: self._action_adjust_volume(+self._vol_step))
@@ -1187,7 +1286,8 @@ class LogicModule:
             mute = inputs["SetMute"].value != 0
             # Loop suppression — see SetVolume comment above.
             if self._last_mute is None or bool(self._last_mute) != mute:
-                self._run_control_threaded(lambda m=mute: self._action_set_mute(m))
+                self._run_control_threaded(lambda m=mute: self._action_set_mute(m),
+                                           key="mute")
         if inputs["MuteToggle"].changed and inputs["MuteToggle"].value != 0:
             self._run_control_threaded(self._action_toggle_mute)
 
@@ -1206,7 +1306,8 @@ class LogicModule:
             if (new_shuffle != bool(self._last_shuffle)
                     or new_repeat != bool(self._last_repeat)):
                 self._run_control_threaded(
-                    lambda s=new_shuffle, r=new_repeat: self._action_set_play_mode(s, r)
+                    lambda s=new_shuffle, r=new_repeat: self._action_set_play_mode(s, r),
+                    key="playmode",
                 )
 
         # Start a radio station from the admin's central library OR from
@@ -1222,14 +1323,16 @@ class LogicModule:
             if idx > 0:
                 v = self._bump_preset_version()
                 self._run_control_threaded(
-                    lambda i=idx, ver=v: self._action_start_radio(i, version=ver)
+                    lambda i=idx, ver=v: self._action_start_radio(i, version=ver),
+                    key="preset",
                 )
         if inputs["StartRadioName"].changed:
             name = to_str(inputs["StartRadioName"].value).strip()
             if name:
                 v = self._bump_preset_version()
                 self._run_control_threaded(
-                    lambda n=name, ver=v: self._action_start_radio(n, version=ver)
+                    lambda n=name, ver=v: self._action_start_radio(n, version=ver),
+                    key="preset",
                 )
 
         # Group presets — dispatch by index or name.
@@ -1251,7 +1354,7 @@ class LogicModule:
             self._sid_rc = ""
             self._sub_av_exp = 0.0
             self._sub_rc_exp = 0.0
-            self._run_control_threaded(self._maintain_subscriptions)
+            self._run_detached(self._maintain_subscriptions)
 
         # Value-driven toggles. Unlike the rising-edge Play / Pause /
         # Next / Prev / StartRadio inputs above, these dispatch on
@@ -1273,7 +1376,8 @@ class LogicModule:
             direction = 1 if inputs["PresetNextPrev"].value else -1
             v = self._bump_preset_version()
             self._run_control_threaded(
-                lambda d=direction, ver=v: self._action_step_preset(d, version=ver)
+                lambda d=direction, ver=v: self._action_step_preset(d, version=ver),
+                key="preset",
             )
 
         # PlaySound — write the number of a sound in the
@@ -1284,15 +1388,15 @@ class LogicModule:
         if inputs["PlaySound"].changed:
             idx = int(inputs["PlaySound"].value or 0)
             if idx > 0:
-                self._run_control_threaded(
-                    lambda i=idx: self._action_play_sound(i)
-                )
+                # Detached: the S1 fallback waits up to 2 min for the
+                # clip to end; buttons must keep working meanwhile.
+                self._run_detached(lambda i=idx: self._action_play_sound(i))
 
     def on_timer(self, timer):
         if timer["Tick"].changed:
             # Re-arm immediately so we never miss a tick.
             self.fw.set_timer("Tick", self._poll_interval_s)
-            self._run_control_threaded(self._tick_work)
+            self._run_detached(self._tick_guarded)
         if timer["Marquee"].changed:
             # 1 Hz scroll for any text output that exceeds the
             # configured max length. Cheap when nothing's scrolling.
@@ -1393,10 +1497,45 @@ class LogicModule:
         or a Join half-applied on top of a now-stale preset."""
         return version is None or version == self._preset_version
 
-    def _run_control_threaded(self, fn):
-        """Run a control action in a thread so on_calc does not block on HTTP."""
+    def _run_control_threaded(self, fn, key=None):
+        """Queue a control action for the block's command worker, so
+        on_calc never blocks on HTTP and commands reach the speaker in
+        the order they were given. ``key`` coalesces value commands
+        (volume, mute, play mode, preset): only the newest pending one
+        is sent."""
+        self._serial.submit(fn, key)
+
+    def _run_detached(self, fn):
+        """Own thread, outside the command order — for work that may
+        take minutes (S1 sound clip wait) or must not wait behind
+        commands (poll tick, resubscribe)."""
         t = threading.Thread(target=self._run_safely, args=(fn,), daemon=True)
         t.start()
+
+    def _tick_guarded(self):
+        if not self._tick_lock.acquire(blocking=False):
+            # Previous poll still busy (speaker hanging); skip this one
+            # instead of stacking another thread on top of it.
+            self.fw.run_in_context(self._note_tick_skipped, ())
+            return
+        try:
+            self._tick_work()
+        finally:
+            self._tick_lock.release()
+
+    def _note_cmd_dropped(self):
+        if self.debug is not None:
+            try:
+                self.debug.set("Commands dropped", int(self._serial.dropped))
+            except Exception:
+                pass
+
+    def _note_tick_skipped(self):
+        if self.debug is not None:
+            try:
+                self.debug.inc("Ticks skipped")
+            except Exception:
+                pass
 
     def _run_safely(self, fn):
         try:

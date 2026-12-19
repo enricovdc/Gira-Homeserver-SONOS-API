@@ -378,12 +378,88 @@ def _admin_player_defaults():
 # Mandatory class
 # ===========================================================================
 
+class _SerialRunner:
+    """Runs one block's commands strictly in arrival order on a single
+    worker thread.
+
+    One thread per command (the old model) let a slider's 30 -> 35 -> 40
+    reach the speaker in network-timing order (final volume 35), let
+    three quick VolUp presses all read the same "20" and set "22", and
+    let threads pile up behind an unreachable speaker for months.
+
+    - ``key``: a newer command with the same key replaces a still-
+      pending one and moves to the back (a slider only sends its last
+      position, and order relative to other commands is preserved).
+    - At most MAX_PENDING commands wait; beyond that the oldest is
+      dropped (an offline speaker can't absorb a flood anyway).
+    - The worker exits after IDLE_EXIT_S without work and is restarted
+      on the next command, so idle blocks hold no thread.
+    """
+
+    MAX_PENDING = 20
+    IDLE_EXIT_S = 60.0
+
+    def __init__(self, run, name, on_drop=None):
+        self._run = run
+        self._name = name
+        self._on_drop = on_drop
+        self._cv = threading.Condition()
+        self._q = []          # [(key, fn)]
+        self._thread = None
+        self.dropped = 0
+
+    def submit(self, fn, key=None):
+        dropped = False
+        with self._cv:
+            if key is not None:
+                self._q = [item for item in self._q if item[0] != key]
+            if len(self._q) >= self.MAX_PENDING:
+                self._q.pop(0)
+                self.dropped += 1
+                dropped = True
+            self._q.append((key, fn))
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._loop, name=self._name, daemon=True)
+                self._thread.start()
+            self._cv.notify()
+        if dropped and self._on_drop is not None:
+            try:
+                self._on_drop()
+            except Exception:
+                pass
+
+    def pending(self):
+        with self._cv:
+            return len(self._q)
+
+    def _loop(self):
+        me = threading.current_thread()
+        while True:
+            with self._cv:
+                deadline = time.monotonic() + self.IDLE_EXIT_S
+                while not self._q:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        if self._thread is me:
+                            self._thread = None
+                        return
+                    self._cv.wait(remaining)
+                _key, fn = self._q.pop(0)
+            try:
+                self._run(fn)
+            except Exception:
+                pass  # _run is _run_safely; never let the worker die
+
+
 class LogicModule:
 
     def __init__(self, hsl3):
         self.fw = hsl3
         self.logger = hsl3.get_logger()
         self.debug = None
+        self._serial = _SerialRunner(self._run_safely, "sonos-sound-cmd")
+        self._tick_lock = threading.Lock()
 
         self._host_spec = ""
         self._host = ""
@@ -413,6 +489,8 @@ class LogicModule:
         self._last_trueplay = None
         self._last_trueplay_avail = None
         self._uuid = ""
+        # IP whose UDN was last confirmed to be this block's speaker.
+        self._last_verified_host = ""
 
     # ----- HSL3 entry points -----------------------------------------------
 
@@ -442,79 +520,79 @@ class LogicModule:
         if inputs["SetBass"].changed:
             val = clamp(inputs["SetBass"].value, -10, 10)
             if val != self._last_bass:
-                self._run_threaded(lambda v=val: self._action_set_bass(v))
+                self._run_serial("SetBass", lambda v=val: self._action_set_bass(v))
         if inputs["SetTreble"].changed:
             val = clamp(inputs["SetTreble"].value, -10, 10)
             if val != self._last_treble:
-                self._run_threaded(lambda v=val: self._action_set_treble(v))
+                self._run_serial("SetTreble", lambda v=val: self._action_set_treble(v))
         if inputs["SetLoudness"].changed:
             on = 1 if inputs["SetLoudness"].value else 0
             if on != self._last_loudness:
-                self._run_threaded(lambda v=on: self._action_set_loudness(v))
+                self._run_serial("SetLoudness", lambda v=on: self._action_set_loudness(v))
         if inputs["SetNightMode"].changed:
             on = 1 if inputs["SetNightMode"].value else 0
             if on != self._last_night:
-                self._run_threaded(
+                self._run_serial("SetNightMode", 
                     lambda v=on: self._action_set_eq("NightMode", v, "NIGHTMODE_UNSUPPORTED")
                 )
         if inputs["SetDialogMode"].changed:
             on = 1 if inputs["SetDialogMode"].value else 0
             if on != self._last_dialog:
-                self._run_threaded(
+                self._run_serial("SetDialogMode", 
                     lambda v=on: self._action_set_eq("DialogLevel", v, "DIALOGMODE_UNSUPPORTED")
                 )
         if inputs["SetCrossfade"].changed:
             on = 1 if inputs["SetCrossfade"].value else 0
             if on != self._last_crossfade:
-                self._run_threaded(lambda v=on: self._action_set_crossfade(v))
+                self._run_serial("SetCrossfade", lambda v=on: self._action_set_crossfade(v))
         if inputs["SetSleepTimer"].changed:
             # Sleep timer doesn't have a directly-matching status
             # output (SleepTimerRemaining is seconds, input is
             # minutes), so we always dispatch — no loop risk.
             mins = int(inputs["SetSleepTimer"].value or 0)
-            self._run_threaded(lambda m=mins: self._action_set_sleep_timer(m))
+            self._run_serial("SetSleepTimer", lambda m=mins: self._action_set_sleep_timer(m))
         # TV input — rising edge only. Engaging the soundbar's
         # physical TV input is a "now" action; reverting to music is
         # handled by triggering a music preset on LBS 22000.
         if inputs["SetTVMode"].changed and inputs["SetTVMode"].value != 0:
-            self._run_threaded(self._action_switch_tv_mode)
+            self._run_serial("SetTVMode", self._action_switch_tv_mode)
         if inputs["SetLED"].changed:
             on = 1 if inputs["SetLED"].value else 0
             if on != self._last_led:
-                self._run_threaded(lambda v=on: self._action_set_led(v))
+                self._run_serial("SetLED", lambda v=on: self._action_set_led(v))
         if inputs["SetGroupVolume"].changed:
             v = clamp(inputs["SetGroupVolume"].value, 0, 100)
             if v != self._last_group_volume:
-                self._run_threaded(lambda x=v: self._action_set_group_volume(x))
+                self._run_serial("SetGroupVolume", lambda x=v: self._action_set_group_volume(x))
         if inputs["SetSurroundEnable"].changed:
             on = 1 if inputs["SetSurroundEnable"].value else 0
             if on != self._last_surround_enable:
-                self._run_threaded(lambda v=on:
+                self._run_serial("SetSurroundEnable", lambda v=on:
                     self._action_set_eq("SurroundEnable", v, "SURROUND_UNSUPPORTED"))
         if inputs["SetSurroundLevel"].changed:
             v = clamp(inputs["SetSurroundLevel"].value, -15, 15)
             if v != self._last_surround_level:
-                self._run_threaded(lambda x=v:
+                self._run_serial("SetSurroundLevel", lambda x=v:
                     self._action_set_eq("SurroundLevel", x, "SURROUND_UNSUPPORTED"))
         if inputs["SetSubEnable"].changed:
             on = 1 if inputs["SetSubEnable"].value else 0
             if on != self._last_sub_enable:
-                self._run_threaded(lambda v=on:
+                self._run_serial("SetSubEnable", lambda v=on:
                     self._action_set_eq("SubEnable", v, "SUB_UNSUPPORTED"))
         if inputs["SetSubGain"].changed:
             v = clamp(inputs["SetSubGain"].value, -15, 15)
             if v != self._last_sub_gain:
-                self._run_threaded(lambda x=v:
+                self._run_serial("SetSubGain", lambda x=v:
                     self._action_set_eq("SubGain", x, "SUB_UNSUPPORTED"))
         if inputs["SetTrueplay"].changed:
             on = 1 if inputs["SetTrueplay"].value else 0
             if on != self._last_trueplay:
-                self._run_threaded(lambda v=on: self._action_set_trueplay(v))
+                self._run_serial("SetTrueplay", lambda v=on: self._action_set_trueplay(v))
 
     def on_timer(self, timer):
         if timer["Tick"].changed:
             self.fw.set_timer("Tick", self._poll_interval_s)
-            self._run_threaded(self._tick_work)
+            self._run_threaded(self._tick_guarded)
 
     # ----- Config / input reading ------------------------------------------
 
@@ -535,6 +613,19 @@ class LogicModule:
         t = threading.Thread(target=self._run_safely, args=(fn,), daemon=True)
         t.start()
 
+    def _run_serial(self, key, fn):
+        """Ordered, coalesced command execution (see _SerialRunner):
+        a dragged Bass slider only sends its final value, in order."""
+        self._serial.submit(fn, key)
+
+    def _tick_guarded(self):
+        if not self._tick_lock.acquire(blocking=False):
+            return  # previous poll still busy; don't stack threads
+        try:
+            self._tick_work()
+        finally:
+            self._tick_lock.release()
+
     def _run_safely(self, fn):
         try:
             fn()
@@ -545,8 +636,44 @@ class LogicModule:
                 pass
             self.fw.run_in_context(self._write_error, ("EXCEPTION: {}".format(exc),))
 
+    def _verify_host_identity(self, host):
+        """Same contract as LBS 22000: True = confirmed or nothing to
+        compare, None = could not check, False = positive mismatch (the
+        IP now belongs to another Sonos speaker after a DHCP swap)."""
+        expected = ""
+        rec = _admin_player_record(self._host_spec)
+        if rec and rec.get("uuid"):
+            expected = rec["uuid"]
+        elif self._uuid:
+            expected = self._uuid
+        elif self._host_spec and self._host_spec.upper().startswith("RINCON_"):
+            expected = self._host_spec
+        if not expected:
+            return True
+        try:
+            xml = requests.get(
+                "http://{}:1400/xml/device_description.xml".format(host),
+                timeout=self._http_timeout_s,
+            ).text
+        except Exception:
+            return None
+        m = re.search(r"<UDN>uuid:([A-Za-z0-9_-]+)</UDN>", xml or "")
+        if not m:
+            return None
+        return m.group(1) == expected
+
     def _soap(self, service, action, envelope):
-        url = "http://{}:1400{}".format(self._host, SERVICE_PATHS[service])
+        host = self._host
+        if host and host != self._last_verified_host:
+            verdict = self._verify_host_identity(host)
+            if verdict is False:
+                # Never send bass/night mode/TV input to the wrong room.
+                if self._host == host:
+                    self._host = ""
+                return False, "", "HOST_IDENTITY_MISMATCH"
+            if verdict is True:
+                self._last_verified_host = host
+        url = "http://{}:1400{}".format(host, SERVICE_PATHS[service])
         headers = {
             "Content-Type": 'text/xml; charset="utf-8"',
             "SOAPACTION": '"{}#{}"'.format(SERVICE_TYPES[service], action),
@@ -705,6 +832,8 @@ class LogicModule:
         if self._host_spec:
             resolved = resolve_host_spec(self._host_spec)
             if resolved:
+                if resolved != self._host:
+                    self._last_verified_host = ""
                 self._host = resolved
         if not self._host:
             return

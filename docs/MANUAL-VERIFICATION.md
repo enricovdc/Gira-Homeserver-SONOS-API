@@ -311,6 +311,17 @@ LBS 22002 onto the canvas.
       `Online` drops to 0 for one Tick, then recovers once the Admin
       registry's next scan completes. `Host` set to a UUID gives the
       cleanest recovery.
+      The Sound Enhancement block (LBS 22002) runs the same UDN check
+      before every command, so EQ / Night Mode never lands in the
+      wrong room either.
+- [ ] Command order: drag a volume slider quickly from 20 to 60. The
+      speaker ends at exactly 60 (commands run in order on one worker
+      per block; pending slider values collapse to the newest). Press
+      VolUp 5× quickly: the volume rises by exactly 5 × VolStep.
+- [ ] Unplug a speaker and keep pressing its buttons: the debug page
+      shows `Commands dropped` rising once more than 20 commands are
+      waiting, and `Ticks skipped` if a poll is still hanging when the
+      next one is due — the block never stacks up threads.
 
 ## Firmware compatibility
 

@@ -196,7 +196,7 @@ on a machine that has the SDK.
 python3 tests/test_logic_modules.py
 ```
 
-182 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
+191 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
 URI normalisation, play-mode composition, transport-actions parsing,
 iso-8859-15 encoding), the
 `LogicModule` IO contract (string outputs are bytes, numeric outputs
