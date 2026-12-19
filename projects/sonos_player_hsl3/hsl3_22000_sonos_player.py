@@ -820,6 +820,7 @@ _listener_last_crash = ""
 # subscription URL embeds the spec, the listener routes by the spec, and
 # the IP can change underneath without the listener's mapping going stale.
 _instances_by_host = {}
+_UNSET = object()
 NOTIFY_MAX_BODY = 1024 * 1024
 
 
@@ -1163,6 +1164,20 @@ class LogicModule:
         self._sub_timeout_s = 1800
         self._http_timeout_s = 5
         self._vol_step = 2
+        self._out_cache = {}
+        # Requested-but-unconfirmed values (echo suppression must compare
+        # against what we asked for, not what the speaker last reported).
+        self._want_volume = None
+        self._want_mute = None
+        self._want_shuffle = None
+        self._want_repeat = None
+        # Last time NOTIFY / a command result updated transport state;
+        # a poll that started earlier must not overwrite it.
+        self._state_event_at = 0.0
+        # PresetNextPrev presses not yet applied (+n / -n) and the
+        # preset they count from.
+        self._pending_steps = 0
+        self._step_base = 0
         self._callback_base = ""
         self._callback_auto = True     # derived from LAN IP + listener port
         self._sub_callback_base = ""   # callback the current SIDs deliver to
@@ -1235,11 +1250,23 @@ class LogicModule:
                 _instances_by_host.pop(prev_spec, None)
             if self._host_spec:
                 _instances_by_host[self._host_spec] = self
-            # Invalidate subscriptions for the old spec.
+            # Invalidate everything learned about the old speaker:
+            # subscriptions, its UUID (the identity gate would reject
+            # the new one forever; playlist presets would target the
+            # old queue), the verified IP and its now/playing state.
             self._sid_av = ""
             self._sid_rc = ""
             self._sub_av_exp = 0.0
             self._sub_rc_exp = 0.0
+            self._uuid = ""
+            self._last_verified_host = ""
+            self._reachable = None
+            self._sub_callback_base = ""
+            self._want_volume = self._want_mute = None
+            self._want_shuffle = self._want_repeat = None
+            self._last_title = self._last_artist = self._last_album = ""
+            self._last_album_art = ""
+            self._last_group_master = ""
 
         if not self._host:
             self._write_error("NO_HOST_CONFIGURED")
@@ -1268,7 +1295,9 @@ class LogicModule:
         # feedback loop.
         if inputs["SetVolume"].changed:
             level = max(0, min(100, int(inputs["SetVolume"].value or 0)))
-            if level != self._last_volume:
+            ref = self._want_volume if self._want_volume is not None else self._last_volume
+            if level != ref:
+                self._want_volume = level
                 self._run_control_threaded(lambda v=level: self._action_set_volume(v),
                                            key="volume")
 
@@ -1288,7 +1317,9 @@ class LogicModule:
         if inputs["SetMute"].changed:
             mute = inputs["SetMute"].value != 0
             # Loop suppression — see SetVolume comment above.
-            if self._last_mute is None or bool(self._last_mute) != mute:
+            ref = self._want_mute if self._want_mute is not None else self._last_mute
+            if ref is None or bool(ref) != mute:
+                self._want_mute = mute
                 self._run_control_threaded(lambda m=mute: self._action_set_mute(m),
                                            key="mute")
         if inputs["MuteToggle"].changed and inputs["MuteToggle"].value != 0:
@@ -1301,13 +1332,20 @@ class LogicModule:
         # change this cycle so toggling one doesn't accidentally reset
         # the other.
         if inputs["SetShuffle"].changed or inputs["SetRepeat"].changed:
+            # Compose from the REQUESTED flags: SetShuffle=1 then
+            # SetRepeat=1 while the first is in flight must not send
+            # REPEAT_ALL with shuffle off.
+            cur_shuffle = (self._want_shuffle if self._want_shuffle is not None
+                           else bool(self._last_shuffle))
+            cur_repeat = (self._want_repeat if self._want_repeat is not None
+                          else bool(self._last_repeat))
             new_shuffle = (bool(inputs["SetShuffle"].value)
-                           if inputs["SetShuffle"].changed else self._last_shuffle)
+                           if inputs["SetShuffle"].changed else cur_shuffle)
             new_repeat = (bool(inputs["SetRepeat"].value)
-                          if inputs["SetRepeat"].changed else self._last_repeat)
+                          if inputs["SetRepeat"].changed else cur_repeat)
             # Loop suppression — same idea as SetVolume above.
-            if (new_shuffle != bool(self._last_shuffle)
-                    or new_repeat != bool(self._last_repeat)):
+            if new_shuffle != cur_shuffle or new_repeat != cur_repeat:
+                self._want_shuffle, self._want_repeat = new_shuffle, new_repeat
                 self._run_control_threaded(
                     lambda s=new_shuffle, r=new_repeat: self._action_set_play_mode(s, r),
                     key="playmode",
@@ -1324,6 +1362,7 @@ class LogicModule:
         if inputs["StartRadio"].changed:
             idx = int(inputs["StartRadio"].value or 0)
             if idx > 0:
+                self._pending_steps = 0
                 v = self._bump_preset_version()
                 self._run_control_threaded(
                     lambda i=idx, ver=v: self._action_start_radio(i, version=ver),
@@ -1332,6 +1371,7 @@ class LogicModule:
         if inputs["StartRadioName"].changed:
             name = to_str(inputs["StartRadioName"].value).strip()
             if name:
+                self._pending_steps = 0
                 v = self._bump_preset_version()
                 self._run_control_threaded(
                     lambda n=name, ver=v: self._action_start_radio(n, version=ver),
@@ -1342,11 +1382,11 @@ class LogicModule:
         if inputs["GroupPreset"].changed:
             idx = int(inputs["GroupPreset"].value or 0)
             if idx > 0:
-                self._run_control_threaded(lambda: self._action_group_form(idx))
+                self._run_control_threaded(lambda i=idx: self._action_group_form(i))
         if inputs["GroupPresetName"].changed:
             gname = to_str(inputs["GroupPresetName"].value).strip()
             if gname:
-                self._run_control_threaded(lambda: self._action_group_form(gname))
+                self._run_control_threaded(lambda g=gname: self._action_group_form(g))
 
         # Ungroup — make THIS player a standalone coordinator.
         if inputs["Ungroup"].changed and inputs["Ungroup"].value != 0:
@@ -1377,9 +1417,16 @@ class LogicModule:
                 self._run_control_threaded(self._action_previous)
         if inputs["PresetNextPrev"].changed:
             direction = 1 if inputs["PresetNextPrev"].value else -1
+            # Quick presses coalesce into one worker run; count them so
+            # 3× Next moves three presets, counted from where the burst
+            # started.
+            if self._pending_steps == 0:
+                self._step_base = self._active_station
+            self._pending_steps += direction
             v = self._bump_preset_version()
             self._run_control_threaded(
-                lambda d=direction, ver=v: self._action_step_preset(d, version=ver),
+                lambda n=self._pending_steps, b=self._step_base, ver=v:
+                    self._action_step_preset(n, version=ver, base=b),
                 key="preset",
             )
 
@@ -1397,6 +1444,11 @@ class LogicModule:
 
     def on_timer(self, timer):
         if timer["Tick"].changed:
+            # Pick up Admin changes (poll interval, manual callback URL,
+            # marquee length) and an Admin that initialised after this
+            # block — a Player without input telegrams never runs
+            # on_calc again.
+            self._reload_tunables(compute_auto=False)
             # Re-arm immediately so we never miss a tick.
             self.fw.set_timer("Tick", self._poll_interval_s)
             self._run_detached(self._tick_guarded)
@@ -1421,6 +1473,7 @@ class LogicModule:
         if self.debug is not None:
             self.debug.inc("Notifies received")
         self._online = True
+        self._state_event_at = time.monotonic()
         if "state" in parsed:
             self._last_state = _normalize_state(parsed["state"])
         if "playMode" in parsed:
@@ -1465,7 +1518,9 @@ class LogicModule:
         resolved = resolve_host_spec(self._host_spec)
         self._host = resolved or (self._host_spec if _is_ip_literal(self._host_spec) else "")
         self._vol_step = max(1, int(inputs["VolStep"].value or 2))
+        self._reload_tunables()
 
+    def _reload_tunables(self, compute_auto=True):
         # Tunables (PollInterval / SubTimeout / HttpTimeout /
         # CallbackBase) live entirely in the Admin: a project-wide
         # default plus an optional per-player override stored on the
@@ -1478,8 +1533,11 @@ class LogicModule:
         self._http_timeout_s  = max(2,  int(tunables.get("httpTimeout")  or 5))
         self._max_text_length = max(0, int(tunables.get("marqueeMaxLength") or 0))
         cb = (tunables.get("callbackBase") or "").strip().rstrip("/")
+        was_auto = self._callback_auto
         self._callback_auto = not cb
         if not cb:
+            if not compute_auto and was_auto and self._callback_base:
+                return      # the tick keeps the auto URL current
             cb = "http://{}:{}".format(_get_local_lan_ip(), self._notify_port)
         self._callback_base = cb
 
@@ -1984,7 +2042,7 @@ class LogicModule:
                     break
             self.fw.run_in_context(self._write_error, ("RADIO_START_FAILED",))
 
-    def _action_step_preset(self, direction, version=None):
+    def _action_step_preset(self, direction, version=None, base=None):
         """Step one position through this player's preset list and
         start the resulting preset. ``direction`` is +1 (next) or -1
         (prev). The cycle covers every CONFIGURED per-player slot
@@ -1997,14 +2055,27 @@ class LogicModule:
         ``version`` is the generation tag captured by on_calc; passed
         through to _action_start_radio so a fast Next-press sequence
         only commits the final preset rather than racing through
-        every intermediate one."""
+        every intermediate one.
+
+        ``direction`` may be larger than 1 when several presses were
+        coalesced into one queued command; ``base`` is the preset the
+        burst started from."""
+        try:
+            self._step_preset(direction, version, base)
+        finally:
+            # Also on NO_PRESETS / superseded: a counter left non-zero
+            # would make the first press after fixing the presets jump
+            # by every press made meanwhile.
+            self.fw.run_in_context(self._steps_done, (version,))
+
+    def _step_preset(self, direction, version, base):
         if not self._preset_still_current(version):
             return  # superseded between dispatch and worker start
         indices = _admin_station_indices(self._host_spec)
         if not indices:
             self.fw.run_in_context(self._write_error, ("NO_PRESETS",))
             return
-        current = self._active_station
+        current = self._active_station if base is None else base
         try:
             pos = indices.index(int(current))
         except ValueError:
@@ -2013,11 +2084,14 @@ class LogicModule:
             # "before the first" so Next lands on indices[0] and Prev
             # on indices[-1].
             pos = -1 if direction > 0 else 0
-        if direction > 0:
-            next_idx = indices[(pos + 1) % len(indices)]
-        else:
-            next_idx = indices[(pos - 1) % len(indices)]
+        next_idx = indices[(pos + direction) % len(indices)]
         self._action_start_radio(next_idx, version=version)
+
+    def _steps_done(self, version):
+        # Only the newest burst resets the counter; a press that came
+        # in meanwhile has its own (larger) count queued.
+        if version is None or version == self._preset_version:
+            self._pending_steps = 0
 
     # ----- Sound notifications ---------------------------------------------
 
@@ -2117,11 +2191,20 @@ class LogicModule:
         }
         ok, body, _err = self._soap("AVTransport", "GetMediaInfo", ENV_GET_MEDIA)
         if ok:
-            snap["currentUri"]     = extract_response_field(body, "CurrentURI") or ""
-            snap["currentUriMeta"] = extract_response_field(body, "CurrentURIMetaData") or ""
+            # The SOAP response carries these XML-escaped; store them
+            # raw, because _restore_transport escapes them again when
+            # building SetAVTransportURI. Keeping the escaped form gave
+            # "&amp;amp;" in the restored URI and "&amp;lt;DIDL" as
+            # metadata, which the speaker rejects (radio never resumed
+            # after a doorbell sound).
+            snap["currentUri"] = unescape_xml(
+                extract_response_field(body, "CurrentURI") or "")
+            snap["currentUriMeta"] = unescape_xml(
+                extract_response_field(body, "CurrentURIMetaData") or "")
         ok, body, _err = self._soap("AVTransport", "GetPositionInfo", ENV_GET_POSITION)
         if ok:
-            snap["trackUri"] = extract_response_field(body, "TrackURI") or ""
+            snap["trackUri"] = unescape_xml(
+                extract_response_field(body, "TrackURI") or "")
             snap["relTime"]  = extract_response_field(body, "RelTime")  or "0:00:00"
         ok, body, _err = self._soap("AVTransport", "GetTransportInfo", ENV_GET_TRANSPORT)
         if ok:
@@ -2331,6 +2414,7 @@ class LogicModule:
             elif resolved:
                 self._host = resolved
         if not self._host:
+            self._go_offline()
             return
 
         # Identity gate. We only pay for device_description.xml when
@@ -2342,6 +2426,7 @@ class LogicModule:
                 self._write_error, ("HOST_IDENTITY_MISMATCH",))
             self._host = ""
             self._last_verified_host = ""
+            self._go_offline()
             return
 
         # Refresh the player's Sonos Zone Name. Cheap (one GET); also
@@ -2352,6 +2437,7 @@ class LogicModule:
             self.fw.run_in_context(self._publish_zone_name, ())
 
         # Status poll fallback (cheap on LAN).
+        poll_started = time.monotonic()
         ok, body, _err = self._soap("AVTransport", "GetTransportInfo", ENV_GET_TRANSPORT)
         if ok:
             state = extract_response_field(body, "CurrentTransportState")
@@ -2388,7 +2474,7 @@ class LogicModule:
             self.fw.run_in_context(
                 self._apply_status_poll,
                 (True, state, vol, mute, title, artist, album, album_art,
-                 play_mode, track_uri, actions, stream_content),
+                 play_mode, track_uri, actions, stream_content, poll_started),
             )
         else:
             self.fw.run_in_context(
@@ -2398,6 +2484,10 @@ class LogicModule:
 
         was_reachable = self._reachable
         self._reachable = bool(ok)
+        if not ok:
+            # While a speaker is gone its IP can be handed to another
+            # speaker; re-check the UDN before trusting that IP again.
+            self._last_verified_host = ""
         if not ok:
             # SUBSCRIBE against an unreachable speaker only burns
             # timeouts; the next successful poll takes care of it.
@@ -2409,6 +2499,19 @@ class LogicModule:
             # of running on polls until the next renewal fails.
             self._drop_subscriptions()
         self._maintain_subscriptions()
+
+    def _go_offline(self):
+        """No usable speaker this tick (unresolvable Host, identity
+        mismatch): show it as offline instead of leaving Online /
+        IsPlaying / Subscribed at their last values indefinitely. The
+        SIDs belong to whatever speaker they were made with — drop them
+        so its events can't keep arriving under our routing key."""
+        self._reachable = False
+        self._drop_subscriptions()
+        self.fw.run_in_context(
+            self._apply_status_poll,
+            (False, None, None, None, "", "", "", "", None, "", None, ""),
+        )
 
     def _drop_subscriptions(self):
         self._sid_av = ""
@@ -2541,7 +2644,7 @@ class LogicModule:
         state = self._marquee_state.get(key)
         if state is None:
             # Output not registered for marquee — write directly.
-            self.fw.set_output(key, to_iso_bytes(full_text))
+            self._set_out(key, to_iso_bytes(full_text))
             return
         if state["text"] != full_text:
             # Underlying content changed — restart the scroll cycle
@@ -2554,7 +2657,7 @@ class LogicModule:
         if view == state["last_view"]:
             return  # SBC at the view level.
         state["last_view"] = view
-        self.fw.set_output(key, to_iso_bytes(view))
+        self._set_out(key, to_iso_bytes(view))
 
     def _marquee_tick(self):
         """Advance the scroll position one character for every text
@@ -2573,7 +2676,7 @@ class LogicModule:
             if view == state["last_view"]:
                 continue
             state["last_view"] = view
-            self.fw.set_output(key, to_iso_bytes(view))
+            self._set_out(key, to_iso_bytes(view))
 
     def _absolute_album_art(self, uri):
         """Sonos returns album-art URIs as relative paths (/getaa?...).
@@ -2616,50 +2719,61 @@ class LogicModule:
             name = name[len("Loading: "):]
         return name
 
+    def _set_out(self, key, value):
+        """set_output with send-by-change. Every NOTIFY and poll calls
+        _publish_outputs, which used to rewrite ~25 outputs each time:
+        a volume drag in the Sonos app then meant 25 telegrams per
+        event per player, and re-sending an unchanged Volume while a
+        SetVolume was in flight made KNX sliders snap back."""
+        if self._out_cache.get(key, _UNSET) == value:
+            return
+        self._out_cache[key] = value
+        self.fw.set_output(key, value)
+
     def _publish_outputs(self):
-        self.fw.set_output("Online", 1 if self._online else 0)
+        self._set_out("Online", 1 if self._online else 0)
         # State stays a direct write — it's a short enumerable string
         # ("Playing" / "Paused" / …) that wouldn't usefully scroll.
-        self.fw.set_output("State", to_iso_bytes(self._last_state))
+        self._set_out("State", to_iso_bytes(self._last_state))
         # Discrete state booleans — exactly one is 1 at any time when
         # we have a known state (all 0 when state hasn't been read yet).
         self._publish_state_flags()
         self._publish_allowed_flags()
         if self._last_volume >= 0:
-            self.fw.set_output("Volume", float(self._last_volume))
+            self._set_out("Volume", float(self._last_volume))
         if self._last_mute is not None:
-            self.fw.set_output("Mute", 1 if self._last_mute else 0)
+            self._set_out("Mute", 1 if self._last_mute else 0)
         # Long-text outputs route through _publish_text so they can
         # scroll marquee-style when the integrator has opted in via
         # the Admin's marqueeMaxLength setting.
         self._publish_text("Title", self._last_title)
         self._publish_text("Artist", self._last_artist)
         self._publish_text("Album", self._last_album)
-        self.fw.set_output("AlbumArtURI", to_iso_bytes(self._last_album_art))
-        self.fw.set_output("ShuffleState", 1 if self._last_shuffle else 0)
-        self.fw.set_output("RepeatState", 1 if self._last_repeat else 0)
+        self._set_out("AlbumArtURI", to_iso_bytes(self._last_album_art))
+        self._set_out("ShuffleState", 1 if self._last_shuffle else 0)
+        self._set_out("RepeatState", 1 if self._last_repeat else 0)
         self._publish_text("GroupInfo", self._group_info_string())
-        self.fw.set_output("IsCoordinator", 0 if self._last_group_master else 1)
-        self.fw.set_output("ActiveStation", float(self._active_station))
+        self._set_out("IsCoordinator", 0 if self._last_group_master else 1)
+        self._set_out("ActiveStation", float(self._active_station))
         self._publish_text("ActiveStationName", self._active_station_name)
         self._publish_text("ZoneName", self._last_zone_name)
 
     def _publish_state_flags(self):
         s = self._last_state
-        self.fw.set_output("IsPlaying", 1 if s == "Playing" else 0)
-        self.fw.set_output("IsPaused", 1 if s == "Paused" else 0)
-        self.fw.set_output("IsStopped", 1 if s == "Stopped" else 0)
-        self.fw.set_output("IsTransitioning", 1 if s == "Transitioning" else 0)
+        self._set_out("IsPlaying", 1 if s == "Playing" else 0)
+        self._set_out("IsPaused", 1 if s == "Paused" else 0)
+        self._set_out("IsStopped", 1 if s == "Stopped" else 0)
+        self._set_out("IsTransitioning", 1 if s == "Transitioning" else 0)
 
     def _publish_allowed_flags(self):
         a = self._last_allowed
-        self.fw.set_output("PlayAllowed",    1 if a["play"]    else 0)
-        self.fw.set_output("PauseAllowed",   1 if a["pause"]   else 0)
-        self.fw.set_output("StopAllowed",    1 if a["stop"]    else 0)
-        self.fw.set_output("NextAllowed",    1 if a["next"]    else 0)
-        self.fw.set_output("PrevAllowed",    1 if a["prev"]    else 0)
-        self.fw.set_output("ShuffleAllowed", 1 if a["shuffle"] else 0)
-        self.fw.set_output("RepeatAllowed",  1 if a["repeat"]  else 0)
+        self._set_out("PlayAllowed",    1 if a["play"]    else 0)
+        self._set_out("PauseAllowed",   1 if a["pause"]   else 0)
+        self._set_out("StopAllowed",    1 if a["stop"]    else 0)
+        self._set_out("NextAllowed",    1 if a["next"]    else 0)
+        self._set_out("PrevAllowed",    1 if a["prev"]    else 0)
+        self._set_out("ShuffleAllowed", 1 if a["shuffle"] else 0)
+        self._set_out("RepeatAllowed",  1 if a["repeat"]  else 0)
 
     def _publish_zone_name(self):
         self._publish_text("ZoneName", self._last_zone_name)
@@ -2681,20 +2795,29 @@ class LogicModule:
         now = time.monotonic()
         subscribed = bool(self._sid_av and self._sid_rc
                           and self._sub_av_exp > now and self._sub_rc_exp > now)
-        self.fw.set_output("Subscribed", 1 if subscribed else 0)
+        self._set_out("Subscribed", 1 if subscribed else 0)
         if self.debug is not None:
             self.debug.set("Subscription av exp", float(max(0, self._sub_av_exp - now)))
             self.debug.set("Subscription rc exp", float(max(0, self._sub_rc_exp - now)))
 
     def _apply_status_poll(self, online, state, volume, mute, title, artist,
                            album="", album_art="", play_mode=None, track_uri="",
-                           actions=None, stream_content=""):
+                           actions=None, stream_content="", started_at=None):
         if self.debug is not None:
             self.debug.inc("Status polls")
             self.debug.timestamp("Last poll")
         self._online = online
         if online:
             self._clear_error_if_stale()
+        if (online and started_at is not None
+                and self._state_event_at > started_at):
+            # A NOTIFY or command result arrived while this poll's ~7
+            # requests were in flight; its values are newer. Applying
+            # the poll would put e.g. the old volume on KNX with no
+            # further event to correct it.
+            self._publish_outputs()
+            self._publish_sub_state()
+            return
         if state:
             self._last_state = _normalize_state(state)
         if volume is not None:
@@ -2730,22 +2853,26 @@ class LogicModule:
         self._publish_sub_state()
 
     def _mark_state(self, state):
+        self._state_event_at = time.monotonic()
         new = _normalize_state(state)
         if new == self._last_state:
             return
         self._last_state = new
-        self.fw.set_output("State", to_iso_bytes(self._last_state))
+        self._set_out("State", to_iso_bytes(self._last_state))
         self._publish_state_flags()
 
     def _mark_play_mode(self, shuffle, repeat):
         s = bool(shuffle)
         r = bool(repeat)
+        self._state_event_at = time.monotonic()
+        if self._want_shuffle == s and self._want_repeat == r:
+            self._want_shuffle = self._want_repeat = None
         if s != bool(self._last_shuffle):
             self._last_shuffle = s
-            self.fw.set_output("ShuffleState", 1 if s else 0)
+            self._set_out("ShuffleState", 1 if s else 0)
         if r != bool(self._last_repeat):
             self._last_repeat = r
-            self.fw.set_output("RepeatState", 1 if r else 0)
+            self._set_out("RepeatState", 1 if r else 0)
 
     def _mark_volume(self, level):
         # Send-by-change. Without this guard, every NOTIFY / poll
@@ -2755,17 +2882,23 @@ class LogicModule:
         # input-side suppression which catches the same echo on the
         # other end.
         level = int(level)
+        self._state_event_at = time.monotonic()
+        if self._want_volume == level:
+            self._want_volume = None
         if level == self._last_volume:
             return
         self._last_volume = level
-        self.fw.set_output("Volume", float(level))
+        self._set_out("Volume", float(level))
 
     def _mark_mute(self, mute):
         m = bool(mute)
+        self._state_event_at = time.monotonic()
+        if self._want_mute == m:
+            self._want_mute = None
         if self._last_mute is not None and bool(self._last_mute) == m:
             return
         self._last_mute = m
-        self.fw.set_output("Mute", 1 if m else 0)
+        self._set_out("Mute", 1 if m else 0)
 
     def _mark_active_station(self, idx, name=""):
         """Update the ActiveStation + ActiveStationName outputs after a
@@ -2779,7 +2912,7 @@ class LogicModule:
             idx = 0
         self._active_station = idx
         self._active_station_name = name or ""
-        self.fw.set_output("ActiveStation", float(idx))
+        self._set_out("ActiveStation", float(idx))
         self._publish_text("ActiveStationName", self._active_station_name)
         self._persist_active_preset()
 
@@ -2837,7 +2970,7 @@ class LogicModule:
         self._active_station_name = name
         # Publish via the same path a fresh dispatch uses so marquee /
         # SBC bookkeeping stays consistent.
-        self.fw.set_output("ActiveStation", float(idx))
+        self._set_out("ActiveStation", float(idx))
         self._publish_text("ActiveStationName", name)
 
     def _mark_active_station_loading(self, idx, name):
@@ -2854,7 +2987,7 @@ class LogicModule:
         self._active_station = idx
         label = "Loading: " + (name or "")
         self._active_station_name = label
-        self.fw.set_output("ActiveStation", float(idx))
+        self._set_out("ActiveStation", float(idx))
         self._publish_text("ActiveStationName", label)
 
     def _write_error(self, code):

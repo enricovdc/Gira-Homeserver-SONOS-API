@@ -35,6 +35,18 @@ logins via the HS are refused for the rest of that window. LAN access
 on port 8080 stays password-free, and Sonos speakers keep fetching
 sound clips from port 8080 directly.
 
+**Host names on the LAN.** Without a password, the LAN page only
+answers to host names that are plainly local: IP addresses, single
+names (`homeserver`) and names ending in `.local`, `.lan`, `.home`,
+`.home.arpa`, `.fritz.box`, `.internal`, `.localdomain`, `.intranet`.
+Any other name you use for the HS (for example
+`homeserver.company.nl` from internal DNS) gets "Unknown host name"
+(HTTP 421) until you list it under *Remote access* → *Extra host
+names* (an entry starting with a dot allows a whole domain). This
+stops a malicious web site from reaching the Admin through a browser
+on your network (DNS rebinding). Requests through the HS forwarding are
+not affected; they need the password anyway.
+
 How the Admin recognises a forwarded request: the HS proxy connects
 from the HomeServer itself (loopback or its own address); proxy headers
 (`X-Forwarded-*`, `Forwarded`) or the `/sonos` path prefix count as

@@ -539,6 +539,179 @@ class TestSonosPlayerLogicModule(unittest.TestCase):
         lm._tick_work()
         self.assertEqual(upnp, [])
 
+    def _lm(self):
+        fw = StubFramework()
+        lm = self.mod.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        return fw, lm
+
+    def test_snapshot_stores_unescaped_uri_and_restore_escapes_once(self):
+        """S1 sound fallback: the radio must come back after the clip.
+        GetMediaInfo returns the URI XML-escaped; storing it escaped and
+        escaping again on restore sent '&amp;amp;' to the speaker."""
+        fw, lm = self._lm()
+        lm._host = "10.0.0.1"
+        sent = []
+
+        def soap(svc, action, env):
+            sent.append((action, env))
+            if action == "GetMediaInfo":
+                return True, ("<CurrentURI>x-rincon-mp3radio://h/s?a=1&amp;b=2</CurrentURI>"
+                              "<CurrentURIMetaData>&lt;DIDL-Lite&gt;&lt;/DIDL-Lite&gt;"
+                              "</CurrentURIMetaData>"), ""
+            return True, "", ""
+        lm._soap = soap
+        lm._get_volume_blocking = lambda: None
+        snap = lm._snapshot_transport()
+        self.assertEqual(snap["currentUri"], "x-rincon-mp3radio://h/s?a=1&b=2")
+        self.assertEqual(snap["currentUriMeta"], "<DIDL-Lite></DIDL-Lite>")
+        sent.clear()
+        lm._restore_transport(snap)
+        env = [e for a, e in sent if a == "SetAVTransportURI"][0]
+        self.assertIn("a=1&amp;b=2", env)
+        self.assertNotIn("&amp;amp;", env)
+        self.assertIn("&lt;DIDL-Lite&gt;", env)
+        self.assertNotIn("&amp;lt;", env)
+
+    def test_poll_older_than_notify_does_not_overwrite_state(self):
+        fw, lm = self._lm()
+        lm._apply_notify_parsed({"state": "PLAYING", "volume": 40, "mute": False})
+        started = time.monotonic() - 5          # poll began before the NOTIFY
+        lm._apply_status_poll(True, "STOPPED", 10, True, "", "",
+                              started_at=started)
+        self.assertEqual(fw.outputs["Volume"], 40.0)
+        self.assertEqual(fw.outputs["State"], b"Playing")
+        self.assertEqual(fw.outputs["Mute"], 0)
+        # A poll that started after the last event is applied normally.
+        lm._apply_status_poll(True, "STOPPED", 10, True, "", "",
+                              started_at=time.monotonic())
+        self.assertEqual(fw.outputs["Volume"], 10.0)
+        self.assertEqual(fw.outputs["State"], b"Stopped")
+
+    def test_quick_slider_back_to_confirmed_value_is_sent(self):
+        """0 -> 5 -> 0 quickly: the second 0 equals the last CONFIRMED
+        volume, but 5 is still queued, so the 0 must be sent too."""
+        fw, lm = self._lm()
+        lm._host = "10.0.0.1"
+        lm._last_volume = 0
+        queued = []
+        lm._run_control_threaded = lambda fn, key=None: queued.append(key)
+        ins = make_player_inputs(SetVolume=StubSlot(5, changed=True))
+        lm.on_calc(ins)
+        ins = make_player_inputs(SetVolume=StubSlot(0, changed=True))
+        lm.on_calc(ins)
+        self.assertEqual(queued, ["volume", "volume"])
+        # Echo of the value we asked for is still suppressed.
+        lm.on_calc(make_player_inputs(SetVolume=StubSlot(0, changed=True)))
+        self.assertEqual(len(queued), 2)
+        # Confirmation clears the pending marker.
+        lm._mark_volume(0)
+        self.assertIsNone(lm._want_volume)
+
+    def test_mute_toggle_back_while_pending_is_sent(self):
+        fw, lm = self._lm()
+        lm._host = "10.0.0.1"
+        lm._last_mute = False
+        queued = []
+        lm._run_control_threaded = lambda fn, key=None: queued.append(key)
+        lm.on_calc(make_player_inputs(SetMute=StubSlot(1, changed=True)))
+        lm.on_calc(make_player_inputs(SetMute=StubSlot(0, changed=True)))
+        self.assertEqual(queued, ["mute", "mute"])
+
+    def test_shuffle_then_repeat_while_pending_keeps_shuffle(self):
+        fw, lm = self._lm()
+        lm._host = "10.0.0.1"
+        lm._last_shuffle = False
+        lm._last_repeat = False
+        queued = []
+        lm._run_control_threaded = lambda fn, key=None: queued.append(fn)
+        modes = []
+        lm._action_set_play_mode = lambda sh, rp: modes.append((sh, rp))
+        lm.on_calc(make_player_inputs(SetShuffle=StubSlot(1, changed=True)))
+        lm.on_calc(make_player_inputs(SetRepeat=StubSlot(1, changed=True)))
+        for fn in queued:
+            fn()
+        self.assertEqual(modes[-1], (True, True))
+
+    def test_unchanged_outputs_are_not_rewritten(self):
+        fw, lm = self._lm()
+        writes = []
+        orig = fw.set_output
+        fw.set_output = lambda k, v: (writes.append(k), orig(k, v))
+        lm._apply_status_poll(True, "PLAYING", 20, False, "T", "A")
+        first = len(writes)
+        self.assertGreater(first, 10)
+        writes.clear()
+        lm._apply_status_poll(True, "PLAYING", 20, False, "T", "A")
+        self.assertEqual(writes, [])
+        lm._apply_status_poll(True, "PLAYING", 21, False, "T", "A")
+        self.assertEqual(writes, ["Volume"])
+
+    def test_unresolvable_host_marks_offline(self):
+        fw, lm = self._lm()
+        lm._apply_status_poll(True, "PLAYING", 20, False, "", "")
+        self.assertEqual(fw.outputs["Online"], 1)
+        lm._host_spec = ""
+        lm._host = ""
+        lm._sid_av = "uuid:x"
+        lm._tick_work()
+        self.assertEqual(fw.outputs["Online"], 0)
+        self.assertEqual(lm._sid_av, "")
+
+    def test_identity_mismatch_marks_offline_and_drops_subscriptions(self):
+        fw, lm = self._lm()
+        lm._apply_status_poll(True, "PLAYING", 20, False, "", "")
+        lm._host = "10.0.0.9"
+        lm._sid_av = lm._sid_rc = "uuid:x"
+        lm._gate_host = lambda h: False
+        lm._tick_work()
+        self.assertEqual(fw.outputs["Online"], 0)
+        self.assertEqual(fw.outputs["LastError"], b"HOST_IDENTITY_MISMATCH")
+        self.assertEqual((lm._sid_av, lm._sid_rc), ("", ""))
+
+    def test_failed_poll_forces_identity_recheck(self):
+        """While a speaker is off its IP may go to another speaker:
+        the next tick must check the UDN again before trusting it."""
+        lm, _upnp = self._sub_harness(reachable=False)
+        lm._last_verified_host = "10.0.0.5"
+        lm._tick_work()
+        self.assertEqual(lm._last_verified_host, "")
+
+    def test_host_change_forgets_old_speaker(self):
+        fw, lm = self._lm()
+        lm.on_calc(make_player_inputs(host="10.0.0.1"))
+        lm._uuid = "RINCON_OLD"
+        lm._last_verified_host = "10.0.0.1"
+        lm._reachable = True
+        lm._last_title = "Old song"
+        ins = make_player_inputs(host="10.0.0.2")
+        ins["Host"] = StubSlot("10.0.0.2", changed=True)
+        lm.on_calc(ins)
+        self.assertEqual(lm._uuid, "")
+        self.assertEqual(lm._last_verified_host, "")
+        self.assertIsNone(lm._reachable)
+        self.assertEqual(lm._last_title, "")
+
+    def test_timer_refreshes_admin_tunables(self):
+        """Changes in the Admin UI (and an Admin that initialised after
+        this block) must take effect without an input telegram."""
+        fw, lm = self._lm()
+        lm._host_spec = "RINCON_TUNE"
+        lm._callback_auto = True
+        lm._callback_base = "http://10.0.0.2:8081"
+        lm._run_detached = lambda fn: None
+        orig = self.mod._admin_player_tunables
+        self.mod._admin_player_tunables = lambda spec: {
+            "pollInterval": 20, "callbackBase": "http://192.168.5.5:8081/"}
+        try:
+            lm.on_timer(StubSlots({"Tick": StubSlot(1, changed=True),
+                                   "Marquee": StubSlot(0)}))
+        finally:
+            self.mod._admin_player_tunables = orig
+        self.assertEqual(fw.timers["Tick"], 20)
+        self.assertEqual(lm._callback_base, "http://192.168.5.5:8081")
+        self.assertFalse(lm._callback_auto)
+
     def test_last_error_clears_after_healthy_poll(self):
         """One transient UNREACHABLE at night must not stay on LastError
         until the next reboot — but a fresh error must stay visible long
@@ -1169,7 +1342,86 @@ class TestSonosAdmin(unittest.TestCase):
         # because its ip==10.0.0.50 matched the incoming scan.
         self.assertEqual(self.mod._players["a"]["uuid"], "RINCON_AAAA")
         self.assertEqual(self.mod._players["a"]["zoneName"], "Kitchen")
-        self.assertEqual(self.mod._players["a"]["ip"], "10.0.0.50")
+        # A's old IP now belongs to B, so A must not keep it: a Player
+        # block addressed by A's name would otherwise control B. A gets
+        # its real IP back when its own UUID answers a scan.
+        self.assertEqual(self.mod._players["a"]["ip"], "")
+
+    def _players_abc(self):
+        with self.mod._registry_lock:
+            self.mod._players.clear()
+            self.mod._groups.clear()
+            for pid in ("a", "b", "c"):
+                self.mod._players[pid] = {
+                    "id": pid, "name": pid.upper(), "zoneName": "", "ip": "10.0.1." + str(ord(pid)),
+                    "mac": "", "uuid": "RINCON_" + pid.upper(), "model": "", "source": "ssdp"}
+        fw = StubFramework()
+        lm = self.mod.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        return lm
+
+    def test_update_is_all_or_nothing(self):
+        lm = self._players_abc()
+        with self.assertRaises(ValueError):
+            lm.api_update_player("a", {"name": "Renamed", "ip": "not-an-ip"})
+        self.assertEqual(self.mod._players["a"]["name"], "A")
+        sid = lm.api_add_station({"name": "R1", "uri": "http://r1"})["station"]["id"]
+        with self.assertRaises(ValueError):
+            lm.api_update_station(sid, {"name": "Changed", "index": 3})
+        self.assertEqual(self.mod._stations[sid]["name"], "R1")
+        with self.mod._registry_lock:
+            self.mod._stations.clear()
+
+    def test_group_master_change_refilters_members(self):
+        lm = self._players_abc()
+        gid = lm.api_add_group({"name": "G", "master": "a", "members": ["b", "c"]})["group"]["id"]
+        lm.api_update_group(gid, {"master": "b"})
+        g = self.mod._groups[gid]
+        self.assertEqual(g["master"], "b")
+        self.assertEqual(g["members"], ["c"])
+        with self.assertRaises(ValueError):
+            lm.api_update_group(gid, {"master": ""})
+        with self.assertRaises(ValueError):
+            lm.api_update_group(gid, {"name": "New", "members": ["zz"]})
+        self.assertEqual(self.mod._groups[gid]["name"], "G")
+
+    def test_removing_player_cleans_group_presets(self):
+        lm = self._players_abc()
+        g1 = lm.api_add_group({"name": "G1", "master": "a", "members": ["b", "c"]})["group"]["id"]
+        g2 = lm.api_add_group({"name": "G2", "master": "b", "members": ["a"]})["group"]["id"]
+        g3 = lm.api_add_group({"name": "G3", "master": "a", "members": []})["group"]["id"]
+        lm.api_remove_player("a")
+        self.assertEqual(self.mod._groups[g1]["master"], "b")
+        self.assertEqual(self.mod._groups[g1]["members"], ["c"])
+        self.assertEqual(self.mod._groups[g2]["members"], [])
+        self.assertNotIn(g3, self.mod._groups)
+        with self.mod._registry_lock:
+            self.mod._groups.clear()
+
+    def test_player_record_lookup_by_registry_id(self):
+        self._players_abc()
+        self.assertEqual(self.mod.get_player_record("b")["uuid"], "RINCON_B")
+
+    def test_scan_uuid_match_beats_stale_mac(self):
+        """A stale ARP entry gives speaker B the MAC that is stored on
+        A's record; B must still land on B's record (by UUID)."""
+        self._players_abc()
+        with self.mod._registry_lock:
+            self.mod._players["a"]["mac"] = "00:0e:58:00:00:0a"
+        orig = (self.mod._ssdp_scan, self.mod._read_arp_table, self.mod._resolve_mac_for_ip)
+        self.mod._ssdp_scan = lambda timeout_sec=4: [
+            {"ip": "10.0.1.200", "uuid": "RINCON_B", "zoneName": "", "model": ""}]
+        self.mod._read_arp_table = lambda: {"10.0.1.200": "00:0e:58:00:00:0a"}
+        self.mod._resolve_mac_for_ip = lambda ip: ""
+        try:
+            self.mod.scan_and_merge(timeout_sec=0)
+        finally:
+            self.mod._ssdp_scan, self.mod._read_arp_table, self.mod._resolve_mac_for_ip = orig
+        self.assertEqual(self.mod._players["b"]["ip"], "10.0.1.200")
+        self.assertEqual(self.mod._players["a"]["ip"], "10.0.1.97")
+        self.assertEqual(self.mod._players["a"]["uuid"], "RINCON_A")
+        with self.mod._registry_lock:
+            self.mod._players.clear()
 
     def test_scan_and_merge_fills_identity_on_incomplete_record(self):
         """The narrow IP-fallback remains: a manually-added record
@@ -2075,6 +2327,43 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
         self.assertEqual(self.admin.get_station("Charlie")["index"], 3)
         self.assertEqual(self.admin.get_station(2)["name"], "Bravo")
 
+    def test_preset_next_presses_coalesce_into_steps(self):
+        """Three quick Next presses while a preset is still starting
+        must move three positions, not one."""
+        for mod_name, mod in list(sys.modules.items()):
+            if mod is None:
+                continue
+            if "sonos_admin" in mod_name and hasattr(mod, "_stations"):
+                with mod._registry_lock:
+                    mod._stations.clear()
+                    for i, n in enumerate(("A", "B", "C", "D", "E"), start=1):
+                        mod._stations[str(i)] = {
+                            "id": str(i), "name": n,
+                            "uri": "u" + str(i), "metadata": "",
+                        }
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._host = "10.0.0.1"
+        started = []
+        lm._action_start_radio = lambda idx, version=None: started.append(idx)
+        pending = {}
+        lm._run_control_threaded = lambda fn, key=None: pending.__setitem__(key, fn)
+        lm.on_calc(make_player_inputs())       # settles _host_spec
+        indices = self.player._admin_station_indices(lm._host_spec)
+        self.assertGreaterEqual(len(indices), 5)
+        lm._active_station = indices[0]
+        for _ in range(3):
+            lm.on_calc(make_player_inputs(PresetNextPrev=StubSlot(1, changed=True)))
+        pending["preset"]()                 # only the newest survives the queue
+        self.assertEqual(started, [indices[3]])
+        self.assertEqual(lm._pending_steps, 0)
+        # A following single press counts from scratch again.
+        lm._active_station = indices[3]
+        lm.on_calc(make_player_inputs(PresetNextPrev=StubSlot(0, changed=True)))
+        pending["preset"]()
+        self.assertEqual(started[-1], indices[2])
+
     def test_action_step_preset_wraps_forward_and_backward(self):
         """PresetNextPrev cycles through the library and wraps at both
         ends so a single 1-bit KNX address can browse the whole library."""
@@ -2710,6 +2999,177 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
             adm.set_remote_password("")
             with adm._auth_lock:
                 adm._login_failures.clear()
+
+    def test_lan_page_refuses_foreign_host_names(self):
+        """DNS-rebinding guard: a browser that reaches the HS through
+        an attacker's domain sends that domain in Host."""
+        import http.client
+        adm = self.admin
+        lm, _req, stop = self._remote_server()
+        lm.is_forwarded = lambda *_a: False
+        port = lm.listener_port or lm.server.server_address[1]
+
+        def get(host):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.putrequest("GET", "/api/info", skip_host=True)
+            c.putheader("Host", host)
+            c.endheaders()
+            r = c.getresponse()
+            r.read()
+            c.close()
+            return r.status
+        try:
+            self.assertEqual(get("192.168.1.10:8080"), 200)
+            self.assertEqual(get("homeserver"), 200)
+            self.assertEqual(get("hs.fritz.box"), 200)
+            self.assertEqual(get("evil.example.com"), 421)
+            self.assertEqual(adm._blocked_host["host"], "evil.example.com")
+            lm.api_set_remote_access({"allowedHosts": "hs.example.nl, .corp.example"})
+            self.assertEqual(get("hs.example.nl:8080"), 200)
+            self.assertEqual(get("a.corp.example"), 200)
+            self.assertEqual(get("evil.example.com"), 421)
+        finally:
+            with adm._registry_lock:
+                adm._web_access["hosts"] = ""
+            stop()
+
+    def test_oauth_callback_requires_issued_state(self):
+        adm = self.admin
+        lm, req, stop = self._remote_server()
+        adm.set_remote_password("geheim123")
+        try:
+            # Forwarded, no session: a forged callback stays behind login.
+            st, _b, _ = req("GET", "/sonos/oauth/callback?code=x&state=forged")
+            self.assertEqual(st, 401)
+            # The state from /oauth/start lets the Sonos redirect through
+            # once (the SameSite cookie is not sent on that navigation).
+            tok = adm.new_oauth_state()
+            st, body, _ = req("GET", "/sonos/oauth/callback?code=x&state=" + tok)
+            self.assertEqual(st, 400)
+            self.assertIn(b"cloud not configured", body)
+            st, _b, _ = req("GET", "/sonos/oauth/callback?code=x&state=" + tok)
+            self.assertEqual(st, 401)          # single use
+            # On the LAN a callback without a valid state is refused too.
+            lm.is_forwarded = lambda *_a: False
+            st, body, _ = req("GET", "/oauth/callback?code=x&state=forged")
+            self.assertEqual(st, 400)
+            self.assertIn(b"Unknown or expired", body)
+            params = None
+            with adm._registry_lock:
+                saved = dict(adm._cloud)
+                adm._cloud.update(clientId="i", clientSecret="s", redirectBase="http://hs:8080")
+            try:
+                params = lm.oauth_start_params()
+            finally:
+                with adm._registry_lock:
+                    adm._cloud.clear()
+                    adm._cloud.update(saved)
+            self.assertNotEqual(params["state"], "sonos-admin")
+            self.assertTrue(adm.oauth_state_valid(params["state"]))
+        finally:
+            stop()
+
+    def test_parallel_logins_cannot_exceed_brake(self):
+        adm = self.admin
+        adm.set_remote_password("geheim123")
+        try:
+            with adm._auth_lock:
+                adm._login_failures.clear()
+            results = []
+            ts = [threading.Thread(target=lambda: results.append(
+                adm.check_remote_password("wrong-guess"))) for _ in range(30)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            self.assertEqual(results.count("bad"), adm.LOGIN_FAIL_MAX)
+            self.assertEqual(results.count("locked"), 30 - adm.LOGIN_FAIL_MAX)
+            with adm._auth_lock:
+                adm._login_failures.clear()
+            self.assertEqual(adm.check_remote_password("geheim123"), "ok")
+            with adm._auth_lock:
+                self.assertEqual(adm._login_failures, [])
+        finally:
+            adm.set_remote_password("")
+            with adm._auth_lock:
+                adm._login_failures.clear()
+
+    def test_on_init_loads_registry_before_anything_can_save(self):
+        adm = self.admin
+
+        class _Slot:
+            def __init__(self, v): self.value = v
+        saved = json.dumps({"v": 1, "players": [{"id": "keep", "name": "K", "ip": "10.0.0.3",
+                                                 "mac": "", "uuid": "RINCON_K"}],
+                            "defaults": {"marqueeMaxLength": 15}})
+        inputs = {k: _Slot(v) for k, v in {
+            "HttpPort": 0, "AutoDiscoverInterval": 300, "DiscoveryTimeout": 1,
+            "CloudClientId": b"", "CloudClientSecret": b"", "OAuthRedirectBase": b"",
+            "TriggerDiscovery": 0, "WebBasePath": b"sonos"}.items()}
+        store = {"PersistedRegistry": _Slot(saved.encode())}
+        fw = StubFramework()
+        lm = adm.LogicModule(fw)
+        order = []
+        orig_load = lm._load_persisted
+        lm._load_persisted = lambda st: (order.append("load"), orig_load(st))
+        lm._start_server = lambda port: (order.append("server"), None)[1]  # bind fails
+        with adm._registry_lock:
+            adm._players.clear()
+        try:
+            lm.on_init(inputs, store)
+            self.assertEqual(order, ["load", "server"])
+            self.assertIn("Tick", fw.timers)            # watchdog still armed
+            self.assertIs(adm._admin_instance_ref["instance"], lm)
+            self.assertEqual(adm._player_defaults.get("marqueeMaxLength"), 15)
+            self.assertEqual(fw.outputs["LastError"], b"PORT_BIND_FAILED")
+        finally:
+            with adm._registry_lock:
+                adm._players.clear()
+                adm._player_defaults["marqueeMaxLength"] = 0
+
+    def test_corrupt_envelope_is_not_overwritten_or_replaced_by_legacy(self):
+        adm = self.admin
+
+        class _Slot:
+            def __init__(self, v): self.value = v
+        legacy = json.dumps([{"id": "old", "name": "Old", "ip": "1.2.3.4",
+                              "mac": "", "uuid": "RINCON_OLD"}])
+        store = {"PersistedRegistry": _Slot(b'{"v":1,"players":[{"id"'),
+                 "PersistedPlayers": _Slot(legacy.encode())}
+        fw = StubFramework()
+        lm = adm.LogicModule(fw)
+        with adm._registry_lock:
+            adm._players.clear()
+        lm._persist_blocked = True
+        lm._load_persisted(store)
+        if not lm._envelope_corrupt:
+            lm._persist_blocked = False
+        with adm._registry_lock:
+            self.assertNotIn("old", adm._players)
+        lm._persist()                                    # e.g. a discovery
+        self.assertNotIn("PersistedRegistry", fw.stores)
+        lm._persist(user_change=True)                    # user edits in the UI
+        self.assertIn("PersistedRegistry", fw.stores)
+
+    def test_legacy_stores_cleared_after_migration(self):
+        adm = self.admin
+
+        class _Slot:
+            def __init__(self, v): self.value = v
+        legacy = json.dumps([{"id": "mig", "name": "M", "ip": "1.2.3.5",
+                              "mac": "", "uuid": "RINCON_MIG"}])
+        fw = StubFramework()
+        lm = adm.LogicModule(fw)
+        with adm._registry_lock:
+            adm._players.clear()
+        try:
+            lm._load_persisted({"PersistedPlayers": _Slot(legacy.encode())})
+            lm._persist()
+            self.assertIn("PersistedRegistry", fw.stores)
+            self.assertEqual(fw.stores["PersistedPlayers"], b"")
+        finally:
+            with adm._registry_lock:
+                adm._players.clear()
 
     def test_publish_admin_url_writes_browsable_url_to_debug(self):
         """The integrator looks at the HS debug page for a clickable
@@ -4000,10 +4460,13 @@ class TestSonosSoundHelpers(unittest.TestCase):
         m = self.mod.minutes_to_duration
         self.assertEqual(m(0),   "")     # 0 cancels the timer
         self.assertEqual(m(-5),  "")     # negative also cancels
-        self.assertEqual(m(1),   "0:01:00")
-        self.assertEqual(m(59),  "0:59:00")
-        self.assertEqual(m(60),  "1:00:00")
-        self.assertEqual(m(125), "2:05:00")
+        self.assertEqual(m(1),   "00:01:00")
+        self.assertEqual(m(59),  "00:59:00")
+        self.assertEqual(m(60),  "01:00:00")
+        self.assertEqual(m(125), "02:05:00")
+        # Sonos accepts at most 23:59:59; longer requests are clamped.
+        self.assertEqual(m(1440),  "23:59:00")
+        self.assertEqual(m(99999), "23:59:00")
         # Garbage in → empty out, doesn't raise
         self.assertEqual(m("abc"), "")
         self.assertEqual(m(None),  "")
@@ -4044,6 +4507,120 @@ class TestSonosSoundLogicModule(unittest.TestCase):
         lm._run_threaded = lambda fn: fn()
         lm._run_serial = lambda key, fn: fn()
         return fw, lm
+
+    def test_sound_value_back_while_pending_is_sent(self):
+        """Bass 0 -> 5 -> 0 quickly: the 5 is still queued, so the 0
+        must be sent too (it equals only the last CONFIRMED value)."""
+        fw, lm = self._make()
+        lm._last_bass = 0
+        queued = []
+        lm._run_serial = lambda key, fn: queued.append((key, fn))
+        lm.on_calc(make_sound_inputs(host="10.0.0.5", SetBass=StubSlot(5, changed=True)))
+        lm.on_calc(make_sound_inputs(host="10.0.0.5", SetBass=StubSlot(0, changed=True)))
+        self.assertEqual([k for k, _ in queued], ["SetBass", "SetBass"])
+        # Echo of the requested value is still suppressed.
+        lm.on_calc(make_sound_inputs(host="10.0.0.5", SetBass=StubSlot(0, changed=True)))
+        self.assertEqual(len(queued), 2)
+        # While pending, a poll that read the old speaker value does not
+        # flip the output; after the command finished it does.
+        lm._soap = lambda *a: (True, "", "")
+        queued[1][1]()                       # the 0 runs and completes
+        self.assertNotIn("SetBass", lm._pending)
+        lm._poll_mark("SetBass", lm._mark_bass, 3)
+        self.assertEqual(fw.outputs["Bass"], 3.0)
+        lm._pending["SetBass"] = 7
+        lm._poll_mark("SetBass", lm._mark_bass, 4)
+        self.assertEqual(fw.outputs["Bass"], 3.0)
+
+    def test_sound_switch_off_while_on_is_pending(self):
+        fw, lm = self._make()
+        lm._last_loudness = 0
+        queued = []
+        lm._run_serial = lambda key, fn: queued.append(key)
+        lm.on_calc(make_sound_inputs(host="10.0.0.5", SetLoudness=StubSlot(1, changed=True)))
+        lm.on_calc(make_sound_inputs(host="10.0.0.5", SetLoudness=StubSlot(0, changed=True)))
+        self.assertEqual(queued, ["SetLoudness", "SetLoudness"])
+
+    def test_sound_host_change_forgets_old_speaker(self):
+        fw, lm = self._make()
+        lm.on_calc(make_sound_inputs(host="10.0.0.5"))
+        lm._uuid = "RINCON_OLD"
+        lm._last_verified_host = "10.0.0.5"
+        lm._last_bass = 4
+        lm._last_sleep_remaining = 120
+        lm.on_calc(make_sound_inputs(host="10.0.0.6"))
+        self.assertEqual(lm._uuid, "")
+        self.assertEqual(lm._last_verified_host, "")
+        self.assertIsNone(lm._last_bass)
+        self.assertEqual(lm._last_sleep_remaining, -1)
+        self.assertEqual(fw.timers.get("Tick"), 1)
+
+    def test_sound_battery_charging_on_charging_ring(self):
+        fw, lm = self._make()
+
+        class _Resp:
+            status_code = 200
+            text = ('<Data name="Level">80</Data>'
+                    '<Data name="PowerSource">SONOS_CHARGING_RING</Data>')
+        req = self.mod.requests
+        orig = req.get
+        req.get = lambda *a, **k: _Resp()
+        try:
+            self.assertEqual(lm._fetch_battery_status(), (80, True))
+            _Resp.text = _Resp.text.replace("SONOS_CHARGING_RING", "BATTERY")
+            self.assertEqual(lm._fetch_battery_status(), (80, False))
+        finally:
+            req.get = orig
+
+    def test_sound_seteq_error_is_not_always_unsupported(self):
+        fw, lm = self._make()
+        lm._soap = lambda *a: (False, "", "UNREACHABLE")
+        lm._action_set_eq("NightMode", 1, "NIGHTMODE_UNSUPPORTED")
+        self.assertEqual(fw.outputs["LastError"], b"UNREACHABLE")
+        lm._soap = lambda *a: (False, "", "402")
+        lm._action_set_eq("NightMode", 1, "NIGHTMODE_UNSUPPORTED")
+        self.assertEqual(fw.outputs["LastError"], b"NIGHTMODE_UNSUPPORTED")
+
+    def test_sound_tv_mode_uuid_from_device_description(self):
+        fw, lm = self._make()
+        lm._host_spec = "10.0.0.5"
+        lm._fetch_udn = lambda host: "RINCON_TV01400"
+        calls = []
+        lm._soap = lambda s, a, e: (calls.append((a, e)) or (True, "", ""))
+        lm._action_switch_tv_mode()
+        self.assertIn("x-sonos-htastream:RINCON_TV01400:spdif", calls[0][1])
+
+    def test_sound_offline_when_host_unresolvable(self):
+        fw, lm = self._make()
+        lm._mark_online(True)
+        lm._host_spec = ""
+        lm._host = ""
+        lm._tick_work()
+        self.assertEqual(fw.outputs["Online"], 0)
+
+    def test_sound_unreachable_tick_stops_after_first_call(self):
+        fw, lm = self._make()
+        lm._mark_online(True)
+        calls = []
+        lm._soap = lambda s, a, e: (calls.append(a) or (False, "", "UNREACHABLE"))
+        lm._fetch_battery_status = lambda: (_ for _ in ()).throw(AssertionError("polled"))
+        lm._last_verified_host = "10.0.0.5"
+        lm._tick_work()
+        self.assertEqual(calls, ["GetBass"])
+        self.assertEqual(fw.outputs["Online"], 0)
+        self.assertEqual(lm._last_verified_host, "")
+
+    def test_sound_timer_refreshes_tunables(self):
+        fw, lm = self._make()
+        lm._host_spec = "10.0.0.5"
+        lm._run_threaded = lambda fn: None
+        orig = self.mod._admin_player_tunables
+        self.mod._admin_player_tunables = lambda spec: {"pollInterval": 30}
+        try:
+            lm.on_timer(StubSlots({"Tick": StubSlot(1, changed=True)}))
+        finally:
+            self.mod._admin_player_tunables = orig
+        self.assertEqual(fw.timers["Tick"], 30)
 
     def test_sound_soap_blocked_on_identity_mismatch(self):
         """After a DHCP swap the IP may belong to another speaker; the
@@ -4165,7 +4742,7 @@ class TestSonosSoundLogicModule(unittest.TestCase):
         ins["SetSleepTimer"] = StubSlot(90, changed=True)
         lm.on_calc(ins)
         self.assertEqual(calls[0][0], "ConfigureSleepTimer")
-        self.assertIn("<NewSleepTimerDuration>1:30:00</NewSleepTimerDuration>",
+        self.assertIn("<NewSleepTimerDuration>01:30:00</NewSleepTimerDuration>",
                       calls[0][1])
         # Cancellation
         calls.clear()
@@ -4237,9 +4814,11 @@ class TestSonosSoundLogicModule(unittest.TestCase):
         ins = make_sound_inputs(host="10.0.0.5")
         ins["SetGroupVolume"] = StubSlot(150, changed=True)  # over-range
         lm.on_calc(ins)
-        self.assertEqual(calls[0][0], "GroupRenderingControl")
-        self.assertEqual(calls[0][1], "SetGroupVolume")
-        self.assertIn("<DesiredVolume>100</DesiredVolume>", calls[0][2])
+        # Fresh snapshot first, so SetGroupVolume scales today's room
+        # ratios rather than those of an old snapshot.
+        self.assertEqual([c[1] for c in calls], ["SnapshotGroupVolume", "SetGroupVolume"])
+        self.assertEqual(calls[1][0], "GroupRenderingControl")
+        self.assertIn("<DesiredVolume>100</DesiredVolume>", calls[1][2])
         self.assertEqual(fw.outputs["GroupVolume"], 100.0)
 
     def test_set_group_volume_non_coordinator_writes_tagged_error(self):

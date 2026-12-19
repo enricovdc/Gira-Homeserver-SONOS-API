@@ -53,7 +53,7 @@
     <tr><td class="io-nr input center">E5</td><td class="io-name">SetNightMode</td><td class="io-init center">0</td><td class="io-descr">Soundbar-Nachtmodus (Dynamikkompression fuer spaeten TV-Genuss). Funktioniert nur auf Beam / Arc / Playbar. Andere Player schreiben NIGHTMODE_UNSUPPORTED auf LastError.</td></tr>
     <tr><td class="io-nr input center">E6</td><td class="io-name">SetDialogMode</td><td class="io-init center">0</td><td class="io-descr">Soundbar-Sprachmodus / Dialog-Anhebung. Gleiche Einschraenkung wie SetNightMode; nicht-Soundbar schreibt DIALOGMODE_UNSUPPORTED.</td></tr>
     <tr><td class="io-nr input center">E7</td><td class="io-name">SetCrossfade</td><td class="io-init center">0</td><td class="io-descr">Crossfade zwischen Queue-Titeln. 0/1. Nur sinnvoll bei Queue / Playlist-Wiedergabe (Radio ignoriert es).</td></tr>
-    <tr><td class="io-nr input center">E8</td><td class="io-name">SetSleepTimer</td><td class="io-init center">0</td><td class="io-descr">Sleep-Timer in Minuten (0 bricht ab).</td></tr>
+    <tr><td class="io-nr input center">E8</td><td class="io-name">SetSleepTimer</td><td class="io-init center">0</td><td class="io-descr">Sleep-Timer in Minuten (0 bricht ab, max. 1439 = 23 h 59 min; groessere Werte werden begrenzt).</td></tr>
     <tr><td class="io-nr input center">E9</td><td class="io-name">SetTVMode</td><td class="io-init center">0</td><td class="io-descr">Flanke schaltet die Soundbar auf den physischen TV-Eingang (Beam / Arc / Playbar / Ray). URI <code>x-sonos-htastream:&lt;UUID&gt;:spdif</code>. Nicht-Soundbar schreibt NO_HT_STREAM. Zurueck zur Musik: ein Preset auf LBS 22000 ausloesen.</td></tr>
     <tr><td class="io-nr input center">E10</td><td class="io-name">SetLED</td><td class="io-init center">0</td><td class="io-descr">Status-LED 0/1. Praktisch fuer Kino-Szenen.</td></tr>
     <tr><td class="io-nr input center">E11</td><td class="io-name">SetGroupVolume</td><td class="io-init center">0</td><td class="io-descr">Gruppen-Lautstaerke proportional setzen (0-100). Nur am Gruppen-Koordinator wirksam — Slaves schreiben GROUP_NOT_COORDINATOR.</td></tr>
@@ -80,7 +80,7 @@
     <tr><td class="io-nr output center">A9</td><td class="io-name">TVMode</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">1 wenn der physische TV-Eingang aktiv ist (CurrentURI beginnt mit x-sonos-htastream:).</td></tr>
     <tr><td class="io-nr output center">A10</td><td class="io-name">LED</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">1 = Status-LED an.</td></tr>
     <tr><td class="io-nr output center">A11</td><td class="io-name">BatteryPercent</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">Akkustand 0-100 (Move, Roam). 0 auf netzbetriebenen Geraeten.</td></tr>
-    <tr><td class="io-nr output center">A12</td><td class="io-name">BatteryCharging</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">1 wenn der Akku gerade geladen wird.</td></tr>
+    <tr><td class="io-nr output center">A12</td><td class="io-name">BatteryCharging</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">1 wenn der Lautsprecher extern versorgt wird (Ladestation, USB, Netz).</td></tr>
     <tr><td class="io-nr output center">A13</td><td class="io-name">GroupVolume</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">Gruppen-Lautstaerke 0-100. Nur auf dem Koordinator gesetzt.</td></tr>
     <tr><td class="io-nr output center">A14</td><td class="io-name">SurroundEnable</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">1 = Surround-Kanaele aktiv.</td></tr>
     <tr><td class="io-nr output center">A15</td><td class="io-name">SurroundLevel</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">Surround-Pegel -15 bis +15.</td></tr>
@@ -96,7 +96,7 @@
   <h2 class="t-line"><a id="auto_index_anchor_4_"></a><span class="t-chapter">4.</span><span class="t-text">Sonstiges</span></h2>
   <table class="table-logic-info">
     <tr><td>LBS</td><td>22002</td></tr>
-    <tr><td>Version</td><td>1.1.0</td></tr>
+    <tr><td>Version</td><td>1.1.1</td></tr>
     <tr><td>Firmware</td><td>HSL3, HS 4.13 oder neuer</td></tr>
     <tr><td>Externe Bibliotheken</td><td>requests (gebuendelt)</td></tr>
     <tr><td>Netzwerk</td><td>TCP 1400 ausgehend zum Player</td></tr>

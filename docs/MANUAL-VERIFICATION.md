@@ -322,6 +322,32 @@ LBS 22002 onto the canvas.
       speaker ends at exactly 60 (commands run in order on one worker
       per block; pending slider values collapse to the newest). Press
       VolUp 5× quickly: the volume rises by exactly 5 × VolStep.
+- [ ] Feedback loop with pending commands: wire `Volume` and
+      `SetVolume` to the same group address and move the slider
+      0 → 40 → 0 quickly. The speaker ends at 0 and the slider stays
+      at 0 (the second 0 is sent although the speaker still reported 0
+      when it arrived). Same for Mute on → off, and on the Sound block
+      for Bass and the on/off switches.
+- [ ] Doorbell on an S1 speaker while radio plays: the radio comes
+      back after the clip (the saved stream URI is restored
+      unchanged).
+- [ ] 3 × `PresetNextPrev` = 1 quickly: the player moves three
+      presets on, not one.
+- [ ] Change the poll interval in the Admin UI (Player Defaults):
+      blocks pick it up on their next Tick, without an input telegram.
+      The same applies when the Admin block starts after the Player /
+      Sound blocks.
+- [ ] Rename a player in the Admin so a Player/Sound block's `Host`
+      no longer resolves: `Online` drops to 0 on the next Tick (it used
+      to stay at its last value).
+- [ ] Admin start with port 8080 still taken: `LastError` =
+      `PORT_BIND_FAILED`, the registry is still loaded (Player blocks
+      keep resolving names) and the UI comes up as soon as the port
+      is free (watchdog every discovery tick). Nothing in the saved
+      registry is lost.
+- [ ] Remove a player in the Admin that is master of a group preset:
+      the first member becomes master; a group with no members left
+      is removed.
 - [ ] Unplug a speaker and keep pressing its buttons: the debug page
       shows `Commands dropped` rising once more than 20 commands are
       waiting, and `Ticks skipped` if a poll is still hanging when the

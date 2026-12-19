@@ -77,7 +77,7 @@
     <tr><td class="io-nr output center">A5</td><td class="io-name">CloudAuthorized</td><td class="io-init center">0</td><td class="o-sbc center">yes</td><td class="io-descr">1 when a Sonos Cloud OAuth access token has been captured.</td></tr>
     <tr><td class="io-nr output center">A6</td><td class="io-name">DiscoveredPlayers</td><td class="io-init string center"></td><td class="o-sbc center">yes</td><td class="io-descr">Last scan result. Newline-separated ip;uuid;model rows.</td></tr>
     <tr><td class="io-nr output center">A7</td><td class="io-name">LastDiscoveryCount</td><td class="io-init center">0</td><td class="o-sbc center">yes</td><td class="io-descr">Number of players seen in the last scan.</td></tr>
-    <tr><td class="io-nr output center">A8</td><td class="io-name">LastError</td><td class="io-init string center"></td><td class="o-sbc center">yes</td><td class="io-descr">Last error message (e.g. PORT_BIND_FAILED). Cleared automatically after the next successful discovery or a successful port rebind.</td></tr>
+    <tr><td class="io-nr output center">A8</td><td class="io-name">LastError</td><td class="io-init string center"></td><td class="o-sbc center">yes</td><td class="io-descr">Last error message (e.g. PORT_BIND_FAILED, PERSIST_CORRUPT). Cleared automatically after the next successful discovery or a successful port rebind. PERSIST_CORRUPT: the saved registry could not be read; it is left untouched and the Admin starts empty until you change something in the web UI.</td></tr>
   </table>
 </div>
 
@@ -85,7 +85,7 @@
   <h2 class="t-line"><a id="auto_index_anchor_4_"></a><span class="t-chapter">4.</span><span class="t-text">Other</span></h2>
   <table class="table-logic-info">
     <tr><td>LBS</td><td>22001</td></tr>
-    <tr><td>Version</td><td>1.1.0</td></tr>
+    <tr><td>Version</td><td>1.1.1</td></tr>
     <tr><td>Firmware</td><td>HSL3, HS 4.13 or newer</td></tr>
     <tr><td>External libraries</td><td>requests (bundled)</td></tr>
     <tr><td>Network</td><td>TCP 8080 inbound (web UI), UDP 1900 multicast (SSDP), HTTPS outbound (OAuth)</td></tr>

@@ -160,6 +160,12 @@ ENV_GET_GROUP_VOLUME = (
     '<s:Body><u:GetGroupVolume xmlns:u="urn:schemas-upnp-org:service:GroupRenderingControl:1">'
     "<InstanceID>0</InstanceID></u:GetGroupVolume></s:Body></s:Envelope>"
 )
+ENV_SNAPSHOT_GROUP_VOLUME = (
+    '<?xml version="1.0" encoding="utf-8"?>'
+    '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
+    '<s:Body><u:SnapshotGroupVolume xmlns:u="urn:schemas-upnp-org:service:GroupRenderingControl:1">'
+    "<InstanceID>0</InstanceID></u:SnapshotGroupVolume></s:Body></s:Envelope>"
+)
 ENV_SET_GROUP_VOLUME = (
     '<?xml version="1.0" encoding="utf-8"?>'
     '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
@@ -246,8 +252,11 @@ def minutes_to_duration(minutes):
         return ""
     if m <= 0:
         return ""
+    # Sonos accepts 0..23:59:59 only; "24:00:00" or "1666:40:00" makes
+    # ConfigureSleepTimer fail. Clamp to the longest valid timer.
+    m = min(m, 23 * 60 + 59)
     h, rem = divmod(m, 60)
-    return "{:d}:{:02d}:00".format(h, rem)
+    return "{:02d}:{:02d}:00".format(h, rem)
 
 
 def duration_to_seconds(s):
@@ -491,6 +500,10 @@ class LogicModule:
         self._uuid = ""
         # IP whose UDN was last confirmed to be this block's speaker.
         self._last_verified_host = ""
+        # Input name -> value requested but not yet confirmed. Echo
+        # suppression compares against this first: Bass 0 -> 5 -> 0
+        # while the 5 is still queued must send the 0 as well.
+        self._pending = {}
 
     # ----- HSL3 entry points -----------------------------------------------
 
@@ -503,7 +516,10 @@ class LogicModule:
         self.fw.set_timer("Tick", 5)
 
     def on_calc(self, inputs):
+        old_spec = self._host_spec
         self._reload_config(inputs)
+        if self._host_spec != old_spec and old_spec:
+            self._forget_speaker()
         if not self._host:
             self._write_error("NO_HOST_CONFIGURED")
             return
@@ -517,34 +533,50 @@ class LogicModule:
         # when the integrator wires the matching status output to the
         # same group address as the input — a typical Gira QuadClient
         # slider/switch widget pattern.
+        def want(key, val, last):
+            """True when ``val`` must be sent. Compare against the value
+            still on its way to the speaker, if any, else against the
+            last confirmed one (KNX feedback-loop suppression)."""
+            ref = self._pending.get(key, last)
+            if val == ref:
+                return False
+            self._pending[key] = val
+            return True
+
+        def send(key, val, fn):
+            def run(v=val):
+                try:
+                    fn(v)
+                finally:
+                    self.fw.run_in_context(self._command_done, (key, v))
+            self._run_serial(key, run)
+
         if inputs["SetBass"].changed:
             val = clamp(inputs["SetBass"].value, -10, 10)
-            if val != self._last_bass:
-                self._run_serial("SetBass", lambda v=val: self._action_set_bass(v))
+            if want("SetBass", val, self._last_bass):
+                send("SetBass", val, self._action_set_bass)
         if inputs["SetTreble"].changed:
             val = clamp(inputs["SetTreble"].value, -10, 10)
-            if val != self._last_treble:
-                self._run_serial("SetTreble", lambda v=val: self._action_set_treble(v))
+            if want("SetTreble", val, self._last_treble):
+                send("SetTreble", val, self._action_set_treble)
         if inputs["SetLoudness"].changed:
             on = 1 if inputs["SetLoudness"].value else 0
-            if on != self._last_loudness:
-                self._run_serial("SetLoudness", lambda v=on: self._action_set_loudness(v))
+            if want("SetLoudness", on, self._last_loudness):
+                send("SetLoudness", on, self._action_set_loudness)
         if inputs["SetNightMode"].changed:
             on = 1 if inputs["SetNightMode"].value else 0
-            if on != self._last_night:
-                self._run_serial("SetNightMode", 
-                    lambda v=on: self._action_set_eq("NightMode", v, "NIGHTMODE_UNSUPPORTED")
-                )
+            if want("SetNightMode", on, self._last_night):
+                send("SetNightMode", on, lambda v:
+                     self._action_set_eq("NightMode", v, "NIGHTMODE_UNSUPPORTED"))
         if inputs["SetDialogMode"].changed:
             on = 1 if inputs["SetDialogMode"].value else 0
-            if on != self._last_dialog:
-                self._run_serial("SetDialogMode", 
-                    lambda v=on: self._action_set_eq("DialogLevel", v, "DIALOGMODE_UNSUPPORTED")
-                )
+            if want("SetDialogMode", on, self._last_dialog):
+                send("SetDialogMode", on, lambda v:
+                     self._action_set_eq("DialogLevel", v, "DIALOGMODE_UNSUPPORTED"))
         if inputs["SetCrossfade"].changed:
             on = 1 if inputs["SetCrossfade"].value else 0
-            if on != self._last_crossfade:
-                self._run_serial("SetCrossfade", lambda v=on: self._action_set_crossfade(v))
+            if want("SetCrossfade", on, self._last_crossfade):
+                send("SetCrossfade", on, self._action_set_crossfade)
         if inputs["SetSleepTimer"].changed:
             # Sleep timer doesn't have a directly-matching status
             # output (SleepTimerRemaining is seconds, input is
@@ -558,41 +590,73 @@ class LogicModule:
             self._run_serial("SetTVMode", self._action_switch_tv_mode)
         if inputs["SetLED"].changed:
             on = 1 if inputs["SetLED"].value else 0
-            if on != self._last_led:
-                self._run_serial("SetLED", lambda v=on: self._action_set_led(v))
+            if want("SetLED", on, self._last_led):
+                send("SetLED", on, self._action_set_led)
         if inputs["SetGroupVolume"].changed:
             v = clamp(inputs["SetGroupVolume"].value, 0, 100)
-            if v != self._last_group_volume:
-                self._run_serial("SetGroupVolume", lambda x=v: self._action_set_group_volume(x))
+            if want("SetGroupVolume", v, self._last_group_volume):
+                send("SetGroupVolume", v, self._action_set_group_volume)
         if inputs["SetSurroundEnable"].changed:
             on = 1 if inputs["SetSurroundEnable"].value else 0
-            if on != self._last_surround_enable:
-                self._run_serial("SetSurroundEnable", lambda v=on:
-                    self._action_set_eq("SurroundEnable", v, "SURROUND_UNSUPPORTED"))
+            if want("SetSurroundEnable", on, self._last_surround_enable):
+                send("SetSurroundEnable", on, lambda v:
+                     self._action_set_eq("SurroundEnable", v, "SURROUND_UNSUPPORTED"))
         if inputs["SetSurroundLevel"].changed:
             v = clamp(inputs["SetSurroundLevel"].value, -15, 15)
-            if v != self._last_surround_level:
-                self._run_serial("SetSurroundLevel", lambda x=v:
-                    self._action_set_eq("SurroundLevel", x, "SURROUND_UNSUPPORTED"))
+            if want("SetSurroundLevel", v, self._last_surround_level):
+                send("SetSurroundLevel", v, lambda x:
+                     self._action_set_eq("SurroundLevel", x, "SURROUND_UNSUPPORTED"))
         if inputs["SetSubEnable"].changed:
             on = 1 if inputs["SetSubEnable"].value else 0
-            if on != self._last_sub_enable:
-                self._run_serial("SetSubEnable", lambda v=on:
-                    self._action_set_eq("SubEnable", v, "SUB_UNSUPPORTED"))
+            if want("SetSubEnable", on, self._last_sub_enable):
+                send("SetSubEnable", on, lambda v:
+                     self._action_set_eq("SubEnable", v, "SUB_UNSUPPORTED"))
         if inputs["SetSubGain"].changed:
             v = clamp(inputs["SetSubGain"].value, -15, 15)
-            if v != self._last_sub_gain:
-                self._run_serial("SetSubGain", lambda x=v:
-                    self._action_set_eq("SubGain", x, "SUB_UNSUPPORTED"))
+            if want("SetSubGain", v, self._last_sub_gain):
+                send("SetSubGain", v, lambda x:
+                     self._action_set_eq("SubGain", x, "SUB_UNSUPPORTED"))
         if inputs["SetTrueplay"].changed:
             on = 1 if inputs["SetTrueplay"].value else 0
-            if on != self._last_trueplay:
-                self._run_serial("SetTrueplay", lambda v=on: self._action_set_trueplay(v))
+            if want("SetTrueplay", on, self._last_trueplay):
+                send("SetTrueplay", on, self._action_set_trueplay)
+
+    def _command_done(self, key, val):
+        # A newer value for the same input may already be queued; only
+        # clear the marker when this command was the latest one.
+        if self._pending.get(key) == val:
+            del self._pending[key]
+
+    def _poll_mark(self, key, marker, val):
+        """Apply a polled value unless a command for that input is still
+        queued or running: the poll may have read the speaker just
+        before the command landed and would flip the output back."""
+        if key in self._pending:
+            return
+        marker(val)
 
     def on_timer(self, timer):
         if timer["Tick"].changed:
+            # Admin may have started after this block, or the poll
+            # interval / timeout was changed in the Admin UI since: a
+            # block without wired inputs never runs on_calc again.
+            self._reload_tunables()
             self.fw.set_timer("Tick", self._poll_interval_s)
             self._run_threaded(self._tick_guarded)
+
+    def _forget_speaker(self):
+        """Host now names another speaker (room selector on the Host
+        input): nothing learned about the old one may carry over —
+        its UUID would send SetTVMode to the old room, and its cached
+        values would suppress commands and output updates."""
+        self._uuid = ""
+        self._last_verified_host = ""
+        self._pending.clear()
+        for name in list(vars(self)):
+            if name.startswith("_last_") and name != "_last_verified_host":
+                setattr(self, name, -1 if name == "_last_sleep_remaining" else None)
+        self._online = False
+        self.fw.set_timer("Tick", 1)
 
     # ----- Config / input reading ------------------------------------------
 
@@ -600,6 +664,9 @@ class LogicModule:
         self._host_spec = to_str(inputs["Host"].value).strip()
         resolved = resolve_host_spec(self._host_spec)
         self._host = resolved or (self._host_spec if _is_ip_literal(self._host_spec) else "")
+        self._reload_tunables()
+
+    def _reload_tunables(self):
         # Tunables come entirely from the Admin (project default
         # plus optional per-player override). No tunable inputs on
         # this block — same model as LBS 22000.
@@ -650,17 +717,22 @@ class LogicModule:
             expected = self._host_spec
         if not expected:
             return True
+        udn = self._fetch_udn(host)
+        if not udn:
+            return None
+        return udn == expected
+
+    def _fetch_udn(self, host):
+        """RINCON_... from the speaker's device description, or ""."""
         try:
             xml = requests.get(
                 "http://{}:1400/xml/device_description.xml".format(host),
                 timeout=self._http_timeout_s,
             ).text
         except Exception:
-            return None
+            return ""
         m = re.search(r"<UDN>uuid:([A-Za-z0-9_-]+)</UDN>", xml or "")
-        if not m:
-            return None
-        return m.group(1) == expected
+        return m.group(1) if m else ""
 
     def _soap(self, service, action, envelope):
         host = self._host
@@ -722,7 +794,11 @@ class LogicModule:
         env = ENV_SET_EQ.format(eq=eq_type, val=val)
         ok, _b, err = self._soap("RenderingControl", "SetEQ", env)
         if not ok:
-            self.fw.run_in_context(self._write_error, (unsupported_label,))
+            # Only a SOAP fault (numeric UPnP error) means "this speaker
+            # has no such setting"; offline or wrong-speaker must show
+            # as what it is.
+            label = unsupported_label if (not err or err.isdigit()) else err
+            self.fw.run_in_context(self._write_error, (label,))
             return
         # Reflect the change on the corresponding output. Lookup by
         # EQType keeps the action body free of per-knob branches.
@@ -784,6 +860,11 @@ class LogicModule:
         coordinator's LBS 22002 (or to use this player as the master
         of a group preset on LBS 22000)."""
         env = ENV_SET_GROUP_VOLUME.format(val=int(val))
+        # SetGroupVolume scales every room by the ratios of the last
+        # snapshot; take a fresh one so room volumes changed in the
+        # Sonos app since then are respected.
+        self._soap("GroupRenderingControl", "SnapshotGroupVolume",
+                   ENV_SNAPSHOT_GROUP_VOLUME)
         ok, _b, err = self._soap("GroupRenderingControl", "SetGroupVolume", env)
         if ok:
             self.fw.run_in_context(self._mark_group_volume, (int(val),))
@@ -810,6 +891,12 @@ class LogicModule:
         rec = _admin_player_record(self._host_spec) or _admin_player_record(self._host)
         if rec and rec.get("uuid"):
             self._uuid = rec["uuid"]
+        elif self._host:
+            # No Admin record (IP-literal Host, Admin not loaded yet):
+            # the speaker names itself in its device description.
+            udn = self._fetch_udn(self._host)
+            if udn:
+                self._uuid = udn
         return self._uuid
 
     def _action_set_sleep_timer(self, minutes):
@@ -836,16 +923,29 @@ class LogicModule:
                     self._last_verified_host = ""
                 self._host = resolved
         if not self._host:
+            # Renamed / removed in Admin, or Admin gone: show offline
+            # instead of freezing every output at its last value.
+            self.fw.run_in_context(self._mark_online, (False,))
             return
 
         any_ok = False
         # Bass / Treble — RenderingControl scalar getters.
-        ok, body, _err = self._soap("RenderingControl", "GetBass", ENV_GET_BASS)
+        ok, body, err = self._soap("RenderingControl", "GetBass", ENV_GET_BASS)
+        if not ok and err in ("UNREACHABLE", "HOST_IDENTITY_MISMATCH"):
+            # Don't spend 15 more timeouts on a speaker that is gone
+            # (a tick would take minutes and Online would drop late).
+            if err == "HOST_IDENTITY_MISMATCH":
+                self.fw.run_in_context(self._write_error, (err,))
+            else:
+                # It may come back with another speaker's old IP.
+                self._last_verified_host = ""
+            self.fw.run_in_context(self._mark_online, (False,))
+            return
         if ok:
             any_ok = True
             try:
                 v = int(extract_response_field(body, "CurrentBass") or 0)
-                self.fw.run_in_context(self._mark_bass, (v,))
+                self.fw.run_in_context(self._poll_mark, ("SetBass", self._mark_bass, v))
             except ValueError:
                 pass
         ok, body, _err = self._soap("RenderingControl", "GetTreble", ENV_GET_TREBLE)
@@ -853,7 +953,7 @@ class LogicModule:
             any_ok = True
             try:
                 v = int(extract_response_field(body, "CurrentTreble") or 0)
-                self.fw.run_in_context(self._mark_treble, (v,))
+                self.fw.run_in_context(self._poll_mark, ("SetTreble", self._mark_treble, v))
             except ValueError:
                 pass
         # Loudness — channel-keyed boolean.
@@ -861,7 +961,7 @@ class LogicModule:
         if ok:
             any_ok = True
             v = 1 if (extract_response_field(body, "CurrentLoudness") == "1") else 0
-            self.fw.run_in_context(self._mark_loudness, (v,))
+            self.fw.run_in_context(self._poll_mark, ("SetLoudness", self._mark_loudness, v))
         # Soundbar EQs — silently skip when not supported (returned by
         # non-soundbar models with a SOAP fault). No LastError on poll
         # failures since the integrator already knows from the
@@ -870,18 +970,18 @@ class LogicModule:
                                     ENV_GET_EQ.format(eq="NightMode"))
         if ok:
             v = 1 if (extract_response_field(body, "CurrentValue") == "1") else 0
-            self.fw.run_in_context(self._mark_night, (v,))
+            self.fw.run_in_context(self._poll_mark, ("SetNightMode", self._mark_night, v))
         ok, body, _err = self._soap("RenderingControl", "GetEQ",
                                     ENV_GET_EQ.format(eq="DialogLevel"))
         if ok:
             v = 1 if (extract_response_field(body, "CurrentValue") == "1") else 0
-            self.fw.run_in_context(self._mark_dialog, (v,))
+            self.fw.run_in_context(self._poll_mark, ("SetDialogMode", self._mark_dialog, v))
         # Crossfade — AVTransport boolean.
         ok, body, _err = self._soap("AVTransport", "GetCrossfadeMode", ENV_GET_CROSSFADE)
         if ok:
             any_ok = True
             v = 1 if (extract_response_field(body, "CrossfadeMode") == "1") else 0
-            self.fw.run_in_context(self._mark_crossfade, (v,))
+            self.fw.run_in_context(self._poll_mark, ("SetCrossfade", self._mark_crossfade, v))
         # Sleep timer remaining — duration string, 0 when no timer
         # active. Polled on every Tick so the countdown moves visibly.
         ok, body, _err = self._soap(
@@ -905,7 +1005,7 @@ class LogicModule:
         ok, body, _err = self._soap("DeviceProperties", "GetLEDState", ENV_GET_LED)
         if ok:
             v = 1 if (extract_response_field(body, "CurrentLEDState") or "").strip() == "On" else 0
-            self.fw.run_in_context(self._mark_led, (v,))
+            self.fw.run_in_context(self._poll_mark, ("SetLED", self._mark_led, v))
 
         # Battery — only present on portable speakers (Move / Roam).
         # Non-portable hardware returns 404 at /status/batterystatus
@@ -917,12 +1017,17 @@ class LogicModule:
         # Group volume — works only on the coordinator. Slaves get a
         # SOAP fault; we silently skip the output update so a slave
         # block doesn't flood LastError every Tick.
+        # GetGroupVolume reports the volume of the last snapshot, not
+        # the current room volumes: refresh it first.
+        snap_ok, _b, _err = self._soap("GroupRenderingControl", "SnapshotGroupVolume",
+                                       ENV_SNAPSHOT_GROUP_VOLUME)
         ok, body, _err = self._soap("GroupRenderingControl",
                                     "GetGroupVolume", ENV_GET_GROUP_VOLUME)
+        ok = ok and snap_ok
         if ok:
             try:
                 v = int(extract_response_field(body, "CurrentVolume") or 0)
-                self.fw.run_in_context(self._mark_group_volume, (v,))
+                self.fw.run_in_context(self._poll_mark, ("SetGroupVolume", self._mark_group_volume, v))
             except ValueError:
                 pass
 
@@ -942,7 +1047,7 @@ class LogicModule:
             if ok:
                 try:
                     v = int(extract_response_field(body, "CurrentValue") or 0)
-                    self.fw.run_in_context(marker, (v,))
+                    self.fw.run_in_context(self._poll_mark, ("Set" + eq_type, marker, v))
                 except ValueError:
                     pass
 
@@ -954,7 +1059,7 @@ class LogicModule:
         if ok:
             en = 1 if (extract_response_field(body, "RoomCalibrationEnabled") == "1") else 0
             av = 1 if (extract_response_field(body, "RoomCalibrationAvailable") == "1") else 0
-            self.fw.run_in_context(self._mark_trueplay, (en,))
+            self.fw.run_in_context(self._poll_mark, ("SetTrueplay", self._mark_trueplay, en))
             self.fw.run_in_context(self._mark_trueplay_avail, (av,))
 
         # Online flag — set when at least one SOAP responded. A
@@ -1040,7 +1145,10 @@ class LogicModule:
         except ValueError:
             return None, None
         src = (m_src.group(1).strip().upper() if m_src else "")
-        charging = src in ("CHARGING", "USB_POWER", "MAINS")
+        # Anything but running on battery means external power: Move /
+        # Roam on their base report SONOS_CHARGING_RING, others
+        # CHARGING / USB_POWER / MAINS.
+        charging = bool(src) and src != "BATTERY"
         return pct, charging
 
     def _mark_tv_mode(self, on):

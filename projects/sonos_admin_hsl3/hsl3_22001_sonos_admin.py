@@ -109,7 +109,10 @@ _player_defaults = {
     # narrow text field still shows the whole content.
     "marqueeMaxLength":  0,
 }
-_admin_instance_ref = {"instance": None}   # Wrapped in dict so swap is atomic.
+_admin_instance_ref = {"instance": None}
+# Stores of the pre-envelope layout; read once for migration only.
+_LEGACY_STORES = ("PersistedPlayers", "PersistedStations", "PersistedGroups",
+                  "PersistedCloud", "PersistedPlayerDefaults")   # Wrapped in dict so swap is atomic.
 
 
 # ---------------------------------------------------------------------------
@@ -137,7 +140,42 @@ PBKDF2_ITERATIONS = 60000
 _FORWARD_HEADERS = ("X-Forwarded-For", "X-Forwarded-Host",
                     "X-Forwarded-Proto", "Forwarded", "X-Real-IP")
 
-_web_access = {"pwHash": "", "salt": ""}   # persisted in the envelope
+_web_access = {"pwHash": "", "salt": "", "hosts": ""}   # persisted in the envelope
+# Host names a LAN browser may use for the admin page without being
+# listed explicitly (DNS-rebinding guard, see host_allowed()).
+_LOCAL_HOST_SUFFIXES = (".local", ".lan", ".home", ".home.arpa", ".fritz.box",
+                        ".internal", ".localdomain", ".intranet")
+_blocked_host = {"host": "", "at": ""}
+# OAuth "state" values handed out by /oauth/start: token -> monotonic
+# expiry. Single use; a callback without a matching one is refused
+# (otherwise any page could log this Admin into an attacker's Sonos
+# account by sending the browser to /oauth/callback?code=...).
+_oauth_states = {}
+OAUTH_STATE_TTL_S = 900
+
+
+def new_oauth_state():
+    import os
+    token = os.urandom(16).hex()
+    now = time.monotonic()
+    with _auth_lock:
+        for k in [k for k, exp in _oauth_states.items() if exp < now]:
+            del _oauth_states[k]
+        while len(_oauth_states) >= 8:
+            del _oauth_states[min(_oauth_states, key=_oauth_states.get)]
+        _oauth_states[token] = now + OAUTH_STATE_TTL_S
+    return token
+
+
+def oauth_state_valid(token, consume=False):
+    if not token:
+        return False
+    with _auth_lock:
+        exp = _oauth_states.get(token)
+        ok = exp is not None and exp >= time.monotonic()
+        if consume and exp is not None:
+            del _oauth_states[token]
+    return ok
 _auth_lock = threading.Lock()
 _scan_lock = threading.Lock()   # one SSDP discovery scan at a time
 _sessions = {}         # token -> monotonic expiry (in memory: reboot = log in again)
@@ -149,6 +187,54 @@ def _normalize_base_path(value):
     s = value.decode("iso-8859-15", "replace") if isinstance(value, bytes) else str(value or "")
     s = s.strip().strip("/").strip()
     return re.sub(r"[^A-Za-z0-9._~/-]", "", s)
+
+
+def _host_name(header):
+    """'Name.Example:8080' -> 'name.example'; '[fe80::1]:80' -> 'fe80::1'."""
+    h = (header or "").strip().lower()
+    if h.startswith("["):
+        return h[1:h.find("]")] if "]" in h else h[1:]
+    if h.count(":") == 1:
+        h = h.split(":", 1)[0]
+    return h.rstrip(".")
+
+
+def _parse_host_list(text):
+    out = []
+    for part in re.split(r"[\s,;]+", str(text or "")):
+        part = part.strip().lower().rstrip(".")
+        if part and re.match(r"^\.?[a-z0-9-]+(\.[a-z0-9-]+)*$", part):
+            out.append(part)
+    return out
+
+
+def host_allowed(header):
+    """DNS-rebinding guard for requests straight from the LAN.
+
+    A web page from anywhere can make its own domain resolve to the
+    HomeServer's IP; the victim's browser then treats this admin page
+    as same-origin with the attacker's site and lets its script read
+    and change everything (the LAN page has no login). The browser
+    still sends the attacker's name in Host, so only names that are
+    plainly local are accepted: IP literals, single-label names,
+    localhost, typical home/office suffixes, and whatever the user
+    listed in the admin UI. An entry starting with a dot allows the
+    whole domain ('.example.nl')."""
+    if header is None:
+        return True          # HTTP/1.0 client without Host: not a browser
+    h = _host_name(header)
+    if not h:
+        return True
+    if _is_ip(h) or ":" in h or h == "localhost" or "." not in h:
+        return True
+    if h.endswith(_LOCAL_HOST_SUFFIXES):
+        return True
+    with _registry_lock:
+        extra = _parse_host_list(_web_access.get("hosts", ""))
+    for e in extra:
+        if h == e.lstrip(".") or (e.startswith(".") and h.endswith(e)):
+            return True
+    return False
 
 
 def _hash_password(password, salt_hex):
@@ -193,6 +279,10 @@ def check_remote_password(password):
         _login_failures[:] = [t for t in _login_failures if now - t < LOGIN_FAIL_WINDOW_S]
         if len(_login_failures) >= LOGIN_FAIL_MAX:
             return "locked"
+        # Count the attempt BEFORE the (slow) hash: otherwise many
+        # parallel requests all pass the check above and the brake
+        # only kicks in after they have been tried.
+        _login_failures.append(now)
     with _registry_lock:
         salt = _web_access.get("salt") or ""
         stored = _web_access.get("pwHash") or ""
@@ -203,9 +293,12 @@ def check_remote_password(password):
         except ValueError:
             ok = False
     if not ok:
-        with _auth_lock:
-            _login_failures.append(now)
         return "bad"
+    with _auth_lock:
+        try:
+            _login_failures.remove(now)
+        except ValueError:
+            pass
     return "ok"
 
 
@@ -535,6 +628,10 @@ def get_player_record(spec):
         return None
     norm = _norm_mac(spec)
     with _registry_lock:
+        # Registry id first (what the UI, presets and groups store).
+        rec = _players.get(spec)
+        if rec is not None:
+            return dict(rec)
         if _is_ip(spec):
             for rec in _players.values():
                 if rec.get("ip") == spec:
@@ -936,13 +1033,22 @@ def scan_and_merge(timeout_sec=4):
             # identity rather than create a duplicate, without the
             # IP-swap failure mode.
             existing = None
-            for pid, p in _players.items():
-                if d["uuid"] and p.get("uuid") == d["uuid"]:
-                    existing = pid
-                    break
-                if mac and p.get("mac") == mac:
-                    existing = pid
-                    break
+            # UUID over ALL records first: a MAC is only as good as the
+            # ARP/TCP lookup that produced it (a stale ARP entry right
+            # after an IP swap gives the neighbour's MAC), so a MAC hit
+            # on another record must never beat the exact UUID match.
+            if d["uuid"]:
+                for pid, p in _players.items():
+                    if p.get("uuid") == d["uuid"]:
+                        existing = pid
+                        break
+            if existing is None and mac:
+                for pid, p in _players.items():
+                    if p.get("mac") == mac and (
+                            not p.get("uuid") or not d["uuid"]
+                            or p.get("uuid") == d["uuid"]):
+                        existing = pid
+                        break
             if existing is None and d["uuid"]:
                 for pid, p in _players.items():
                     if (not p.get("uuid")) and (not p.get("mac")) \
@@ -972,8 +1078,18 @@ def scan_and_merge(timeout_sec=4):
                     # roomName tracks renames in the Sonos app — refresh.
                     rec_existing["zoneName"] = d["zoneName"]
                 rec_existing["lastSeen"] = now
+                owner = existing
             else:
                 _players[rec["id"]] = rec
+                owner = rec["id"]
+            # This IP now belongs to this speaker. Another record still
+            # holding it is stale (its speaker got a new lease and has
+            # not answered this scan); left in place, a Player block
+            # addressed by that record's name would control this speaker.
+            for pid, p in _players.items():
+                if pid != owner and p.get("ip") == d["ip"] and (
+                        p.get("uuid") or p.get("mac")):
+                    p["ip"] = ""
     return discovered
 
 
@@ -1526,10 +1642,19 @@ input.num { width: 64px; font-weight: bold; }
     <div class="grid">
       <label>Status</label><div id="ra-status" class="muted">Loading...</div>
       <label for="ra-pw">New password (min. 8 characters)</label><input id="ra-pw" type="password" autocomplete="new-password">
+      <label for="ra-hosts">Extra host names (LAN)</label><input id="ra-hosts" placeholder="homeserver.example.nl, .example.nl">
     </div>
+    <p class="muted">
+      On the local network this page answers to IP addresses, single names
+      (<code>homeserver</code>) and names ending in .local, .lan, .home,
+      .fritz.box, .internal. Any other name you use for the HomeServer must
+      be listed above; this stops other web sites from reaching the page
+      through your browser (DNS rebinding). <span id="ra-blocked"></span>
+    </p>
     <div class="row">
       <button id="ra-save">Set password</button>
       <button id="ra-clear" class="secondary">Remove password (lock)</button>
+      <button id="ra-hosts-save" class="secondary">Save host names</button>
       <button id="ra-logout" class="secondary" style="display:none">Log out</button>
     </div>
     <div id="ra-last" class="muted"></div>
@@ -1838,6 +1963,11 @@ async function refreshRemote() {
   const r = await api('GET', '/api/remote-access');
   document.getElementById('ra-url').textContent = r.url || '(off: base path E8 is empty)';
   document.getElementById('ra-status').textContent = r.status;
+  const hostsEl = document.getElementById('ra-hosts');
+  if (document.activeElement !== hostsEl) hostsEl.value = r.allowedHosts || '';
+  const b = r.blockedHost || {};
+  document.getElementById('ra-blocked').innerHTML = b.host
+    ? 'Last refused name: <code>' + esc(b.host) + '</code> (' + esc(b.at || '') + ')' : '';
   const l = r.lastRequest || {};
   document.getElementById('ra-last').innerHTML = r.requests
     ? 'Forwarded requests seen: <code>' + r.requests + '</code> &middot; last: <code>' +
@@ -1849,6 +1979,11 @@ document.getElementById('ra-save').addEventListener('click', async () => {
   const pw = document.getElementById('ra-pw').value;
   try { await api('PUT', '/api/remote-access', { password: pw });
         document.getElementById('ra-pw').value = ''; toast('Password set'); refreshRemote(); }
+  catch (e) { toast(e.message, true); }
+});
+document.getElementById('ra-hosts-save').addEventListener('click', async () => {
+  try { await api('PUT', '/api/remote-access', { allowedHosts: document.getElementById('ra-hosts').value });
+        toast('Host names saved'); refreshRemote(); }
   catch (e) { toast(e.message, true); }
 });
 document.getElementById('ra-clear').addEventListener('click', async () => {
@@ -2267,7 +2402,7 @@ async function toggleFavorites(pid, btn) {
   // Group rendering: each source becomes its own header + rows.
   let html = '';
   const byGroup = {};
-  for (const item of all) (byGroup[item.group] ||= []).push(item);
+  for (const item of all) (byGroup[item.group] = byGroup[item.group] || []).push(item);
   for (const groupName of Object.keys(byGroup)) {
     const list = byGroup[groupName];
     html += '<div class="favs-head">' + esc(groupName) +
@@ -2407,8 +2542,16 @@ document.getElementById('c-authorize').addEventListener('click', () => {
   location.href = BASE + '/oauth/start';
 });
 
+// The periodic refresh rebuilds the tables, which would throw away what
+// the user is typing or has opened (a player's presets, favorites, the
+// add-group form). Skip a round while they are busy; the next one runs.
+function userBusy() {
+  const a = document.activeElement;
+  if (a && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName)) return true;
+  return !!document.querySelector('details[open], [data-open="1"]');
+}
 refreshAll();
-setInterval(refreshAll, 15000);
+setInterval(() => { if (!document.hidden && !userBusy()) refreshAll(); }, 15000);
 </script>
 </body>
 </html>
@@ -2487,6 +2630,17 @@ def _remote_locked_page():
     )
 
 
+def _small_page(title, message):
+    import html as _html
+    return (
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+        "<title>Sonos Admin</title><style>" + _SMALL_PAGE_CSS + "</style></head>"
+        "<body><div class=\"box\"><h1>" + _html.escape(title) + "</h1><p>"
+        + _html.escape(message) + "</p></div></body></html>"
+    )
+
+
 def _tile_fragment(base_url):
     """Return the HTML <a class="box"> tile a Gira integrator drops into
     /main-site/index.html alongside the existing tiles. Same structure as
@@ -2541,6 +2695,40 @@ def _tile_page(base_url):
         + _tile_fragment(url) +
         "</div></div></div></div></body></html>"
     )
+
+
+class _BoundedHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with a cap on concurrent handler threads.
+    Each slow request (favorites browse against a hung speaker, a
+    client that trickles its body) holds a thread for up to the socket
+    timeout; without a cap a burst of them — a port scanner, a stuck
+    tab hammering the API — would spawn threads until the HomeServer
+    runs out of memory. Above the cap the accept loop waits briefly,
+    then drops the connection."""
+    daemon_threads = True
+    MAX_HANDLERS = 24
+
+    def __init__(self, *a, **kw):
+        self._slots = threading.BoundedSemaphore(self.MAX_HANDLERS)
+        self.dropped = 0
+        super().__init__(*a, **kw)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(timeout=2.0):
+            self.dropped += 1
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 class _AdminHandler(BaseHTTPRequestHandler):
@@ -2598,10 +2786,33 @@ class _AdminHandler(BaseHTTPRequestHandler):
         client_ip = self.client_address[0] if self.client_address else ""
         self._remote = admin.is_forwarded(client_ip, self.headers, prefix_seen)
         if not self._remote:
-            return path
+            host = self.headers.get("Host")
+            if host_allowed(host):
+                return path
+            name = _host_name(host)[:100]
+            _blocked_host["host"] = name
+            _blocked_host["at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            msg = ("This admin page does not answer to the host name '{}'. "
+                   "Open it by IP address (http://<homeserver-ip>:{}/) and add the "
+                   "name under 'Remote access' - 'Extra host names'."
+                   ).format(name, getattr(admin, "listener_port", "") or "")
+            if self.command == "GET" and not path.startswith("/api/"):
+                self._send(421, _small_page("Unknown host name", msg),
+                           "text/html; charset=utf-8")
+            else:
+                self._err(421, "HOST_NOT_ALLOWED", msg)
+            return None
         admin.note_remote_request(self.command, raw, client_ip, self.headers)
         if path in self._PUBLIC_REMOTE:
             return path
+        if path == "/oauth/callback":
+            # The return from Sonos is a cross-site navigation, so the
+            # SameSite=Strict session cookie is not sent; the single-use
+            # state from /oauth/start (which needed a session) proves
+            # this is the flow the user started.
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            if oauth_state_valid((q.get("state") or [""])[0]):
+                return path
         wants_html = self.command == "GET" and not path.startswith("/api/")
         if not remote_password_set():
             if wants_html:
@@ -2937,12 +3148,18 @@ class _AdminHandler(BaseHTTPRequestHandler):
     def _oauth_callback(self):
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         code = (q.get("code") or [""])[0]
+        state = (q.get("state") or [""])[0]
         if not code:
             return self._send(400, "<h1>OAuth error</h1><p>No code in callback.</p>",
                               "text/html; charset=utf-8")
+        if not oauth_state_valid(state, consume=True):
+            return self._send(400, "<h1>OAuth error</h1><p>Unknown or expired login "
+                              "attempt. Start again from the admin page.</p>",
+                              "text/html; charset=utf-8")
         ok, msg = self.server.admin.oauth_exchange(code)
-        body = "<h1>{}</h1><p>{}</p><p><a href=\"/\">Back to admin</a></p>".format(
-            "Authorized" if ok else "OAuth error", msg
+        import html as _html
+        body = "<h1>{}</h1><p>{}</p><p><a href=\"../\">Back to admin</a></p>".format(
+            "Authorized" if ok else "OAuth error", _html.escape(str(msg))
         )
         self._send(200 if ok else 400, body, "text/html; charset=utf-8")
 
@@ -2975,6 +3192,14 @@ class LogicModule:
         # flash when the content actually changed.
         self._persisted_core = None
         self._persisted_sound_sig = None
+        # True while the stores must not be written: during on_init
+        # until they have been read (an early discovery or UI request
+        # would otherwise overwrite the saved registry with an empty
+        # one), and after a corrupt envelope until the user changes
+        # something (see _load_persisted).
+        self._persist_blocked = False
+        self._envelope_corrupt = False
+        self._legacy_to_clear = False
         self._has_error = False
         # HS HTTPS forwarding (inputs of type base_path/destination_port).
         self.web_base_path = WEB_BASE_PATH_DEFAULT
@@ -3019,32 +3244,43 @@ class LogicModule:
                 _cloud["clientSecret"] = secret
             _cloud["redirectBase"] = self._decode(inputs["OAuthRedirectBase"].value)
 
+        # Restore registries from HSL3 retentive stores BEFORE anything
+        # can mutate them: the web server answers requests from its own
+        # thread, and a save made before this point would replace the
+        # stored registry with an almost-empty one. SSDP scans that come
+        # in later MERGE on top — they never overwrite manual entries or
+        # zone-name edits.
+        self._persist_blocked = True
+        try:
+            self._load_persisted(store)
+        finally:
+            if not self._envelope_corrupt:
+                self._persist_blocked = False
+
+        # Register this instance for cross-LBS access (Player / Sound
+        # resolve their Host through it) — independent of the web UI.
+        _admin_instance_ref["instance"] = self
+
+        # Arm the discovery tick in every case: it also runs the HTTP
+        # watchdog, which retries a failed bind (port still held by the
+        # previous instance right after a project upload).
+        self.fw.set_timer("Tick", 10)
+
         # Start HTTP server.
         bound = self._start_server(port)
         if bound is None:
             self._write_error("PORT_BIND_FAILED")
             self.debug.set("Admin URL", "PORT_BIND_FAILED")
-            self.logger.error("Admin: could not bind HTTP port; UI disabled")
-            return
-        self.listener_port = bound
-        self.fw.set_output("ListenPort", float(bound))
-        self.debug.set("Listener port", float(bound))
-        self._publish_admin_url(bound)
+            self.logger.error("Admin: could not bind HTTP port; retrying every tick")
+        else:
+            self.listener_port = bound
+            self.fw.set_output("ListenPort", float(bound))
+            self.debug.set("Listener port", float(bound))
+            self._publish_admin_url(bound)
         self._publish_remote_status()
-
-        # Register this instance for cross-LBS access.
-        _admin_instance_ref["instance"] = self
-
-        # Restore registries from HSL3 retentive stores before the first
-        # tick. SSDP scans that come in later will MERGE on top — they
-        # never overwrite manual entries or zone-name edits, so a
-        # partially-incomplete startup scan can't lose the work the user
-        # already put in.
-        self._load_persisted(store)
-
-        # Arm the discovery tick.
-        self.fw.set_timer("Tick", 10)
         self._publish_counters()
+        if self._envelope_corrupt:
+            self._write_error("PERSIST_CORRUPT")
 
     def on_calc(self, inputs):
         # Allow the integrator to re-tune at runtime; HTTP server stays bound.
@@ -3176,10 +3412,19 @@ class LogicModule:
             "status": self.remote_status(),
             "requests": self._remote_count,
             "lastRequest": dict(self._remote_diag),
+            "allowedHosts": _web_access.get("hosts", ""),
+            "blockedHost": dict(_blocked_host),
         }
 
     def api_set_remote_access(self, body):
-        if body.get("clear"):
+        if "allowedHosts" in body:
+            raw = body.get("allowedHosts")
+            if not isinstance(raw, str) or len(raw) > 1000:
+                raise ValueError("allowedHosts must be a string")
+            names = _parse_host_list(raw)
+            with _registry_lock:
+                _web_access["hosts"] = ", ".join(names)
+        elif body.get("clear"):
             set_remote_password("")
         else:
             pw = body.get("password")
@@ -3250,7 +3495,7 @@ class LogicModule:
         self.server_thread = None
         # Try the same port the previous bind succeeded on first; fall
         # back through the range / ephemeral.
-        bound = self._start_server(self.listener_port or 0)
+        bound = self._start_server(self.listener_port or self.web_dest_port or 0)
         if bound is None:
             try:
                 self._write_error("PORT_BIND_FAILED")
@@ -3315,8 +3560,7 @@ class LogicModule:
                 # entire UI for everyone until that one timeout ran
                 # out. Threading isolates slow upstream speakers from
                 # unrelated requests.
-                server = ThreadingHTTPServer(("0.0.0.0", port), _AdminHandler)
-                server.daemon_threads = True
+                server = _BoundedHTTPServer(("0.0.0.0", port), _AdminHandler)
             except OSError:
                 continue
             server.admin = self
@@ -3482,8 +3726,25 @@ class LogicModule:
         # installation has been persisted at least once by the new
         # code; absence (or empty) means fall back to the legacy
         # six-store layout and migrate on the next write.
-        envelope = _safe_json(_read_str("PersistedRegistry"), None)
-        if isinstance(envelope, dict):
+        raw_envelope = _read_str("PersistedRegistry")
+        envelope = _safe_json(raw_envelope, None)
+        self._envelope_corrupt = bool(raw_envelope.strip()) and not isinstance(envelope, dict)
+        if self._envelope_corrupt:
+            # Written by this version but unreadable. Do NOT fall back to
+            # the legacy stores: they hold the state from before the
+            # upgrade, and loading them would resurrect removed players
+            # and presets — then the next save would make that final.
+            # Start empty, keep the stored bytes untouched and say so;
+            # the first change the user makes in the UI saves again.
+            try:
+                self.logger.error("Admin: PersistedRegistry is corrupt; "
+                                  "not loading and not overwriting it")
+            except Exception:
+                pass
+            players_data = stations_data = groups_data = []
+            cloud_data = defaults_data = access_data = {}
+            sounds_data = _safe_json(_read_str("PersistedSounds"), [])
+        elif isinstance(envelope, dict):
             players_data  = envelope.get("players", [])
             stations_data = envelope.get("stations", [])
             groups_data   = envelope.get("groups", [])
@@ -3509,6 +3770,11 @@ class LogicModule:
             defaults_data = _safe_json(_read_str("PersistedPlayerDefaults"), {})
             sounds_data   = _safe_json(_read_str("PersistedSounds"), [])
             access_data   = {}
+            # Once the envelope is written the legacy stores are dead
+            # data; clear them so a later envelope problem can never
+            # bring this old state back.
+            self._legacy_to_clear = any(
+                _read_str(k).strip() for k in _LEGACY_STORES)
 
         with _registry_lock:
             if isinstance(players_data, list):
@@ -3539,11 +3805,15 @@ class LogicModule:
             # LBS 22000 as a fallback for its PollInterval / SubTimeout /
             # HttpTimeout / CallbackBase inputs.
             if isinstance(defaults_data, dict):
-                for k in ("pollInterval", "subTimeout", "httpTimeout"):
+                for k in ("pollInterval", "subTimeout", "httpTimeout",
+                          "marqueeMaxLength"):
                     v = defaults_data.get(k)
                     try:
                         if v is not None:
-                            _player_defaults[k] = int(v)
+                            v = int(v)
+                            if k == "marqueeMaxLength":
+                                v = 0 if v <= 0 else max(4, v)
+                            _player_defaults[k] = v
                     except (TypeError, ValueError):
                         pass
                 cb = defaults_data.get("callbackBase")
@@ -3552,7 +3822,7 @@ class LogicModule:
             # Remote-access password (salted PBKDF2 hash, never the
             # password itself).
             if isinstance(access_data, dict):
-                for k in ("pwHash", "salt"):
+                for k in ("pwHash", "salt", "hosts"):
                     v = access_data.get(k)
                     if isinstance(v, str):
                         _web_access[k] = v
@@ -3583,7 +3853,7 @@ class LogicModule:
             for reg in (_stations, _groups, _sounds):
                 _assign_nums(reg)
 
-    def _persist(self):
+    def _persist(self, user_change=False):
         """Serialize every registry to the single envelope store
         ``PersistedRegistry``. Must run in node context (set_store is a
         node-context API).
@@ -3595,6 +3865,13 @@ class LogicModule:
         the Stations write would leave presets with dangling
         ``playerId`` references.
         """
+        if self._persist_blocked:
+            if not (user_change and self._envelope_corrupt):
+                return
+            # The user saw PERSIST_CORRUPT and made a change in the UI:
+            # from now on the current registry is what they want kept.
+            self._envelope_corrupt = False
+            self._persist_blocked = False
         with _registry_lock:
             for reg in (_stations, _groups, _sounds):
                 _assign_nums(reg)
@@ -3645,6 +3922,13 @@ class LogicModule:
                     self.logger.warning("Persist set_store failed: %s", exc)
                 except Exception:
                     pass
+        if self._legacy_to_clear and self._persisted_core is not None:
+            for key in _LEGACY_STORES:
+                try:
+                    self.fw.set_store(key, b"")
+                except Exception:
+                    pass
+            self._legacy_to_clear = False
         sound_sig = tuple(sorted((sid, name, fn, src, mime, num, len(data))
                                  for sid, name, fn, src, mime, num, data in uploaded))
         if sound_sig != self._persisted_sound_sig:
@@ -3672,7 +3956,7 @@ class LogicModule:
         both happen atomically in node context."""
         def _do():
             self._publish_counters()
-            self._persist()
+            self._persist(user_change=True)
         self.fw.run_in_context(_do, ())
 
     def _write_error(self, msg):
@@ -3813,6 +4097,18 @@ class LogicModule:
     def api_remove_player(self, pid):
         with _registry_lock:
             removed = _players.pop(pid, None)
+            if removed is not None:
+                # Group presets must not keep pointing at it: forming
+                # such a group would fail or (master) do nothing at all.
+                for gid in list(_groups):
+                    g = _groups[gid]
+                    members = [m for m in (g.get("members") or []) if m != pid]
+                    if g.get("master") == pid:
+                        if not members:
+                            del _groups[gid]
+                            continue
+                        g["master"] = members.pop(0)
+                    g["members"] = members
         if removed is None:
             raise ValueError("unknown player id")
         self._sync_async()
@@ -3820,9 +4116,12 @@ class LogicModule:
 
     def api_update_player(self, pid, body):
         with _registry_lock:
-            rec = _players.get(pid)
-            if rec is None:
+            cur = _players.get(pid)
+            if cur is None:
                 raise ValueError("unknown player id")
+            # Validate everything on a copy first: a bad field must not
+            # leave the earlier fields of the same request applied.
+            rec = dict(cur)
             if "name" in body:
                 rec["name"] = (body["name"] or "").strip()
             if "ip" in body:
@@ -3858,6 +4157,8 @@ class LogicModule:
                     rec["callbackBase"] = cb
                 else:
                     rec.pop("callbackBase", None)
+            cur.clear()
+            cur.update(rec)
         self._sync_async()
         return {"ok": True}
 
@@ -3963,9 +4264,10 @@ class LogicModule:
 
     def api_update_station(self, sid, body):
         with _registry_lock:
-            rec = _stations.get(sid)
-            if rec is None:
+            cur = _stations.get(sid)
+            if cur is None:
                 raise ValueError("unknown station id")
+            rec = dict(cur)      # validate on a copy, commit at the end
             if "name" in body:
                 rec["name"] = (body["name"] or "").strip()
             if "metadata" in body:
@@ -3980,7 +4282,10 @@ class LogicModule:
                 if idx <= PER_PLAYER_PRESET_SLOTS:
                     raise ValueError("global preset numbers start at {}".format(
                         PER_PLAYER_PRESET_SLOTS + 1))
-                _set_num(_stations, rec, idx - PER_PLAYER_PRESET_SLOTS)
+                _set_num(_stations, cur, idx - PER_PLAYER_PRESET_SLOTS)
+                rec["num"] = cur["num"]
+            cur.clear()
+            cur.update(rec)
         self._sync_async()
         return {"ok": True}
 
@@ -4116,9 +4421,10 @@ class LogicModule:
 
     def api_update_group(self, gid, body):
         with _registry_lock:
-            rec = _groups.get(gid)
-            if rec is None:
+            cur = _groups.get(gid)
+            if cur is None:
                 raise ValueError("unknown group id")
+            rec = dict(cur)      # validate on a copy, commit at the end
             known = set(_players.keys())
             if "name" in body:
                 v = (body["name"] or "").strip()
@@ -4127,19 +4433,30 @@ class LogicModule:
                 rec["name"] = v
             if "master" in body:
                 m = (body["master"] or "").strip()
-                if m and m not in known:
+                if not m:
+                    raise ValueError("a group needs a master player")
+                if m not in known:
                     raise ValueError("unknown player id: {}".format(m))
                 rec["master"] = m
+            members = rec.get("members") or []
             if "members" in body:
-                v = body["members"] or []
-                if not isinstance(v, list):
+                members = body["members"] or []
+                if not isinstance(members, list):
                     raise ValueError("members must be a list")
-                for pid in v:
+                for pid in members:
                     if pid not in known:
                         raise ValueError("unknown player id: {}".format(pid))
-                rec["members"] = [m for m in v if m != rec.get("master")]
+            # Re-filter also when only the master changed: the new master
+            # may have been a member, and must not be joined to itself.
+            seen = set()
+            rec["members"] = [m for m in members
+                              if m != rec.get("master") and not (m in seen or seen.add(m))]
             if "index" in body:
-                _set_num(_groups, rec, body["index"])
+                _set_num(_groups, cur, body["index"])
+                rec["num"] = cur["num"]
+            cur.clear()
+            cur.update(rec)
+            rec = cur
         self._sync_async()
         return {"ok": True, "group": rec}
 
@@ -4309,7 +4626,7 @@ class LogicModule:
             return {
                 "client_id": _cloud["clientId"],
                 "response_type": "code",
-                "state": "sonos-admin",
+                "state": new_oauth_state(),
                 "scope": "playback-control-all",
                 "redirect_uri": _cloud["redirectBase"].rstrip("/") + "/oauth/callback",
             }
