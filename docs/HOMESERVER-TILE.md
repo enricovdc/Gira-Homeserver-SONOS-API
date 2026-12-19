@@ -33,7 +33,7 @@ or the visualisation without mixed-content or port problems.
 
 **Security.** These forwarded URLs are *not* behind the HomeServer
 login, and a HS is often reachable from the internet. The Admin
-therefore keeps them locked (403) until you set a password in its web
+therefore keeps them locked until you set a password in its web
 UI, section *Remote access via the HomeServer* (open it once on the LAN:
 `http://<homeserver-ip>:8080/`). After that, `https://<HS>/sonos/`
 shows a login page; a session lasts 30 days, or until the password is
@@ -68,7 +68,10 @@ on it, with the two descriptions swapped):
 2. Open `https://<homeserver-ip>/sonos/` — expect the "locked" page.
    Use `https://` — the forwarding belongs to the HomeServer's HTTPS
    web server. 404 means the HS set up no forwarding (block not
-   updated in the project, or E1 empty); 503 means it forwards to a
+   updated in the project, or E1 empty) — or, with Admin 1.1.3 and
+   older, that no password was set yet: the HS turned the Admin's
+   403 "locked" page into a bare 404. Since 1.1.4 the locked page is
+   sent with status 200 so its hint is visible; 503 means it forwards to a
    port nobody listens on (check the debug page: *Listener port*).
 3. Debug page of the block: *Remote requests* counts up and
    *Remote last request* shows exactly what the HS sent (path with or

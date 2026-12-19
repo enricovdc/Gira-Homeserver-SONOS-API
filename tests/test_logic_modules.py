@@ -3064,8 +3064,10 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
         lm, req, stop = self._remote_server()
         try:
             st, body, _ = req("GET", "/sonos/")
-            self.assertEqual(st, 403)
+            # Informational page with 200: the HS showed a 403 as 404.
+            self.assertEqual(st, 200)
             self.assertIn(b"no password", body)
+            self.assertNotIn(b"/api/players", body)
             st, body, _ = req("GET", "/sonos/api/players")
             self.assertEqual(st, 403)
             self.assertIn(b"REMOTE_LOCKED", body)
