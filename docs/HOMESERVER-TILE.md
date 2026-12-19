@@ -146,16 +146,18 @@ to change that file; use the automatic tile above instead. The
 `/tile.html` its link keeps the trailing slash (`https://<HS>/sonos/`
 when fetched through the HS forwarding).
 
-## Path 3 — Surface the URL via a HomeServer logic block
+## Path 3 — Put the URL in a visualisation widget
 
 If you can't modify the landing page HTML at all but can still place
-visualisation widgets, write a one-shot logic block that reads
-`http://<homeserver-ip>:8080/api/remote-access` once at HS startup and
-writes its `url` field (`https://<homeserver-ip>/sonos/`, empty when E1
-is empty)
-into a string data point bound to a visualisation text widget — or
-builds `http://<homeserver-ip>:<listenPort>/` from the `listenPort`
-field of `/api/info` for LAN-only use. The end user clicks the URL.
+visualisation widgets, put the fixed URL in a text or link widget:
+`https://<homeserver-ip>/sonos/` (with the trailing slash), or
+`http://<homeserver-ip>:8080/` for LAN-only use. The Admin block's
+`ListenPort` output carries the port it actually listens on.
+
+Don't build this with a logic block that queries the admin API: a
+request from the HomeServer itself arrives from the HS's own address,
+so the Admin treats it as coming through the HS forwarding and answers
+`403 REMOTE_LOCKED` (or `401` once a password is set).
 
 ## Quick reference of the endpoints
 

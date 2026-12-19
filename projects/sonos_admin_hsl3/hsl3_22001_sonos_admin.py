@@ -1407,23 +1407,30 @@ def browse_content(host, object_id="FV:2", start=0, count=200, timeout=5,
     ``raise_errors``, a ValueError the UI can show instead of the
     misleading "nothing here yet"."""
     items = []
+    offset = start
     while len(items) < count:
-        page = _browse_page(host, object_id, start + len(items),
+        page = _browse_page(host, object_id, offset,
                             min(100, count - len(items)), timeout)
         if page is None:
             if raise_errors and not items:
                 raise ValueError("the player did not answer the browse request "
                                  "(offline or busy?) - try again")
             break
-        got, total = page
+        got, total = page[0], page[1]
+        # Advance by what the player returned, not by what we could
+        # parse: entries without title/res are skipped, and counting
+        # only the parsed ones re-fetched the same items (duplicates).
+        returned = page[2] if len(page) > 2 else len(got)
         items.extend(got)
-        if not got or (total and start + len(items) >= total):
+        offset += returned
+        if not returned or (total and offset >= total):
             break
-    return items
+    return items[:count]
 
 
 def _browse_page(host, object_id, start, count, timeout):
-    """One Browse call: (items, TotalMatches) or None on any error."""
+    """One Browse call: (items, TotalMatches, NumberReturned) or None
+    on any error."""
     if not host:
         return None
     headers = {
@@ -1447,8 +1454,11 @@ def _browse_page(host, object_id, start, count, timeout):
     if not result_match:
         return None
     total_m = re.search(r"<TotalMatches>(\d+)</TotalMatches>", resp.text)
+    num_m = re.search(r"<NumberReturned>(\d+)</NumberReturned>", resp.text)
     didl = _unescape_xml(result_match.group(1))
-    return _parse_didl_items(didl), int(total_m.group(1)) if total_m else 0
+    items = _parse_didl_items(didl)
+    return (items, int(total_m.group(1)) if total_m else 0,
+            int(num_m.group(1)) if num_m else len(items))
 
 
 # ---------------------------------------------------------------------------
@@ -2130,21 +2140,38 @@ async function refreshStations() {
       '</td></tr>';
   }
 }
+// Fields of the Player defaults / Cloud forms the user changed but did
+// not save yet: the periodic refresh must not put the old value back
+// (tapping elsewhere to close the phone keyboard ends the "typing"
+// pause, and Save would then store the old values).
+const _dirty = new Set();
+function _markDirty(e) {
+  const id = e.target && e.target.id;
+  if (id && /^(pd-|c-)/.test(id)) _dirty.add(id);
+}
+document.addEventListener('input', _markDirty);
+document.addEventListener('change', _markDirty);
+function setField(id, v) {
+  if (!_dirty.has(id)) document.getElementById(id).value = v;
+}
+function clearDirty(prefix) {
+  for (const id of Array.from(_dirty)) if (id.startsWith(prefix)) _dirty.delete(id);
+}
 async function refreshCloud() {
   const r = await api('GET', '/api/cloud');
-  document.getElementById('c-id').value = r.cloud.clientId || '';
-  document.getElementById('c-secret').value = (r.cloud.clientSecretSet ? '(set)' : '');
-  document.getElementById('c-redirect').value = r.cloud.redirectBase || (location.origin + BASE);
+  setField('c-id', r.cloud.clientId || '');
+  setField('c-secret', r.cloud.clientSecretSet ? '(set)' : '');
+  setField('c-redirect', r.cloud.redirectBase || (location.origin + BASE));
   document.getElementById('c-state').textContent =
     r.cloud.authorized ? 'Authorized; token expires in ' + r.cloud.expiresIn + 's' : 'Not authorized';
 }
 async function refreshPlayerDefaults() {
   const r = await api('GET', '/api/player-defaults');
-  document.getElementById('pd-poll').value = r.defaults.pollInterval;
-  document.getElementById('pd-sub').value = r.defaults.subTimeout;
-  document.getElementById('pd-http').value = r.defaults.httpTimeout;
-  document.getElementById('pd-cb').value = r.defaults.callbackBase || '';
-  document.getElementById('pd-marq').value = r.defaults.marqueeMaxLength || 0;
+  setField('pd-poll', r.defaults.pollInterval);
+  setField('pd-sub', r.defaults.subTimeout);
+  setField('pd-http', r.defaults.httpTimeout);
+  setField('pd-cb', r.defaults.callbackBase || '');
+  setField('pd-marq', r.defaults.marqueeMaxLength || 0);
 }
 function fmtSize(n) {
   if (!n) return '—';
@@ -2742,6 +2769,7 @@ document.getElementById('pd-save').addEventListener('click', async () => {
   };
   try {
     await api('PUT', '/api/player-defaults', body);
+    clearDirty('pd-');
     document.getElementById('pd-state').textContent = 'Saved';
     setTimeout(() => { document.getElementById('pd-state').textContent = ''; }, 2000);
     refreshPlayerDefaults();
@@ -2754,7 +2782,7 @@ document.getElementById('c-save').addEventListener('click', async () => {
   };
   const sec = document.getElementById('c-secret').value.trim();
   if (sec && sec !== '(set)') body.clientSecret = sec;
-  try { await api('PUT', '/api/cloud', body); toast('Saved'); refreshAll(); }
+  try { await api('PUT', '/api/cloud', body); clearDirty('c-'); toast('Saved'); refreshAll(); }
   catch (e) { toast(e.message, true); }
 });
 document.getElementById('c-authorize').addEventListener('click', () => {
@@ -3204,7 +3232,14 @@ class _AdminHandler(BaseHTTPRequestHandler):
     def _cookie_header(self, value, max_age):
         parts = ["{}={}".format(SESSION_COOKIE, value), "Path=/",
                  "HttpOnly", "SameSite=Strict", "Max-Age={}".format(max_age)]
-        if (self.headers.get("X-Forwarded-Proto") or "").lower() == "https":
+        proto = (self.headers.get("X-Forwarded-Proto") or "").lower()
+        origin = (self.headers.get("Origin") or "").lower()
+        # The HS forwarding is https; whether it sends X-Forwarded-Proto
+        # is unverified. Without Secure the 30-day cookie would also go
+        # out over a plain http:// request to the HS. Left off only when
+        # the request is known to be plain http (login would loop).
+        if proto == "https" or (getattr(self, "_remote", False) and proto != "http"
+                                and not origin.startswith("http://")):
             parts.append("Secure")
         return ("Set-Cookie", "; ".join(parts))
 
@@ -3746,6 +3781,7 @@ class LogicModule:
             # the UI back. set_output runs in node context (Tick fires
             # in the right place).
             self._ensure_server_alive()
+            self._reclaim_dest_port()
             self._publish_tile_state()
             # DHCP may have moved the HS; the forwarded-request check
             # and the Remote URL use this address.
@@ -4003,24 +4039,73 @@ class LogicModule:
                 server = _BoundedHTTPServer(("0.0.0.0", port), _AdminHandler)
             except OSError:
                 continue
-            server.admin = self
-            self.server = server
-            # Wrap serve_forever so any exception that escapes (FD
-            # exhaustion in accept(), OOM in a worker, anything else
-            # BaseHTTPServer doesn't catch) lands in the logger and
-            # the debug page instead of vanishing silently. The
-            # watchdog in on_timer then rebinds.
-            self.server_thread = threading.Thread(
-                target=self._serve_until_dead,
-                args=(server,),
-                name="sonos-admin-http",
-                daemon=True,
-            )
-            self.server_thread.start()
-            bound = server.server_address[1] if port == 0 else port
-            _http_holder.update(server=server, thread=self.server_thread, port=bound)
-            return bound
+            return self._launch_server(server, port)
         return None
+
+    def _launch_server(self, server, port):
+        server.admin = self
+        self.server = server
+        # Wrap serve_forever so any exception that escapes (FD
+        # exhaustion in accept(), OOM in a worker, anything else
+        # BaseHTTPServer doesn't catch) lands in the logger and
+        # the debug page instead of vanishing silently. The
+        # watchdog in on_timer then rebinds.
+        self.server_thread = threading.Thread(
+            target=self._serve_until_dead,
+            args=(server,),
+            name="sonos-admin-http",
+            daemon=True,
+        )
+        self.server_thread.start()
+        bound = server.server_address[1] if port == 0 else port
+        _http_holder.update(server=server, thread=self.server_thread, port=bound)
+        return bound
+
+    def _reclaim_dest_port(self):
+        """Move back to E2's port once it is free. At startup right
+        after a project upload the previous instance can still hold it
+        for a moment, and the server falls back to 8081.. — without
+        this it stayed there until the next restart, while the HS
+        forwarding (/sonos/) and the start page tile point at E2."""
+        want = int(self.web_dest_port or 0)
+        if not want or not self.listener_port or self.listener_port == want:
+            return
+        if self.server_thread is None or not self.server_thread.is_alive():
+            return      # the watchdog rebinds first
+        try:
+            server = _BoundedHTTPServer(("0.0.0.0", want), _AdminHandler)
+        except OSError:
+            return      # still taken; try again next tick
+        old = self.server
+        self._launch_server(server, want)
+        self.listener_port = want
+        try:
+            self.fw.set_output("ListenPort", float(want))
+        except Exception:
+            pass
+        if self.debug is not None:
+            try:
+                self.debug.set("Listener port", float(want))
+            except Exception:
+                pass
+        self._publish_admin_url(want)
+        try:
+            self.logger.info("Admin: moved back to port %s", want)
+        except Exception:
+            pass
+        if old is not None:
+            # shutdown() waits for the accept loop: not in node context.
+            def close(srv=old):
+                try:
+                    srv.shutdown()
+                except Exception:
+                    pass
+                try:
+                    srv.server_close()
+                except Exception:
+                    pass
+            threading.Thread(target=close, name="sonos-admin-close",
+                             daemon=True).start()
 
     def _ensure_tile_redirect(self):
         """Keep the small redirect listener on HS_TILE_PORT running
@@ -4032,6 +4117,15 @@ class LogicModule:
         thread = _tile_holder.get("thread")
         if thread is not None and thread.is_alive():
             return "port {}".format(HS_TILE_PORT)
+        dead = _tile_holder.get("server")
+        if dead is not None:
+            # Its accept loop ended; free the socket or every rebind
+            # below fails with "busy" for good.
+            _tile_holder["server"] = None
+            try:
+                dead.server_close()
+            except Exception:
+                pass
         try:
             server = _BoundedHTTPServer(("0.0.0.0", HS_TILE_PORT), _TileRedirectHandler)
         except OSError:

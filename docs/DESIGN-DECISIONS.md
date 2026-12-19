@@ -270,3 +270,20 @@ revisions.
   delayed ACK can add about 40 ms instead, and an idle socket the player
   closed gives an extra failure path. Each command opens a fresh
   connection.
+
+## 14. Own commands update the cached state at once
+
+Where the module itself changes something the next event would report
+anyway, it updates its own view right away instead of waiting for that
+event (or, without events, for the next poll):
+
+- Ungroup, a radio / playlist preset on a group member, and a master
+  made standalone clear the remembered coordinator, so a Pause pressed
+  right after goes to this speaker and not to the group it just left.
+- On a Host change, commands still queued for the old speaker are
+  dropped (Player and Sound), together with everything learned about it.
+- Event subscriptions are renewed one poll tick early and live at least
+  two ticks, whatever PollInterval and SubTimeout are set to. After a
+  speaker was unreachable the subscriptions are renewed, not replaced:
+  a rebooted speaker answers 412 and gets a fresh SUBSCRIBE, after a
+  short dropout the same SID stays (no orphaned second pair).

@@ -544,19 +544,141 @@ class TestSonosPlayerLogicModule(unittest.TestCase):
         return lm, upnp
 
     def test_resubscribes_fresh_when_speaker_comes_back(self):
-        """A speaker that was unreachable has probably rebooted and
-        forgotten our subscriptions; don't wait for the renewal."""
+        """A speaker that was unreachable may have rebooted and
+        forgotten our subscriptions: renew right away instead of
+        waiting. A rebooted one answers 412 -> fresh SUBSCRIBE."""
         lm, upnp = self._sub_harness(reachable=True)
+
+        def rebooted(method, path, headers):
+            upnp.append(dict(headers))
+            if "SID" in headers:
+                return 412, {}
+            return 200, {"sid": "uuid:new-" + str(len(upnp)), "timeout": "Second-1800"}
+        lm._upnp = rebooted
+        lm._reachable = False
+        lm._sub_callback_base = lm._callback_base
+        lm._sid_av = lm._sid_rc = "uuid:old"
+        lm._sub_av_exp = lm._sub_rc_exp = time.monotonic() + 1700
+        lm._tick_work()
+        self.assertEqual([("SID" in h, "CALLBACK" in h) for h in upnp],
+                         [(True, False), (False, True)] * 2)
+        self.assertTrue(lm._sid_av.startswith("uuid:new"))
+        self.assertTrue(lm._reachable)
+
+    def test_next_prev_cancel_restarts_half_started_preset(self):
+        """Next, then Prev while Next's SetAVTransportURI is in flight:
+        the first job stops before Play; the net-0 job must put the
+        original preset back instead of leaving R2 loaded and silent."""
+        P = self.mod
+        o_idx, o_look = P._admin_station_indices, P._lookup_station_via_admin
+        P._admin_station_indices = lambda spec=None: [1, 2, 3]
+        P._lookup_station_via_admin = lambda s, spec=None: {
+            "uri": "http://r%d" % int(s), "index": int(s), "name": "R%d" % int(s)}
+        try:
+            fw = StubFramework()
+            lm = P.LogicModule(fw)
+            lm.debug = fw.create_debug_section()
+            lm._last_verified_host = "10.0.0.1"
+            pending = []
+            lm._run_control_threaded = lambda fn, key=None: pending.append(fn)
+            lm.on_calc(make_player_inputs())
+            lm._active_station = 1
+            lm._active_station_name = "R1"
+            sent = []
+
+            def soap(service, action, env, host=None):
+                sent.append((action, env))
+                if action == "SetAVTransportURI" and len(sent) == 1:
+                    lm.on_calc(make_player_inputs(PresetNextPrev=StubSlot(0, changed=True)))
+                return True, "", ""
+            lm._soap = soap
+            lm.on_calc(make_player_inputs(PresetNextPrev=StubSlot(1, changed=True)))
+            pending.pop(0)()
+            pending.pop(0)()
+            acts = [a for a, _e in sent]
+            self.assertEqual(acts, ["SetAVTransportURI", "SetAVTransportURI", "Play"])
+            self.assertIn("://r1<", sent[1][1])
+            self.assertEqual(fw.outputs["ActiveStation"], 1.0)
+            # Nothing reached the speaker (both presses before the
+            # worker ran): the net-0 burst sends nothing.
+            sent.clear()
+            pending.clear()
+            lm.on_calc(make_player_inputs(PresetNextPrev=StubSlot(1, changed=True)))
+            lm.on_calc(make_player_inputs(PresetNextPrev=StubSlot(0, changed=True)))
+            pending.pop(-1)()
+            self.assertEqual(sent, [])
+        finally:
+            P._admin_station_indices, P._lookup_station_via_admin = o_idx, o_look
+
+    def test_ungroup_forgets_old_coordinator_at_once(self):
+        P = self.mod
+        orig = P._admin_player_record
+        orig_lookup = P._lookup_station_via_admin
+        P._admin_player_record = lambda spec: (
+            {"ip": "10.0.0.2", "uuid": "RINCON_LR"} if spec == "RINCON_LR" else None)
+        try:
+            fw = StubFramework()
+            lm = P.LogicModule(fw)
+            lm.debug = fw.create_debug_section()
+            lm._host = "10.0.0.1"
+            lm._last_group_master = "RINCON_LR"
+            lm._peer_ok = lambda ip, uuid: True
+            calls = []
+            lm._soap = lambda s, a, e, host=None: (calls.append((host, a)) or (True, "", ""))
+            lm._action_ungroup()
+            lm._action_pause()
+            self.assertEqual(calls, [(None, "BecomeCoordinatorOfStandaloneGroup"),
+                                     (None, "Pause")])
+            self.assertEqual(fw.outputs["IsCoordinator"], 1)
+            # A radio preset on a member also takes it out of the group.
+            lm._last_group_master = "RINCON_LR"
+            P._lookup_station_via_admin = lambda s, spec=None: {
+                "uri": "http://radio", "index": 1, "name": "R"}
+            lm._action_start_radio(1)
+            self.assertEqual(lm._last_group_master, "")
+        finally:
+            P._admin_player_record = orig
+            P._lookup_station_via_admin = orig_lookup
+
+    def test_short_dropout_keeps_the_same_subscription(self):
+        """Only a dropout (not a reboot): the renewal succeeds, the SID
+        stays, and no second subscription is left on the speaker."""
+        lm, upnp = self._sub_harness(reachable=True)
+
+        def renew_ok(method, path, headers):
+            upnp.append(dict(headers))
+            return 200, {"sid": headers.get("SID", "uuid:fresh"), "timeout": "Second-1800"}
+        lm._upnp = renew_ok
         lm._reachable = False
         lm._sub_callback_base = lm._callback_base
         lm._sid_av = lm._sid_rc = "uuid:old"
         lm._sub_av_exp = lm._sub_rc_exp = time.monotonic() + 1700
         lm._tick_work()
         self.assertEqual(len(upnp), 2)
-        for h in upnp:
-            self.assertNotIn("SID", h)          # fresh SUBSCRIBE, not a renewal
-            self.assertIn("CALLBACK", h)
-        self.assertTrue(lm._reachable)
+        self.assertTrue(all("SID" in h for h in upnp))
+        self.assertEqual((lm._sid_av, lm._sid_rc), ("uuid:old", "uuid:old"))
+        # No answer at all during a renewal: SID kept, retried later.
+        lm._upnp = lambda m, p, h: (None, {})
+        lm._sub_av_exp = lm._sub_rc_exp = 0.0
+        lm._maintain_subscriptions()
+        self.assertEqual((lm._sid_av, lm._sid_rc), ("uuid:old", "uuid:old"))
+
+    def test_subscription_outlives_long_poll_interval(self):
+        lm, _upnp = self._sub_harness()
+        self.mod_tun = self.mod._admin_player_tunables
+        try:
+            self.mod._admin_player_tunables = lambda spec: {
+                "pollInterval": 1200, "subTimeout": 1800, "httpTimeout": 5}
+            lm._reload_tunables()
+            tick = 1200 + 2 * 5 + 10
+            self.assertGreaterEqual(lm._renew_threshold_s, tick)
+            self.assertGreaterEqual(lm._sub_timeout_s, 2 * tick)
+            self.mod._admin_player_tunables = lambda spec: {
+                "pollInterval": 60, "subTimeout": 1800, "httpTimeout": 5}
+            lm._reload_tunables()
+            self.assertEqual((lm._sub_timeout_s, lm._renew_threshold_s), (1800, 300))
+        finally:
+            self.mod._admin_player_tunables = self.mod_tun
 
     def test_no_subscribe_attempts_while_unreachable(self):
         lm, upnp = self._sub_harness(reachable=False)
@@ -1046,6 +1168,11 @@ class TestSonosPlayerLogicModule(unittest.TestCase):
         lm._soap = lambda s, a, e, host=None: (calls.append(a) or (False, "", "UNREACHABLE"))
         lm._action_adjust_volume(+2)
         self.assertEqual(calls, ["SetRelativeVolume"])
+        self.assertTrue(lm._relative_volume_ok)
+
+        # An HTTP error without a UPnP fault code is no verdict either.
+        lm._soap = lambda s, a, e, host=None: (calls.append(a) or (False, "", "HTTP_503"))
+        lm._action_adjust_volume(+2)
         self.assertTrue(lm._relative_volume_ok)
 
         calls.clear()
@@ -1676,6 +1803,25 @@ class TestSonosAdmin(unittest.TestCase):
             self.mod._browse_page = orig
         self.assertEqual(len(items), 250)
         self.assertEqual(calls, [(0, 100), (100, 100), (200, 100)])
+
+        # Unparsable entries (no title/res) are dropped, but paging
+        # still advances by what the player returned: no duplicates.
+        calls.clear()
+
+        def lossy(host, oid, start, count, timeout):
+            calls.append(start)
+            n = min(count, 150 - start)
+            got = [{"title": str(start + i)} for i in range(n) if (start + i) % 10]
+            return got, 150, n
+        self.mod._browse_page = lossy
+        try:
+            items = self.mod.browse_content("10.0.0.1", "FV:2", count=500)
+        finally:
+            self.mod._browse_page = orig
+        self.assertEqual(calls, [0, 100])
+        titles = [i["title"] for i in items]
+        self.assertEqual(len(titles), len(set(titles)))
+        self.assertEqual(len(titles), 135)
         self.mod._browse_page = lambda *a: None
         try:
             self.assertEqual(self.mod.browse_content("10.0.0.1"), [])
@@ -3191,6 +3337,8 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
             self.assertEqual(st, 200)
             self.assertIn("HttpOnly", ck)
             self.assertIn("SameSite=Strict", ck)
+            # Forwarded (https) without X-Forwarded-Proto: still Secure.
+            self.assertIn("Secure", ck)
             cookie = ck.split(";")[0]
             # Works with the prefix still on the path…
             st, body, _ = req("GET", "/sonos/api/info", cookie=cookie)
@@ -3511,6 +3659,98 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
             server.shutdown()
             server.server_close()
             adm._admin_instance_ref["instance"] = prev
+
+    def test_session_cookie_not_secure_on_plain_http_login(self):
+        import http.client
+        adm = self.admin
+        adm.set_remote_password("geheim123")
+        lm, _req, stop = self._remote_server()
+        port = lm.listener_port or lm.server.server_address[1]
+        try:
+            for hdrs, secure in (({"Origin": "http://hs"}, False),
+                                 ({"X-Forwarded-Proto": "http"}, False),
+                                 ({"Origin": "https://hs"}, True)):
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                h = {"Content-Type": "application/json"}
+                h.update(hdrs)
+                c.request("POST", "/sonos/login", body='{"password":"geheim123"}',
+                          headers=h)
+                r = c.getresponse()
+                r.read()
+                c.close()
+                self.assertEqual(r.status, 200)
+                self.assertEqual("Secure" in (r.getheader("Set-Cookie") or ""),
+                                 secure, hdrs)
+        finally:
+            stop()
+
+    def test_admin_moves_back_to_e2_port_when_free(self):
+        import http.client
+        import socket as _s
+        adm = self.admin
+        lm = adm.LogicModule(StubFramework())
+        lm.debug = lm.fw.create_debug_section()
+        lm.web_base_path = "sonos"
+        lm.is_forwarded = lambda *_a: False
+        first = lm._start_server(0)
+        lm.listener_port = first
+        probe = _s.socket()
+        probe.bind(("0.0.0.0", 0))
+        want = probe.getsockname()[1]
+        lm.web_dest_port = want
+        try:
+            # E2's port still taken: stays where it is.
+            probe.listen(1)
+            lm._reclaim_dest_port()
+            self.assertEqual(lm.listener_port, first)
+            probe.close()
+            lm._reclaim_dest_port()
+            self.assertEqual(lm.listener_port, want)
+            self.assertEqual(lm.fw.outputs["ListenPort"], float(want))
+            self.assertEqual(adm._http_holder["port"], want)
+            c = http.client.HTTPConnection("127.0.0.1", want, timeout=5)
+            c.request("GET", "/api/info")
+            self.assertEqual(c.getresponse().status, 200)
+            c.close()
+            # The fallback server is closed (in the background).
+            end = time.monotonic() + 3
+            closed = False
+            while time.monotonic() < end and not closed:
+                try:
+                    _s.create_connection(("127.0.0.1", first), timeout=0.5).close()
+                    time.sleep(0.05)
+                except OSError:
+                    closed = True
+            self.assertTrue(closed)
+        finally:
+            lm.server.shutdown()
+            lm.server.server_close()
+            adm._http_holder.update(server=None, thread=None, port=0)
+
+    def test_dead_tile_listener_socket_is_released(self):
+        adm = self.admin
+        closed = []
+
+        class Dead:
+            def server_close(self):
+                closed.append(1)
+        lm = adm.LogicModule(StubFramework())
+        lm.listener_port = 1
+        saved = dict(adm._tile_holder)
+        adm._tile_holder.update(server=Dead(), thread=None)
+        orig = adm._BoundedHTTPServer
+
+        def busy(*a, **kw):
+            raise OSError("busy")
+        adm._BoundedHTTPServer = busy
+        try:
+            self.assertIn("busy", lm._ensure_tile_redirect())
+            self.assertEqual(closed, [1])
+            self.assertIsNone(adm._tile_holder["server"])
+        finally:
+            adm._BoundedHTTPServer = orig
+            adm._tile_holder.clear()
+            adm._tile_holder.update(saved)
 
     def test_playlist_path_on_admin_port_redirects_home(self):
         lm, _req, stop = self._remote_server()
@@ -4062,6 +4302,45 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
             restores = [e for (a, e) in calls
                         if a == "SetAVTransportURI" and "s1" in e]
             self.assertEqual(len(restores), 1)
+            self.assertIsNone(lm._sound_snapshot)
+
+            # 3) Second clip arrives DURING the first clip's restore
+            # (after it put the radio URI back, before Play): it reuses
+            # the original snapshot, the first restore stops, and the
+            # second one restores the radio, playing.
+            fw = StubFramework()
+            lm = self.player.LogicModule(fw)
+            lm.debug = fw.create_debug_section()
+            lm._host = "10.0.0.5"
+            lm._clip_start_grace_s = 0
+            calls = []
+            flags = {"second": False}
+
+            def soap3(service, action, envelope, host=None):
+                calls.append((action, envelope))
+                if action == "LoadAudioClip":
+                    return (False, "", "401")
+                if action == "GetMediaInfo":
+                    return (True, "<CurrentURI>x-sonosapi-stream:s1</CurrentURI>", "")
+                if action == "GetTransportInfo":
+                    # Snapshot (first read): radio playing; then the
+                    # clips run to their end.
+                    first = [a for a, _e in calls].count("GetTransportInfo") == 1
+                    return (True, "<CurrentTransportState>%s</CurrentTransportState>"
+                            % ("PLAYING" if first else "STOPPED"), "")
+                if (action == "SetAVTransportURI" and "s1" in envelope
+                        and not flags["second"]):
+                    flags["second"] = True
+                    lm._action_play_sound(1)
+                return (True, "", "")
+            lm._soap = soap3
+            lm._action_play_sound(1)
+            snaps = [a for (a, _e) in calls if a == "GetMediaInfo"]
+            self.assertEqual(len(snaps), 1, "clip during restore must not re-snapshot")
+            # The last restore put the radio back and resumed it.
+            last_uri = max(i for i, (a, e) in enumerate(calls)
+                           if a == "SetAVTransportURI" and "s1" in e)
+            self.assertIn("Play", [a for a, _e in calls[last_uri:]])
             self.assertIsNone(lm._sound_snapshot)
         finally:
             self.player.time.sleep = orig_sleep
@@ -5701,6 +5980,84 @@ class TestSonosSoundLogicModule(unittest.TestCase):
         self.assertEqual(fw.outputs["SleepTimerRemaining"], 900.0)
         self.assertEqual(fw.outputs["Online"],       1)
 
+    def test_group_member_sends_group_settings_to_coordinator(self):
+        fw, lm = self._make()
+        calls = []
+
+        def soap(service, action, envelope, host=None):
+            calls.append((action, host))
+            if action == "GetMediaInfo":
+                return (True, "<CurrentURI>x-rincon:RINCON_M01400</CurrentURI>", "")
+            if action == "GetCrossfadeMode":
+                return (True, "<CrossfadeMode>1</CrossfadeMode>", "")
+            return (True, "", "")
+        lm._soap = soap
+        orig = self.mod._admin_player_record
+        self.mod._admin_player_record = lambda spec: (
+            {"ip": "10.0.0.9", "uuid": "RINCON_M01400"} if spec == "RINCON_M01400" else None)
+        udn = {"10.0.0.9": "RINCON_M01400"}
+        lm._fetch_udn = lambda ip: udn.get(ip, "")
+        try:
+            lm._tick_work()
+            self.assertEqual(lm._group_master, "RINCON_M01400")
+            self.assertIn(("GetCrossfadeMode", "10.0.0.9"), calls)
+            self.assertIn(("GetRemainingSleepTimerDuration", "10.0.0.9"), calls)
+            # A member's own group volume calls would only fault.
+            self.assertNotIn("GetGroupVolume", [a for a, _h in calls])
+            self.assertEqual(fw.outputs["Crossfade"], 1)
+            calls.clear()
+            lm._action_set_sleep_timer(30)
+            self.assertEqual(calls, [("ConfigureSleepTimer", "10.0.0.9")])
+            # Registry address now belongs to another speaker: own host.
+            udn["10.0.0.9"] = "RINCON_OTHER"
+            lm._peer_cache.clear()
+            calls.clear()
+            lm._action_set_crossfade(1)
+            self.assertEqual(calls, [("SetCrossfadeMode", None)])
+        finally:
+            self.mod._admin_player_record = orig
+
+    def test_group_volume_snapshot_follows_live_room_volume(self):
+        fw, lm = self._make()
+        vol = {"v": "0"}
+        calls = []
+
+        def soap(service, action, envelope, host=None):
+            calls.append(action)
+            if action == "GetVolume":
+                return (True, "<CurrentVolume>%s</CurrentVolume>" % vol["v"], "")
+            return (True, "<CurrentVolume>0</CurrentVolume>", "")
+        lm._soap = soap
+        # Rooms at 0 (e.g. "good night"): keep the old snapshot.
+        lm._action_set_group_volume(30)
+        self.assertEqual(calls, ["GetVolume", "SetGroupVolume"])
+        # Raised in the Sonos app since: the poll snapshots again, even
+        # though the last GroupVolume output was 0.
+        lm._last_group_volume = 0
+        vol["v"] = "25"
+        calls.clear()
+        lm._tick_work()
+        i = calls.index("SnapshotGroupVolume")
+        self.assertEqual(calls[i - 1], "GetVolume")
+        self.assertEqual(calls[i + 1], "GetGroupVolume")
+
+    def test_host_change_drops_queued_commands(self):
+        fw = StubFramework()
+        lm = self.mod.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        gate = threading.Event()
+        lm._serial.submit(lambda: gate.wait(5))
+        time.sleep(0.05)
+        lm._serial.submit(lambda: None, "SetBass")
+        lm._serial.submit(lambda: None, "SetTreble")
+        self.assertEqual(lm._serial.pending(), 2)
+        lm._host_spec = "10.0.0.5"
+        lm._group_master = "RINCON_X"
+        lm._forget_speaker()
+        self.assertEqual(lm._serial.pending(), 0)
+        self.assertEqual(lm._group_master, "")
+        gate.set()
+
     def test_set_led_dispatches_on_off_strings(self):
         fw, lm = self._make()
         calls = []
@@ -5728,9 +6085,10 @@ class TestSonosSoundLogicModule(unittest.TestCase):
         lm.on_calc(ins)
         # Fresh snapshot first, so SetGroupVolume scales today's room
         # ratios rather than those of an old snapshot.
-        self.assertEqual([c[1] for c in calls], ["SnapshotGroupVolume", "SetGroupVolume"])
-        self.assertEqual(calls[1][0], "GroupRenderingControl")
-        self.assertIn("<DesiredVolume>100</DesiredVolume>", calls[1][2])
+        self.assertEqual([c[1] for c in calls],
+                         ["GetVolume", "SnapshotGroupVolume", "SetGroupVolume"])
+        self.assertEqual(calls[2][0], "GroupRenderingControl")
+        self.assertIn("<DesiredVolume>100</DesiredVolume>", calls[2][2])
         self.assertEqual(fw.outputs["GroupVolume"], 100.0)
 
     def test_set_group_volume_non_coordinator_writes_tagged_error(self):

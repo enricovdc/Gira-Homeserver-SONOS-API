@@ -2,10 +2,10 @@
 
 Every user-facing function the integration exposes, and where it lives
 in the HSL3 modules. Refreshed against the modules shipped in this
-repo: **LBS 22000 Sonos Player** v1.1.5 with 25 inputs / 28 outputs
-and one retentive store, **LBS 22001 Sonos Admin** v1.1.8 with 8
+repo: **LBS 22000 Sonos Player** v1.1.6 with 25 inputs / 28 outputs
+and one retentive store, **LBS 22001 Sonos Admin** v1.1.9 with 8
 inputs / 8 outputs (envelope store `PersistedRegistry` +
-`PersistedSounds`), and **LBS 22002 Sonos Sound Enhancement** v1.1.2
+`PersistedSounds`), and **LBS 22002 Sonos Sound Enhancement** v1.1.3
 (optional companion) with 16 inputs / 20 outputs and no persistent
 state.
 
@@ -151,19 +151,19 @@ The Host input takes the same UUID/MAC/name/IP as the matching LBS
 | Loudness | `SetLoudness` (E4) | `Loudness` (A4) | 0/1. `RenderingControl#SetLoudness` with `Channel=Master`. |
 | Soundbar Night Mode | `SetNightMode` (E5) | `NightMode` (A5) | `RenderingControl#SetEQ` with `EQType=NightMode`. Non-soundbars surface `NIGHTMODE_UNSUPPORTED` on `LastError`. |
 | Soundbar Dialog Mode | `SetDialogMode` (E6) | `DialogMode` (A6) | `RenderingControl#SetEQ` with `EQType=DialogLevel`. `DIALOGMODE_UNSUPPORTED` on non-soundbars. |
-| Crossfade | `SetCrossfade` (E7) | `Crossfade` (A7) | `AVTransport#SetCrossfadeMode`. |
-| Sleep timer | `SetSleepTimer` (E8) | `SleepTimerRemaining` (A8) | Minutes in (0 cancels); `AVTransport#ConfigureSleepTimer` with `NewSleepTimerDuration=HH:MM:SS`. Output is the remaining seconds polled via `GetRemainingSleepTimerDuration`. |
+| Crossfade | `SetCrossfade` (E7) | `Crossfade` (A7) | `AVTransport#SetCrossfadeMode`. A group setting: on a group member (CurrentURI `x-rincon:`) it is read from and sent to the coordinator, whose address is checked against its UDN. |
+| Sleep timer | `SetSleepTimer` (E8) | `SleepTimerRemaining` (A8) | Minutes in (0 cancels); `AVTransport#ConfigureSleepTimer` with `NewSleepTimerDuration=HH:MM:SS`. Output is the remaining seconds polled via `GetRemainingSleepTimerDuration`. Like crossfade, sent to / read from the coordinator on a group member. |
 | Soundbar TV input | `SetTVMode` (E9) | `TVMode` (A9) | Rising edge dispatches `SetAVTransportURI(x-sonos-htastream:<UUID>:spdif) + Play`. Reverse is "trigger a music preset on LBS 22000". Polled via `GetMediaInfo`. UUID looked up via the Admin registry. |
 | Status LED | `SetLED` (E10) | `LED` (A10) | `DeviceProperties#SetLEDState` / `GetLEDState` — accepts the literal strings "On" / "Off". |
 | Battery (Move / Roam) | n/a | `BatteryPercent` (A11), `BatteryCharging` (A12) | Plain HTTP `GET /status/batterystatus` on the player; parses `<Data name="Level">` and `<Data name="PowerSource">`. 0 / 0 on mains-only hardware. |
-| Group volume | `SetGroupVolume` (E11) | `GroupVolume` (A13) | `GroupRenderingControl#SetGroupVolume` / `GetGroupVolume`. Single GA controls the whole zone proportionally. Coordinator-only — slaves surface `GROUP_NOT_COORDINATOR` on LastError when UPnP returns error 701. |
+| Group volume | `SetGroupVolume` (E11) | `GroupVolume` (A13) | `GroupRenderingControl#SetGroupVolume` / `GetGroupVolume`. Single GA controls the whole zone proportionally. Coordinator-only — slaves surface `GROUP_NOT_COORDINATOR` on LastError when UPnP returns error 701. A `SnapshotGroupVolume` is taken first so the room balance is kept, except while the speaker's own volume reads 0 (then the earlier snapshot is kept, so rooms return at their old ratios). |
 | Surround enable | `SetSurroundEnable` (E12) | `SurroundEnable` (A14) | `RenderingControl#SetEQ` with `EQType=SurroundEnable`. Soundbar+surround-pair only. `SURROUND_UNSUPPORTED` on hardware without surrounds. |
 | Surround level | `SetSurroundLevel` (E13) | `SurroundLevel` (A15) | Same SetEQ, `EQType=SurroundLevel`. Clamped -15..+15. |
 | Sub enable | `SetSubEnable` (E14) | `SubEnable` (A16) | `SetEQ` `EQType=SubEnable`. `SUB_UNSUPPORTED` when no Sub is paired. |
 | Sub gain | `SetSubGain` (E15) | `SubGain` (A17) | `SetEQ` `EQType=SubGain`. Clamped -15..+15. |
 | Trueplay applied | `SetTrueplay` (E16) | `Trueplay` (A18), `TrueplayAvailable` (A19) | `RenderingControl#SetRoomCalibrationStatus` / `GetRoomCalibrationStatus`. Only toggles application; calibration itself is iOS-only. `TrueplayAvailable` is 1 when a profile exists. |
 | Reachability | n/a | `Online` (A1) | 1 when at least one SOAP call in the latest Tick succeeded. |
-| Error | n/a | `LastError` (A20) | `SET_BASS_FAILED` / `NIGHTMODE_UNSUPPORTED` / `DIALOGMODE_UNSUPPORTED` / `SURROUND_UNSUPPORTED` / `SUB_UNSUPPORTED` / `GROUP_NOT_COORDINATOR` / `TV_NO_UUID` / `NO_HT_STREAM` / `TRUEPLAY_UNAVAILABLE` / `UNREACHABLE` / `HTTP_<n>` / `EXCEPTION: …`. |
+| Error | n/a | `LastError` (A20) | UPnP code / `NIGHTMODE_UNSUPPORTED` / `DIALOGMODE_UNSUPPORTED` / `SURROUND_UNSUPPORTED` / `SUB_UNSUPPORTED` / `GROUP_NOT_COORDINATOR` / `TV_NO_UUID` / `NO_HT_STREAM` / `TRUEPLAY_UNAVAILABLE` / `UNREACHABLE` / `HTTP_<n>` / `EXCEPTION: …`. |
 
 Like LBS 22000, this block has **no tunable inputs**. `PollInterval`
 and `HttpTimeout` come from the Admin's Player Defaults + per-player

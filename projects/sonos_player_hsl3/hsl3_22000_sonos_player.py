@@ -1118,6 +1118,11 @@ class _SerialRunner:
         with self._cv:
             return len(self._q)
 
+    def clear(self):
+        """Drop every command still waiting (the one running finishes)."""
+        with self._cv:
+            self._q = []
+
     def _loop(self):
         me = threading.current_thread()
         while True:
@@ -1239,6 +1244,9 @@ class LogicModule:
         self._pending_steps = 0
         self._step_base = 0
         self._step_burst = False
+        # A preset job got past its first check (posted "Loading", may
+        # have sent SOAP) since the current burst began.
+        self._burst_touched = False
         self._callback_base = ""
         self._callback_auto = True     # derived from LAN IP + listener port
         self._sub_callback_base = ""   # callback the current SIDs deliver to
@@ -1331,6 +1339,10 @@ class LogicModule:
             self._last_title = self._last_artist = self._last_album = ""
             self._last_album_art = ""
             self._last_group_master = ""
+            self._relative_volume_ok = True
+            self._peer_cache.clear()
+            # Commands still waiting were meant for the old speaker.
+            self._serial.clear()
 
         if not self._host:
             self._write_error("NO_HOST_CONFIGURED")
@@ -1490,6 +1502,7 @@ class LogicModule:
                 # Next + Prev sums to 0 while the burst is still open.
                 self._step_burst = True
                 self._step_base = self._active_station
+                self._burst_touched = False
             self._pending_steps += direction
             v = self._bump_preset_version()
             self._run_control_threaded(
@@ -1638,9 +1651,15 @@ class LogicModule:
         # the integrator edits the values in the Admin web UI.
         tunables = _admin_player_tunables(self._host_spec)
         self._poll_interval_s = max(10, int(tunables.get("pollInterval") or 60))
-        self._sub_timeout_s   = max(60, int(tunables.get("subTimeout")   or 1800))
-        self._renew_threshold_s = max(30, self._sub_timeout_s // 6)
         self._http_timeout_s  = max(2,  int(tunables.get("httpTimeout")  or 5))
+        # Renewal is checked on the poll tick only, so a subscription
+        # must outlive two ticks and be renewed one tick early; with a
+        # long PollInterval (or a short SubTimeout) it otherwise lapsed
+        # between ticks and events were missing part of the time.
+        tick = self._poll_interval_s + 2 * self._http_timeout_s + 10
+        self._sub_timeout_s   = max(60, int(tunables.get("subTimeout") or 1800),
+                                    2 * tick + 60)
+        self._renew_threshold_s = max(30, self._sub_timeout_s // 6, tick)
         self._max_text_length = max(0, int(tunables.get("marqueeMaxLength") or 0))
         cb = (tunables.get("callbackBase") or "").strip().rstrip("/")
         was_auto = self._callback_auto
@@ -1989,8 +2008,10 @@ class LogicModule:
                 if new is not None:
                     self.fw.run_in_context(self._mark_volume, (max(0, min(100, new)),))
                 return
-            if err in ("UNREACHABLE", "HOST_IDENTITY_MISMATCH"):
-                self.fw.run_in_context(self._write_error, (err,))
+            if not (err or "").isdigit():
+                # Offline, wrong speaker, HTTP error: not a verdict on
+                # SetRelativeVolume.
+                self.fw.run_in_context(self._write_error, (err or "SET_VOLUME_FAILED",))
                 return
             # SOAP fault: firmware without SetRelativeVolume. Use the
             # two-step path from now on.
@@ -2091,7 +2112,7 @@ class LogicModule:
             )
             # Optimistic clear so a chained second action this cycle
             # doesn't try to detach again. The next NOTIFY confirms.
-            self._last_group_master = ""
+            self._left_group()
             if not self._preset_still_current(version):
                 return
 
@@ -2181,8 +2202,10 @@ class LogicModule:
         ok, body, _err = self._soap("AVTransport", "GetMediaInfo", ENV_GET_MEDIA,
                                     host=master_ip)
         if ok and (extract_response_field(body, "CurrentURI") or "").startswith("x-rincon:"):
-            self._soap("AVTransport", "BecomeCoordinatorOfStandaloneGroup",
-                       ENV_STANDALONE, host=master_ip)
+            ok, _b, _err = self._soap("AVTransport", "BecomeCoordinatorOfStandaloneGroup",
+                                      ENV_STANDALONE, host=master_ip)
+            if ok and master_ip == self._host:
+                self._left_group()
         join_uri = "x-rincon:{}".format(master_uuid)
         env_join = ENV_SET_URI.replace("{uri}", _xml_escape(join_uri)).replace("{meta}", "")
         failed = []
@@ -2226,8 +2249,23 @@ class LogicModule:
         ok, _b, err = self._soap(
             "AVTransport", "BecomeCoordinatorOfStandaloneGroup", ENV_STANDALONE
         )
-        if not ok:
+        if ok:
+            self._left_group()
+        else:
             self.fw.run_in_context(self._write_error, (err or "UNGROUP_FAILED",))
+
+    def _left_group(self):
+        """This player just stopped being a group member by our own
+        command. Forget the coordinator now: until the next event (or
+        poll) a Pause pressed here would otherwise still go to the old
+        coordinator and pause the rooms we just left."""
+        if self._last_group_master:
+            self._last_group_master = ""
+            self.fw.run_in_context(self._publish_group_state, ())
+
+    def _publish_group_state(self):
+        self._publish_text("GroupInfo", self._group_info_string())
+        self._set_out("IsCoordinator", 0 if self._last_group_master else 1)
 
     def _action_start_radio(self, spec, version=None):
         """Start a preset identified either by a positive integer
@@ -2255,6 +2293,7 @@ class LogicModule:
         with self._preset_lock:
             if not self._preset_still_current(version):
                 return  # overtaken by a newer preset request
+            self._burst_touched = True
             # Preset lookup is scoped to THIS player: per-player slots
             # (1..10) win over the global library, and global presets
             # start at index 11 (uniform across every player). The
@@ -2336,6 +2375,8 @@ class LogicModule:
                 envelope = ENV_SET_URI.replace("{uri}", _xml_escape(uri)) \
                                       .replace("{meta}", _xml_escape(metadata))
                 ok, _b, err = self._soap("AVTransport", "SetAVTransportURI", envelope)
+                if ok:
+                    self._left_group()   # a new source takes it out of a group
                 if not self._preset_still_current(version):
                     return
                 if ok:
@@ -2357,6 +2398,8 @@ class LogicModule:
                 envelope = ENV_SET_URI.replace("{uri}", _xml_escape(candidate)) \
                                       .replace("{meta}", "")
                 ok, _body, err = self._soap("AVTransport", "SetAVTransportURI", envelope)
+                if ok:
+                    self._left_group()
                 if not self._preset_still_current(version):
                     return
                 if ok:
@@ -2402,7 +2445,14 @@ class LogicModule:
         if not self._preset_still_current(version):
             return  # superseded between dispatch and worker start
         if direction == 0:
-            return  # Next + Prev cancelled out: don't re-buffer the stream
+            # Next + Prev cancelled out. If nothing reached the speaker
+            # yet, leave it alone (no re-buffering). But an earlier job
+            # of the burst may have stopped half-way (URI loaded but no
+            # Play, or a playlist queue already cleared): then start
+            # the preset the burst began from again.
+            if self._burst_touched and base:
+                self._action_start_radio(base, version=version)
+            return
         indices = _admin_station_indices(self._host_spec)
         if not indices:
             self.fw.run_in_context(self._write_error, ("NO_PRESETS",))
@@ -2514,10 +2564,15 @@ class LogicModule:
         with self._sound_lock:
             if gen != self._sound_gen:
                 return
-            self._sound_snapshot = None
-        if not self._preset_still_current(preset_ver):
-            return
-        self._restore_transport(snapshot)
+        if self._preset_still_current(preset_ver):
+            # The snapshot stays set while restoring: a clip that comes
+            # in meanwhile reuses it instead of snapshotting the half-
+            # restored speaker (stopped, maybe still on this clip), and
+            # this restore stops at the next step.
+            self._restore_transport(snapshot, abort=lambda: gen != self._sound_gen)
+        with self._sound_lock:
+            if gen == self._sound_gen:
+                self._sound_snapshot = None
 
     def _snapshot_transport(self):
         """Capture everything `_restore_transport` needs to put the
@@ -2595,40 +2650,47 @@ class LogicModule:
                 seen_running = True
             time.sleep(poll_interval_s)
 
-    def _restore_transport(self, snap):
+    def _restore_transport(self, snap, abort=None):
         """Re-establish the player's pre-sound state. Best-effort: each
         step is independent and a failure doesn't abort the others.
         Volume / Mute are restored even when there was nothing playing
-        so the next manual playback inherits the user's level."""
+        so the next manual playback inherits the user's level.
+        ``abort()`` true (a newer clip started) stops between steps."""
+        stop = abort or (lambda: False)
+
+        def soap(service, action, env):
+            if stop():
+                return False, "", "ABORTED"
+            return self._soap(service, action, env)
         # Restore CurrentURI (queue, radio, file, or whatever it was).
         if snap.get("currentUri"):
             env = ENV_SET_URI \
                 .replace("{uri}",  _xml_escape(snap["currentUri"])) \
                 .replace("{meta}", _xml_escape(snap.get("currentUriMeta") or ""))
-            self._soap("AVTransport", "SetAVTransportURI", env)
+            soap("AVTransport", "SetAVTransportURI", env)
 
         # Queue playback: the clip replaced the transport, so the
         # queue restarts at track 1 — go back to the track that was
         # playing before seeking within it.
         track = snap.get("track") or 0
         if (track > 1 and (snap.get("currentUri") or "").startswith("x-rincon-queue:")):
-            self._soap("AVTransport", "Seek", ENV_SEEK_TRACK_NR.format(track=track))
+            soap("AVTransport", "Seek", ENV_SEEK_TRACK_NR.format(track=track))
 
         # Seek back to where playback was. Radio streams reject Seek
         # with UPnP error 711 ("transport is not seekable") — that's
         # expected and harmless; we ignore the return code.
         rel = snap.get("relTime") or "0:00:00"
         if rel and rel != "0:00:00" and rel != "NOT_IMPLEMENTED":
-            self._soap("AVTransport", "Seek", ENV_SEEK_REL_TIME.format(pos=rel))
+            soap("AVTransport", "Seek", ENV_SEEK_REL_TIME.format(pos=rel))
 
         # Restore Volume + Mute.
         if snap.get("volume") is not None:
-            self._soap(
+            soap(
                 "RenderingControl", "SetVolume",
                 ENV_SET_VOLUME.format(level=int(snap["volume"])),
             )
         if snap.get("mute") is not None:
-            self._soap(
+            soap(
                 "RenderingControl", "SetMute",
                 ENV_SET_MUTE.format(mute="1" if snap["mute"] else "0"),
             )
@@ -2636,7 +2698,7 @@ class LogicModule:
         # Resume playback only if the snapshot was actively playing.
         # Paused / Stopped snapshots stay in their original state.
         if snap.get("state") == "PLAYING":
-            self._soap("AVTransport", "Play", ENV_PLAY)
+            soap("AVTransport", "Play", ENV_PLAY)
 
     # ----- Periodic tick ----------------------------------------------------
 
@@ -2857,11 +2919,13 @@ class LogicModule:
             # timeouts; the next successful poll takes care of it.
             return
         if was_reachable is False:
-            # Back after being unreachable: it most likely rebooted
-            # and forgot our subscriptions, while our SIDs look valid
-            # for up to SubTimeout. Subscribe afresh right away instead
-            # of running on polls until the next renewal fails.
-            self._drop_subscriptions()
+            # Back after being unreachable: it may have rebooted and
+            # forgotten our subscriptions, while our SIDs look valid for
+            # up to SubTimeout. Renew right away: a rebooted speaker
+            # answers 412 and gets a fresh SUBSCRIBE, after a short
+            # dropout the same SID is kept (no orphaned second pair
+            # left sending events until it expires).
+            self._sub_av_exp = self._sub_rc_exp = 0.0
         self._maintain_subscriptions()
 
     def _go_offline(self):
@@ -2929,7 +2993,12 @@ class LogicModule:
                 "SUBSCRIBE", path,
                 {"SID": existing_sid, "TIMEOUT": "Second-{}".format(self._sub_timeout_s)},
             )
-            if status == 412 or status is None or status >= 400:
+            if status is None:
+                # No answer: keep the SID and try again next tick. A
+                # fresh SUBSCRIBE now would leave the old one running
+                # on the speaker if it was only a short dropout.
+                return
+            if status >= 400:
                 setattr(self, sid_attr, "")
                 setattr(self, exp_attr, 0.0)
                 existing_sid = ""

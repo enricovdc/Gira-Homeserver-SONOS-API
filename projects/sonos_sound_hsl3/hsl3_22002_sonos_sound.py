@@ -152,6 +152,13 @@ ENV_SET_LED = (
     "<DesiredLEDState>{val}</DesiredLEDState></u:SetLEDState></s:Body></s:Envelope>"
 )
 
+ENV_GET_VOLUME = (
+    '<?xml version="1.0" encoding="utf-8"?>'
+    '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
+    '<s:Body><u:GetVolume xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1">'
+    "<InstanceID>0</InstanceID><Channel>Master</Channel></u:GetVolume></s:Body></s:Envelope>"
+)
+
 # GroupRenderingControl — only the group coordinator accepts these.
 # Non-coordinators return a SOAP fault that surfaces as LastError.
 ENV_GET_GROUP_VOLUME = (
@@ -442,6 +449,11 @@ class _SerialRunner:
         with self._cv:
             return len(self._q)
 
+    def clear(self):
+        """Drop every command still waiting (the one running finishes)."""
+        with self._cv:
+            self._q = []
+
     def _loop(self):
         me = threading.current_thread()
         while True:
@@ -498,6 +510,10 @@ class LogicModule:
         self._last_trueplay = None
         self._last_trueplay_avail = None
         self._uuid = ""
+        # RINCON of the group coordinator while this speaker is a group
+        # member (from GetMediaInfo), else "".
+        self._group_master = ""
+        self._peer_cache = {}     # ip -> (uuid, monotonic time verified)
         # IP whose UDN was last confirmed to be this block's speaker.
         self._last_verified_host = ""
         # Input name -> value requested but not yet confirmed. Echo
@@ -679,7 +695,10 @@ class LogicModule:
         values would suppress commands and output updates."""
         self._uuid = ""
         self._last_verified_host = ""
+        self._group_master = ""
         self._pending.clear()
+        # Commands still waiting were meant for the old room.
+        self._serial.clear()
         for name in list(vars(self)):
             if name.startswith("_last_") and name != "_last_verified_host":
                 setattr(self, name, -1 if name == "_last_sleep_remaining" else None)
@@ -762,7 +781,11 @@ class LogicModule:
         m = re.search(r"<UDN>uuid:([A-Za-z0-9_-]+)</UDN>", xml or "")
         return m.group(1) if m else ""
 
-    def _soap(self, service, action, envelope):
+    def _soap(self, service, action, envelope, host=None):
+        if host is not None:
+            # Another speaker (the group coordinator), verified by
+            # _coordinator_host.
+            return self._post(host, service, action, envelope)
         host = self._host
         if host and host != self._last_verified_host:
             verdict = self._verify_host_identity(host)
@@ -773,6 +796,9 @@ class LogicModule:
                 return False, "", "HOST_IDENTITY_MISMATCH"
             if verdict is True:
                 self._last_verified_host = host
+        return self._post(host, service, action, envelope)
+
+    def _post(self, host, service, action, envelope):
         url = "http://{}:1400{}".format(host, SERVICE_PATHS[service])
         headers = {
             "Content-Type": 'text/xml; charset="utf-8"',
@@ -787,6 +813,52 @@ class LogicModule:
             return True, resp.text, ""
         code = extract_soap_fault_code(resp.text) or "HTTP_{}".format(resp.status_code)
         return False, resp.text, code
+
+    def _coordinator_host(self):
+        """IP of the group coordinator while this speaker is a group
+        member, else None. Sleep timer and crossfade belong to the
+        group: a member refuses them, so they go to the coordinator
+        (as in the Sonos app). The address comes from the Admin
+        registry and is checked against the speaker's UDN (cached 5
+        minutes) so a stale entry never hits another room."""
+        master = self._group_master
+        if not master:
+            return None
+        rec = _admin_player_record(master) or {}
+        ip = rec.get("ip") or ""
+        if not ip or ip == self._host:
+            return None
+        now = time.monotonic()
+        hit = self._peer_cache.get(ip)
+        if hit and hit[0] == master and now - hit[1] < 300:
+            return ip
+        if self._fetch_udn(ip) != master:
+            self._peer_cache.pop(ip, None)
+            return None
+        if len(self._peer_cache) > 16:
+            self._peer_cache.clear()
+        self._peer_cache[ip] = (master, now)
+        return ip
+
+    def _group_av(self, action, envelope):
+        coord = self._coordinator_host()
+        if coord:
+            return self._soap("AVTransport", action, envelope, host=coord)
+        return self._soap("AVTransport", action, envelope)
+
+    def _snapshot_group_volume(self):
+        """SnapshotGroupVolume records each room's share of the group
+        volume, so SetGroupVolume keeps the balance. Not while the
+        rooms are at 0: that snapshot would record equal shares and
+        the rooms would come back at the same level. Decided from the
+        speaker's live volume, not from the last GroupVolume output
+        (one poll late, and stuck at 0 after a "good night" scene)."""
+        ok, body, _err = self._soap("RenderingControl", "GetVolume", ENV_GET_VOLUME)
+        if ok and (extract_response_field(body, "CurrentVolume") or "").strip() == "0":
+            return True
+        ok, _b, _err = self._soap("GroupRenderingControl", "SnapshotGroupVolume",
+                                  ENV_SNAPSHOT_GROUP_VOLUME)
+        return ok
 
     # ----- Actions (run in worker threads) ---------------------------------
 
@@ -844,8 +916,8 @@ class LogicModule:
             self.fw.run_in_context(self._poll_mark, (key, marker, val))
 
     def _action_set_crossfade(self, on):
-        ok, _b, err = self._soap("AVTransport", "SetCrossfadeMode",
-                                 ENV_SET_CROSSFADE.format(val=on))
+        ok, _b, err = self._group_av("SetCrossfadeMode",
+                                     ENV_SET_CROSSFADE.format(val=on))
         if ok:
             self.fw.run_in_context(self._poll_mark, ("SetCrossfade", self._mark_crossfade, on))
         else:
@@ -869,7 +941,8 @@ class LogicModule:
         env = ENV_SET_URI.replace("{uri}", ht_uri)
         ok, _b, err = self._soap("AVTransport", "SetAVTransportURI", env)
         if not ok:
-            self.fw.run_in_context(self._write_error, (err or "NO_HT_STREAM",))
+            self.fw.run_in_context(self._write_error, (
+                "NO_HT_STREAM" if (not err or err.isdigit()) else err,))
             return
         ok, _b, _err = self._soap("AVTransport", "Play", ENV_PLAY)
         if ok:
@@ -893,11 +966,7 @@ class LogicModule:
         # SetGroupVolume scales every room by the ratios of the last
         # snapshot; take a fresh one so room volumes changed in the
         # Sonos app since then are respected.
-        # Not at group volume 0: that snapshot would record equal
-        # ratios and the rooms would come back at the same level.
-        if self._last_group_volume != 0:
-            self._soap("GroupRenderingControl", "SnapshotGroupVolume",
-                       ENV_SNAPSHOT_GROUP_VOLUME)
+        self._snapshot_group_volume()
         ok, _b, err = self._soap("GroupRenderingControl", "SetGroupVolume", env)
         if ok:
             self.fw.run_in_context(self._poll_mark, ("SetGroupVolume", self._mark_group_volume, int(val)))
@@ -914,7 +983,8 @@ class LogicModule:
         if ok:
             self.fw.run_in_context(self._poll_mark, ("SetTrueplay", self._mark_trueplay, 1 if on else 0))
         else:
-            self.fw.run_in_context(self._write_error, (err or "TRUEPLAY_UNAVAILABLE",))
+            self.fw.run_in_context(self._write_error, (
+                "TRUEPLAY_UNAVAILABLE" if (not err or err.isdigit()) else err,))
 
     def _resolve_uuid(self):
         """Return the player's RINCON UUID. Caches the lookup so
@@ -935,7 +1005,7 @@ class LogicModule:
     def _action_set_sleep_timer(self, minutes):
         duration = minutes_to_duration(minutes)
         env = ENV_CONFIGURE_SLEEP.replace("{duration}", duration)
-        ok, _b, err = self._soap("AVTransport", "ConfigureSleepTimer", env)
+        ok, _b, err = self._group_av("ConfigureSleepTimer", env)
         if ok:
             # Don't update the remaining output here — the next Tick
             # poll will read the actual value Sonos accepted (it may
@@ -1009,30 +1079,32 @@ class LogicModule:
         if ok:
             v = 1 if (extract_response_field(body, "CurrentValue") == "1") else 0
             self.fw.run_in_context(self._poll_mark, ("SetDialogMode", self._mark_dialog, v))
+        # TV mode — derive from CurrentURI (GetMediaInfo). Soundbars
+        # report x-sonos-htastream:... when their physical input is
+        # engaged; everything else is music. x-rincon:RINCON_... means
+        # this speaker is a group member: group settings (crossfade,
+        # sleep timer) are then read from / sent to the coordinator.
+        ok, body, _err = self._soap("AVTransport", "GetMediaInfo", ENV_GET_MEDIA)
+        if ok:
+            cur_uri = extract_response_field(body, "CurrentURI") or ""
+            on = 1 if cur_uri.startswith("x-sonos-htastream:") else 0
+            self.fw.run_in_context(self._mark_tv_mode, (on,))
+            m = re.match(r"x-rincon:(RINCON_[A-Za-z0-9]+)", cur_uri)
+            self._group_master = m.group(1) if m else ""
         # Crossfade — AVTransport boolean.
-        ok, body, _err = self._soap("AVTransport", "GetCrossfadeMode", ENV_GET_CROSSFADE)
+        ok, body, _err = self._group_av("GetCrossfadeMode", ENV_GET_CROSSFADE)
         if ok:
             any_ok = True
             v = 1 if (extract_response_field(body, "CrossfadeMode") == "1") else 0
             self.fw.run_in_context(self._poll_mark, ("SetCrossfade", self._mark_crossfade, v))
         # Sleep timer remaining — duration string, 0 when no timer
         # active. Polled on every Tick so the countdown moves visibly.
-        ok, body, _err = self._soap(
-            "AVTransport", "GetRemainingSleepTimerDuration", ENV_GET_SLEEP_REMAINING
-        )
+        ok, body, _err = self._group_av(
+            "GetRemainingSleepTimerDuration", ENV_GET_SLEEP_REMAINING)
         if ok:
             any_ok = True
             raw = extract_response_field(body, "RemainingSleepTimerDuration") or ""
             self.fw.run_in_context(self._mark_sleep_remaining, (duration_to_seconds(raw),))
-
-        # TV mode — derive from CurrentURI (GetMediaInfo). Soundbars
-        # report x-sonos-htastream:... when their physical input is
-        # engaged; everything else is music.
-        ok, body, _err = self._soap("AVTransport", "GetMediaInfo", ENV_GET_MEDIA)
-        if ok:
-            cur_uri = extract_response_field(body, "CurrentURI") or ""
-            on = 1 if cur_uri.startswith("x-sonos-htastream:") else 0
-            self.fw.run_in_context(self._mark_tv_mode, (on,))
 
         # LED state — "On"/"Off" string in CurrentLEDState.
         ok, body, _err = self._soap("DeviceProperties", "GetLEDState", ENV_GET_LED)
@@ -1054,13 +1126,15 @@ class LogicModule:
         # the current room volumes: refresh it first.
         # Skipped while a SetGroupVolume is pending (it takes its own)
         # and at volume 0 (would flatten the room balance).
-        snap_ok = True
-        if "SetGroupVolume" not in self._pending and self._last_group_volume != 0:
-            snap_ok, _b, _err = self._soap("GroupRenderingControl", "SnapshotGroupVolume",
-                                           ENV_SNAPSHOT_GROUP_VOLUME)
-        ok, body, _err = self._soap("GroupRenderingControl",
-                                    "GetGroupVolume", ENV_GET_GROUP_VOLUME)
-        ok = ok and snap_ok
+        # A group member is skipped (both calls would only fault).
+        ok = False
+        if not self._group_master:
+            snap_ok = True
+            if "SetGroupVolume" not in self._pending:
+                snap_ok = self._snapshot_group_volume()
+            ok, body, _err = self._soap("GroupRenderingControl",
+                                        "GetGroupVolume", ENV_GET_GROUP_VOLUME)
+            ok = ok and snap_ok
         if ok:
             try:
                 v = int(extract_response_field(body, "CurrentVolume") or 0)
