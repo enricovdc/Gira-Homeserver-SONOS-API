@@ -48,7 +48,8 @@ ADMIN_PORT_MAX = 8083  # Try 8080..8083 before giving up
 # forwarding and shows the tile when the answer is 501 with "Sonos" in
 # the Server header; the tile then links to the fixed address
 # http://<HS>:18080/playlist.html. We answer that probe and redirect
-# that address to the admin UI.
+# that address to the admin UI (https://<HS>/sonos/ when the HS
+# forwarding is usable, else the LAN page).
 HS_TILE_PORT = 18080
 HS_TILE_PATH = "/playlist.html"
 
@@ -2963,8 +2964,14 @@ def _is_tile_probe(raw_path, base):
 
 
 def _admin_ui_location(host_header):
-    """http://<host>:<admin port>/ for a request that arrived on the
-    tile port, or None when the host name is not acceptable."""
+    """Where the HS start page's tile should land, for a request that
+    arrived on the tile port; None when the host name is not acceptable.
+
+    https://<host>/<base path>/ (the HS forwarding, same address and
+    certificate as the start page) when that path is usable: base path
+    set, a password set (else it only shows the "locked" page) and the
+    admin listening on the port the HS forwards to. Otherwise the LAN
+    page http://<host>:<admin port>/."""
     if not host_allowed(host_header):
         return None
     name = _host_name(host_header)
@@ -2972,6 +2979,10 @@ def _admin_ui_location(host_header):
     port = getattr(inst, "listener_port", 0) or ADMIN_PORT_DEFAULT
     if ":" in name:                      # IPv6 literal
         name = "[" + name + "]"
+    base = (getattr(inst, "web_base_path", "") or "").strip("/")
+    if (base and remote_password_set()
+            and getattr(inst, "web_dest_port", 0) == port):
+        return "https://{}/{}/".format(name, base)
     return "http://{}:{}/".format(name, port)
 
 

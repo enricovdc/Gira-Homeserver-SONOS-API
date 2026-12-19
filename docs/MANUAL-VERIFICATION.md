@@ -180,8 +180,9 @@ Trigger the corresponding KNX address (or simulate the input in Experte):
 - [ ] With E1 = `sonos`, open `https://<HS>/` → under *Configurations*
       the tile *Manage Sonos Favorites* appears (debug page: *HS start
       page tile* = `port 18080`).
-- [ ] Click it → `http://<HS>:18080/playlist.html` redirects to the
-      Admin UI on its own port.
+- [ ] Click it → `http://<HS>:18080/playlist.html` redirects to
+      `https://<HS>/sonos/` (login page) when a remote-access password
+      is set; without a password to the Admin UI on its own port.
 
 ## Discovery, sounds and persistence
 

@@ -24,17 +24,19 @@ Admin does both:
 
 - it answers that HEAD with `501` and `Server: SonosAdmin/…` — before
   the password check, the answer carries no data;
-- it listens on port **18080** and redirects any request there to its
-  own page `http://<HS>:<admin port>/` (LAN, no password). If the
-  Admin itself runs on 18080 it serves `/playlist.html` as a redirect
-  to `/`.
+- it listens on port **18080** and redirects any request there to
+  `https://<HS>/sonos/` (the HS forwarding, with login) when that is
+  usable — base path set, remote-access password set, and the Admin
+  listening on the port the HS forwards to. Otherwise it redirects to
+  the LAN page `http://<HS>:<admin port>/` (no password). If the Admin
+  itself runs on 18080 it serves `/playlist.html` as a redirect to `/`.
 
 Requirements: E1 base path = `sonos` (the start page only probes
 `/sonos/`) and port 18080 free on the HS. The debug page shows the
 state under *HS start page tile* ("port 18080", "port 18080 busy").
 The tile's title and text come from the HS and can't be changed. The
-link is plain `http://` on port 18080, so it works on the LAN, not
-from the internet.
+tile's own link is plain `http://` on port 18080, so the first hop
+only works on the LAN, not from the internet.
 
 There is nothing to edit on the HomeServer; the other options below
 are only needed for a visualisation or other pages.

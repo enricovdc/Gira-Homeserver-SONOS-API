@@ -3394,7 +3394,23 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
             self.assertEqual(get("172.16.21.10:18080"),
                              (302, "http://172.16.21.10:8080/"))
             self.assertEqual(get("evil.example.com:18080")[0], 421)
+            # HS forwarding usable: base path, password, ports match.
+            _Inst.web_base_path = "sonos"
+            _Inst.web_dest_port = 8080
+            adm.set_remote_password("geheim123")
+            self.assertEqual(get("172.16.21.10:18080"),
+                             (302, "https://172.16.21.10/sonos/"))
+            # Forwarding points elsewhere (PORT MISMATCH): LAN page.
+            _Inst.web_dest_port = 8081
+            self.assertEqual(get("172.16.21.10:18080"),
+                             (302, "http://172.16.21.10:8080/"))
+            # No password: the forwarded page would only say "locked".
+            _Inst.web_dest_port = 8080
+            adm.set_remote_password("")
+            self.assertEqual(get("172.16.21.10:18080"),
+                             (302, "http://172.16.21.10:8080/"))
         finally:
+            adm.set_remote_password("")
             server.shutdown()
             server.server_close()
             adm._admin_instance_ref["instance"] = prev
