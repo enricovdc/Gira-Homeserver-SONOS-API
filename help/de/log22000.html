@@ -110,7 +110,7 @@
     <tr><td class="io-nr output center">A24</td><td class="io-name">IsCoordinator</td><td class="io-init center">1</td><td class="o-sbc center">ja</td><td class="io-descr">1 wenn dieser Player Gruppen-Koordinator (oder alleinstehend) ist, 0 wenn Slave. Wird aus der CurrentTrackURI ermittelt — Slaves haben x-rincon:&lt;master-uuid&gt;.</td></tr>
     <tr><td class="io-nr output center">A25</td><td class="io-name">ActiveStation</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">Index des zuletzt gestarteten Presets. 0 = noch keines. 1..10 = ein Per-Player-Slot dieses Players; 11+ = der Offset-Index eines globalen Presets. Stabil unabhaengig von Index / Name / PresetNextPrev.</td></tr>
     <tr><td class="io-nr output center">A26</td><td class="io-name">ActiveStationName</td><td class="io-init string center"></td><td class="o-sbc center">ja</td><td class="io-descr">Name des zuletzt gestarteten Presets. Beim Ausloesen (StartRadio / StartRadioName / PresetNextPrev) wird sofort "Loading: &lt;Name&gt;" geschrieben, damit die Visualisierung direkt reagiert — auch wenn der SOAP-Versand (besonders bei Gruppen-Join und Queue-Wiedergabe) ein paar Sekunden dauert. Das "Loading: "-Praefix wird beim erfolgreichen Quellenwechsel entfernt. Bei Fehler bleibt es stehen bis das naechste Preset startet; LastError nennt die Ursache.</td></tr>
-    <tr><td class="io-nr output center">A27</td><td class="io-name">LastError</td><td class="io-init string center"></td><td class="o-sbc center">ja</td><td class="io-descr">Letzter Fehlercode. Wird automatisch geleert (leerer String), sobald der Player 30 s wieder erreichbar ist.</td></tr>
+    <tr><td class="io-nr output center">A27</td><td class="io-name">LastError</td><td class="io-init string center"></td><td class="o-sbc center">ja</td><td class="io-descr">Letzter Fehlercode. Wird automatisch geleert (leerer String), sobald der Player 30 s wieder erreichbar ist. Gruppen-Presets melden GROUP_PARTIAL: &lt;Raeume + Grund&gt;, wenn einzelne Mitglieder nicht beitreten konnten, und GROUP_MASTER_UNREACHABLE: &lt;Raum&gt;, wenn der Master nicht erreichbar ist (dann wird nichts geaendert). Ist dieser Player Gruppenmitglied, gehen Play / Pause / Stop / Next / Prev / Shuffle / Repeat an den Gruppen-Koordinator, wie in der Sonos-App.</td></tr>
     <tr><td class="io-nr output center">A28</td><td class="io-name">Subscribed</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">1 wenn beide UPnP Abonnements aktiv sind.</td></tr>
   </table>
 </div>
@@ -119,7 +119,7 @@
   <h2 class="t-line"><a id="auto_index_anchor_4_"></a><span class="t-chapter">4.</span><span class="t-text">Sonstiges</span></h2>
   <table class="table-logic-info">
     <tr><td>LBS</td><td>22000</td></tr>
-    <tr><td>Version</td><td>1.1.2</td></tr>
+    <tr><td>Version</td><td>1.1.3</td></tr>
     <tr><td>Firmware</td><td>HSL3, HS 4.13 oder neuer</td></tr>
     <tr><td>Externe Bibliotheken</td><td>requests (gebuendelt)</td></tr>
     <tr><td>Netzwerk</td><td>TCP 8081 eingehend fuer NOTIFY, TCP 1400 ausgehend zum Player</td></tr>

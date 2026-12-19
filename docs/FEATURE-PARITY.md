@@ -64,7 +64,7 @@ stores.
 | Is coordinator | `IsCoordinator` (A24) | 1 when this player is the group coordinator or standalone, 0 when slave. Derived from `CurrentTrackURI` starting with `x-rincon:` |
 | Active preset index | `ActiveStation` (A25) | 0 = none. 1..10 = the per-player slot last started; 11+ = the global preset's offset index. Stable across name / index / `PresetNextPrev` triggers. |
 | Active preset name | `ActiveStationName` (A26) | Preset's display name (per-player or global, whichever matched). Prefixed with `Loading: ` the moment a preset trigger fires — visible during the SOAP dispatch (matters for group-join and queue playback that take a few seconds). Prefix clears on success. |
-| Last error code | `LastError` (A27) | UPnP code, `UNREACHABLE`, `HTTP_<n>`, `PRESET_NOT_FOUND`, `NO_PRESETS`, `GROUP_NOT_FOUND`, `GROUP_PARTIAL`, `SET_PLAY_MODE_FAILED`, `EXCEPTION: …` |
+| Last error code | `LastError` (A27) | UPnP code, `UNREACHABLE`, `HTTP_<n>`, `PRESET_NOT_FOUND`, `NO_PRESETS`, `GROUP_NOT_FOUND`, `GROUP_PARTIAL`, `GROUP_MASTER_UNREACHABLE`, `SET_PLAY_MODE_FAILED`, `EXCEPTION: …` |
 | UPnP subscription health | `Subscribed` (A28) | 1 = both AVTransport + RenderingControl subscriptions alive |
 
 ## Player configuration (LBS 22000 tunable inputs)
@@ -166,7 +166,7 @@ overrides via the same `get_player_tunables(spec)` lookup.
 | Define group presets | Admin web UI "Group presets" section | Master + members; master auto-stripped from members list |
 | Form a group | LBS 22000 input `GroupPreset` / `GroupPresetName` | Resolves the master to a RINCON UUID, then issues `SetAVTransportURI(x-rincon:<master-uuid>)` on each member |
 | Break out of a group | LBS 22000 input `Ungroup` | `BecomeCoordinatorOfStandaloneGroup` on this player only; other members keep playing on the master |
-| Partial-failure reporting | `_action_group_form` | `GROUP_PARTIAL: <n> members not joined` on `LastError` when some members were unresolvable or rejected the SOAP |
+| Partial-failure reporting | `_action_group_form` | `GROUP_PARTIAL: <names + reason>` on `LastError` when some members were unresolvable, unreachable, answered with another UDN or rejected the SOAP; `GROUP_MASTER_UNREACHABLE: <name>` when the master can't be verified (nothing is sent) |
 | Cross-LBS group lookup | `get_group` module-level helper in the Admin | Returns `{id, name, master, members}` by index or name |
 
 ## Discovery (LBS 22001)

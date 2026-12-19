@@ -621,17 +621,45 @@ class LogicModule:
             if want("SetTrueplay", on, self._last_trueplay):
                 send("SetTrueplay", on, self._action_set_trueplay)
 
+    # Input -> (state attribute, output, output type), to re-send the
+    # confirmed value after a command was refused.
+    _STATE_OF = {
+        "SetBass":           ("_last_bass", "Bass", float),
+        "SetTreble":         ("_last_treble", "Treble", float),
+        "SetLoudness":       ("_last_loudness", "Loudness", int),
+        "SetNightMode":      ("_last_night", "NightMode", int),
+        "SetDialogMode":     ("_last_dialog", "DialogMode", int),
+        "SetCrossfade":      ("_last_crossfade", "Crossfade", int),
+        "SetLED":            ("_last_led", "LED", int),
+        "SetGroupVolume":    ("_last_group_volume", "GroupVolume", float),
+        "SetSurroundEnable": ("_last_surround_enable", "SurroundEnable", int),
+        "SetSurroundLevel":  ("_last_surround_level", "SurroundLevel", float),
+        "SetSubEnable":      ("_last_sub_enable", "SubEnable", int),
+        "SetSubGain":        ("_last_sub_gain", "SubGain", float),
+        "SetTrueplay":       ("_last_trueplay", "Trueplay", int),
+    }
+
     def _command_done(self, key, val):
         # A newer value for the same input may already be queued; only
         # clear the marker when this command was the latest one.
-        if self._pending.get(key) == val:
-            del self._pending[key]
+        if self._pending.get(key) != val:
+            return
+        del self._pending[key]
+        attr, out, typ = self._STATE_OF.get(key, (None, None, None))
+        last = getattr(self, attr, None) if attr else None
+        if last is not None and last != val:
+            # Refused (unsupported, offline): the group address still
+            # shows the requested value; put the real one back.
+            self.fw.set_output(out, typ(last))
 
     def _poll_mark(self, key, marker, val):
-        """Apply a polled value unless a command for that input is still
-        queued or running: the poll may have read the speaker just
-        before the command landed and would flip the output back."""
-        if key in self._pending:
+        """Apply a polled value or a command result, unless a different
+        value for that input is still on its way: a poll may have read
+        the speaker just before the command landed, and an older
+        command's result (0 -> 5 -> 0: the 5 lands first) published to
+        a group address shared with the input would come back as a new
+        request and loop forever."""
+        if key in self._pending and self._pending[key] != val:
             return
         marker(val)
 
@@ -655,7 +683,7 @@ class LogicModule:
         for name in list(vars(self)):
             if name.startswith("_last_") and name != "_last_verified_host":
                 setattr(self, name, -1 if name == "_last_sleep_remaining" else None)
-        self._online = False
+        self._mark_online(False)
         self.fw.set_timer("Tick", 1)
 
     # ----- Config / input reading ------------------------------------------
@@ -765,21 +793,21 @@ class LogicModule:
     def _action_set_bass(self, val):
         ok, _b, err = self._soap("RenderingControl", "SetBass", ENV_SET_BASS.format(val=val))
         if ok:
-            self.fw.run_in_context(self._mark_bass, (val,))
+            self.fw.run_in_context(self._poll_mark, ("SetBass", self._mark_bass, val))
         else:
             self.fw.run_in_context(self._write_error, (err or "SET_BASS_FAILED",))
 
     def _action_set_treble(self, val):
         ok, _b, err = self._soap("RenderingControl", "SetTreble", ENV_SET_TREBLE.format(val=val))
         if ok:
-            self.fw.run_in_context(self._mark_treble, (val,))
+            self.fw.run_in_context(self._poll_mark, ("SetTreble", self._mark_treble, val))
         else:
             self.fw.run_in_context(self._write_error, (err or "SET_TREBLE_FAILED",))
 
     def _action_set_loudness(self, on):
         ok, _b, err = self._soap("RenderingControl", "SetLoudness", ENV_SET_LOUDNESS.format(val=on))
         if ok:
-            self.fw.run_in_context(self._mark_loudness, (on,))
+            self.fw.run_in_context(self._poll_mark, ("SetLoudness", self._mark_loudness, on))
         else:
             self.fw.run_in_context(self._write_error, (err or "SET_LOUDNESS_FAILED",))
 
@@ -811,13 +839,15 @@ class LogicModule:
             "SubGain":        self._mark_sub_gain,
         }.get(eq_type)
         if marker is not None:
-            self.fw.run_in_context(marker, (val,))
+            key = {"NightMode": "SetNightMode", "DialogLevel": "SetDialogMode"}.get(
+                eq_type, "Set" + eq_type)
+            self.fw.run_in_context(self._poll_mark, (key, marker, val))
 
     def _action_set_crossfade(self, on):
         ok, _b, err = self._soap("AVTransport", "SetCrossfadeMode",
                                  ENV_SET_CROSSFADE.format(val=on))
         if ok:
-            self.fw.run_in_context(self._mark_crossfade, (on,))
+            self.fw.run_in_context(self._poll_mark, ("SetCrossfade", self._mark_crossfade, on))
         else:
             self.fw.run_in_context(self._write_error, (err or "SET_CROSSFADE_FAILED",))
 
@@ -849,7 +879,7 @@ class LogicModule:
         env = ENV_SET_LED.format(val="On" if on else "Off")
         ok, _b, err = self._soap("DeviceProperties", "SetLEDState", env)
         if ok:
-            self.fw.run_in_context(self._mark_led, (1 if on else 0,))
+            self.fw.run_in_context(self._poll_mark, ("SetLED", self._mark_led, 1 if on else 0))
         else:
             self.fw.run_in_context(self._write_error, (err or "SET_LED_FAILED",))
 
@@ -863,11 +893,14 @@ class LogicModule:
         # SetGroupVolume scales every room by the ratios of the last
         # snapshot; take a fresh one so room volumes changed in the
         # Sonos app since then are respected.
-        self._soap("GroupRenderingControl", "SnapshotGroupVolume",
-                   ENV_SNAPSHOT_GROUP_VOLUME)
+        # Not at group volume 0: that snapshot would record equal
+        # ratios and the rooms would come back at the same level.
+        if self._last_group_volume != 0:
+            self._soap("GroupRenderingControl", "SnapshotGroupVolume",
+                       ENV_SNAPSHOT_GROUP_VOLUME)
         ok, _b, err = self._soap("GroupRenderingControl", "SetGroupVolume", env)
         if ok:
-            self.fw.run_in_context(self._mark_group_volume, (int(val),))
+            self.fw.run_in_context(self._poll_mark, ("SetGroupVolume", self._mark_group_volume, int(val)))
         elif err and err == "701":
             # 701 = "Transition not available" — Sonos returns this
             # when called on a non-coordinator.
@@ -879,7 +912,7 @@ class LogicModule:
         env = ENV_SET_ROOM_CAL.format(val=int(on))
         ok, _b, err = self._soap("RenderingControl", "SetRoomCalibrationStatus", env)
         if ok:
-            self.fw.run_in_context(self._mark_trueplay, (1 if on else 0,))
+            self.fw.run_in_context(self._poll_mark, ("SetTrueplay", self._mark_trueplay, 1 if on else 0))
         else:
             self.fw.run_in_context(self._write_error, (err or "TRUEPLAY_UNAVAILABLE",))
 
@@ -1019,8 +1052,12 @@ class LogicModule:
         # block doesn't flood LastError every Tick.
         # GetGroupVolume reports the volume of the last snapshot, not
         # the current room volumes: refresh it first.
-        snap_ok, _b, _err = self._soap("GroupRenderingControl", "SnapshotGroupVolume",
-                                       ENV_SNAPSHOT_GROUP_VOLUME)
+        # Skipped while a SetGroupVolume is pending (it takes its own)
+        # and at volume 0 (would flatten the room balance).
+        snap_ok = True
+        if "SetGroupVolume" not in self._pending and self._last_group_volume != 0:
+            snap_ok, _b, _err = self._soap("GroupRenderingControl", "SnapshotGroupVolume",
+                                           ENV_SNAPSHOT_GROUP_VOLUME)
         ok, body, _err = self._soap("GroupRenderingControl",
                                     "GetGroupVolume", ENV_GET_GROUP_VOLUME)
         ok = ok and snap_ok

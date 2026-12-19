@@ -125,7 +125,7 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
   project-wide *Player Defaults* plus optional per-player *Advanced
   overrides* on each player card. One place to tune, no input wires
   to maintain.
-- **148 unit tests** with a stubbed `Hsl3Framework`, runnable in CI.
+- **257 unit tests** with a stubbed `Hsl3Framework`, runnable in CI.
 
 ## Repository layout
 
@@ -147,7 +147,7 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
 ├── scripts/
 │   └── build_hslz.py            packager → dist/*.hslz
 ├── tests/
-│   └── test_logic_modules.py    148 unit tests with a stubbed framework
+│   └── test_logic_modules.py    257 unit tests with a stubbed framework
 └── dist/
     ├── 22000_sonos_player.hslz  deployable archive (committed)
     ├── 22001_sonos_admin.hslz
@@ -196,7 +196,7 @@ on a machine that has the SDK.
 python3 tests/test_logic_modules.py
 ```
 
-227 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
+257 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
 URI normalisation, play-mode composition, transport-actions parsing,
 iso-8859-15 encoding), the
 `LogicModule` IO contract (string outputs are bytes, numeric outputs

@@ -608,6 +608,54 @@ class TestSonosPlayerLogicModule(unittest.TestCase):
         lm._mark_volume(0)
         self.assertIsNone(lm._want_volume)
 
+    def test_shared_group_address_quick_slider_does_not_loop(self):
+        """Volume output and SetVolume input on one group address,
+        slider 0 -> 5 -> 0: the 5 landing first must not be published
+        (it would echo back as a new request and loop 5/0 forever)."""
+        fw, lm = self._lm()
+        lm._host = "10.0.0.1"
+        lm._last_volume = 0
+        queue, echoes, soap = [], [], []
+        lm._run_control_threaded = lambda fn, key=None: queue.append(fn)
+        lm._soap = lambda svc, act, env: (soap.append(env) or (True, "", ""))
+        orig = fw.set_output
+
+        def bus(k, v):
+            orig(k, v)
+            if k == "Volume":
+                echoes.append(int(v))
+        fw.set_output = bus
+        lm.on_calc(make_player_inputs(SetVolume=StubSlot(5, changed=True)))
+        lm.on_calc(make_player_inputs(SetVolume=StubSlot(0, changed=True)))
+        for _ in range(20):
+            if not queue and not echoes:
+                break
+            if queue:
+                queue.pop(0)()
+            while echoes:
+                lm.on_calc(make_player_inputs(SetVolume=StubSlot(echoes.pop(0), changed=True)))
+        self.assertEqual(len(soap), 2)
+        self.assertEqual(fw.outputs["Volume"], 0.0)
+        self.assertIsNone(lm._want_volume)
+
+    def test_failed_command_releases_wanted_value(self):
+        """Shuffle on a radio stream is refused by Sonos: the marker must
+        not stay and suppress later presses, and the output shows the
+        real state again."""
+        fw, lm = self._lm()
+        lm._host = "10.0.0.1"
+        lm._apply_status_poll(True, "PLAYING", 20, False, "", "")
+        queue = []
+        lm._run_control_threaded = lambda fn, key=None: queue.append(fn)
+        lm._soap = lambda *a: (False, "", "712")
+        lm.on_calc(make_player_inputs(SetShuffle=StubSlot(1, changed=True)))
+        fw.outputs["ShuffleState"] = 1          # the bus now shows the request
+        queue.pop(0)()
+        self.assertIsNone(lm._want_shuffle)
+        self.assertEqual(fw.outputs["ShuffleState"], 0)
+        lm.on_calc(make_player_inputs(SetShuffle=StubSlot(1, changed=True)))
+        self.assertEqual(len(queue), 1)         # a new press is sent again
+
     def test_mute_toggle_back_while_pending_is_sent(self):
         fw, lm = self._lm()
         lm._host = "10.0.0.1"
@@ -835,13 +883,18 @@ class TestSonosPlayerLogicModule(unittest.TestCase):
 
     def test_mark_play_mode_writes_shuffle_repeat(self):
         """SBC-aware: each flag only emits when it changes from the
-        last published value. Init is (False, False) so the False
-        side of the first call shouldn't reach the output map at all."""
+        last published value."""
         fw = StubFramework()
         lm = self.mod.LogicModule(fw)
+        writes = []
+        orig = fw.set_output
+        fw.set_output = lambda k, v: (writes.append(k), orig(k, v))
         lm._mark_play_mode(True, False)
         self.assertEqual(fw.outputs["ShuffleState"], 1)
-        self.assertNotIn("RepeatState", fw.outputs)  # unchanged from init
+        self.assertEqual(fw.outputs["RepeatState"], 0)
+        writes.clear()
+        lm._mark_play_mode(True, False)
+        self.assertEqual(writes, [])
         lm._mark_play_mode(False, True)
         self.assertEqual(fw.outputs["ShuffleState"], 0)
         self.assertEqual(fw.outputs["RepeatState"], 1)
@@ -1398,6 +1451,169 @@ class TestSonosAdmin(unittest.TestCase):
         with self.mod._registry_lock:
             self.mod._groups.clear()
 
+    def test_ssdp_uuid_ignores_embedded_device_suffix(self):
+        u = self.mod._speaker_uuid
+        self.assertEqual(u("uuid:RINCON_000E58AABBCC01400_MR::urn:schemas-upnp-org:service:AVTransport:1"),
+                         "RINCON_000E58AABBCC01400")
+        self.assertEqual(u("uuid:RINCON_000E58AABBCC01400_MS::urn:x"), "RINCON_000E58AABBCC01400")
+        self.assertEqual(u("uuid:RINCON_000E58AABBCC01400::urn:x"), "RINCON_000E58AABBCC01400")
+        self.assertEqual(u(""), "")
+
+    def test_scan_collects_all_replies_then_uses_description_udn(self):
+        """Replies for embedded devices (_MR) must not create a second
+        player, and descriptions are fetched after the receive loop."""
+        replies = [
+            (b"HTTP/1.1 200 OK\r\nSERVER: Linux UPnP/1.0 Sonos/70\r\n"
+             b"USN: uuid:RINCON_000E58AABBCC01400_MR::urn:x\r\n"
+             b"LOCATION: http://10.0.0.5:1400/xml/device_description.xml\r\n\r\n", ("10.0.0.5", 1900)),
+            (b"HTTP/1.1 200 OK\r\nSERVER: Linux UPnP/1.0 Sonos/70\r\n"
+             b"USN: uuid:RINCON_000E58AABBCC01400::urn:x\r\n"
+             b"LOCATION: http://10.0.0.5:1400/xml/device_description.xml\r\n\r\n", ("10.0.0.5", 1900)),
+        ]
+
+        class _Sock:
+            def __init__(s, *a): pass
+            def setsockopt(s, *a): pass
+            def settimeout(s, *a): pass
+            def sendto(s, *a): pass
+            def close(s): pass
+            def recvfrom(s, n):
+                if replies:
+                    return replies.pop(0)
+                raise self.mod.socket.timeout()
+        orig_sock, orig_info = self.mod.socket.socket, self.mod._fetch_device_info
+        self.mod.socket.socket = _Sock
+        self.mod._fetch_device_info = lambda loc: {
+            "model": "One", "zoneName": "Kitchen & Co", "uuid": "RINCON_000E58AABBCC01400"}
+        try:
+            out = self.mod._ssdp_scan(timeout_sec=0.3)
+        finally:
+            self.mod.socket.socket, self.mod._fetch_device_info = orig_sock, orig_info
+        self.assertEqual(out, [{"ip": "10.0.0.5", "uuid": "RINCON_000E58AABBCC01400",
+                                "model": "One", "zoneName": "Kitchen & Co"}])
+
+    def test_hidden_devices_not_added_and_flagged(self):
+        self._players_abc()
+        hits = [{"ip": "10.0.1.150", "uuid": "RINCON_SUB", "zoneName": "Woonkamer", "model": "Sub"},
+                {"ip": "10.0.1.98", "uuid": "RINCON_B", "zoneName": "", "model": ""}]
+        orig = (self.mod._ssdp_scan, self.mod._read_arp_table,
+                self.mod._resolve_mac_for_ip, self.mod._fetch_hidden_uuids)
+        self.mod._ssdp_scan = lambda timeout_sec=4: hits
+        self.mod._read_arp_table = lambda: {}
+        self.mod._resolve_mac_for_ip = lambda ip: ""
+        self.mod._fetch_hidden_uuids = lambda ip, timeout=3: {"RINCON_SUB", "RINCON_B"}
+        try:
+            self.mod.scan_and_merge(timeout_sec=0)
+            self.assertNotIn("RINCON_SUB", self.mod._players)
+            self.assertTrue(self.mod._players["b"].get("hidden"))
+            self.mod._fetch_hidden_uuids = lambda ip, timeout=3: set()
+            self.mod.scan_and_merge(timeout_sec=0)
+            self.assertNotIn("hidden", self.mod._players["b"])
+        finally:
+            (self.mod._ssdp_scan, self.mod._read_arp_table,
+             self.mod._resolve_mac_for_ip, self.mod._fetch_hidden_uuids) = orig
+            with self.mod._registry_lock:
+                self.mod._players.clear()
+
+    def test_hidden_uuids_parsed_from_topology(self):
+        state = ('<ZoneGroupState><ZoneGroups><ZoneGroup Coordinator="RINCON_A">'
+                 '<ZoneGroupMember UUID="RINCON_A" ZoneName="TV"><Satellite UUID="RINCON_SUB" '
+                 'Invisible="1"/></ZoneGroupMember><ZoneGroupMember UUID="RINCON_R" Invisible="1"/>'
+                 '<ZoneGroupMember UUID="RINCON_BOOST" IsZoneBridge="1"/></ZoneGroup></ZoneGroups>'
+                 '</ZoneGroupState>')
+        esc = state.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+        class _Resp:
+            status_code = 200
+            text = "<s:Envelope><ZoneGroupState>" + esc + "</ZoneGroupState></s:Envelope>"
+        orig = self.mod.requests.post
+        self.mod.requests.post = lambda *a, **k: _Resp()
+        try:
+            self.assertEqual(self.mod._fetch_hidden_uuids("10.0.0.1"),
+                             {"RINCON_SUB", "RINCON_R", "RINCON_BOOST"})
+        finally:
+            self.mod.requests.post = orig
+
+    def test_player_preset_rename_keeps_metadata(self):
+        lm = self._players_abc()
+        lm.api_set_player_preset("a", 2, {"name": "Spot", "uri": "x-sonos-spotify:abc",
+                                          "metadata": "<DIDL/>", "type": "spotify"})
+        lm.api_set_player_preset("a", 2, {"name": "Spotify mix", "uri": "x-sonos-spotify:abc"})
+        ps = [p for p in self.mod._players["a"]["presets"] if p["slot"] == 2][0]
+        self.assertEqual((ps["name"], ps["metadata"], ps["type"]),
+                         ("Spotify mix", "<DIDL/>", "spotify"))
+        lm.api_set_player_preset("a", 2, {"name": "Other", "uri": "http://radio"})
+        ps = [p for p in self.mod._players["a"]["presets"] if p["slot"] == 2][0]
+        self.assertEqual(ps["metadata"], "")
+
+    def test_sound_upload_type_comes_from_content(self):
+        import base64
+        lm = self._players_abc()
+        html = base64.b64encode(b"<script>alert(1)</script>").decode()
+        with self.assertRaises(ValueError):
+            lm.api_add_sound({"name": "x", "mime": "audio/mpeg", "data_b64": html})
+        mp3 = base64.b64encode(b"ID3\x04\x00" + b"\x00" * 64).decode()
+        r = lm.api_add_sound({"name": "bel", "filename": "bel<1>.mp3",
+                              "mime": "text/html\r\nX-Evil: 1", "data_b64": mp3})
+        sid = r["sound"]["id"]
+        try:
+            self.assertEqual(self.mod._sounds[sid]["mime"], "audio/mpeg")
+            self.assertNotIn("<", self.mod._sounds[sid]["filename"])
+        finally:
+            lm.api_remove_sound(sid)
+
+    def test_last_error_only_cleared_by_its_source(self):
+        fw = StubFramework()
+        lm = self.mod.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._write_error("PERSIST_CORRUPT")
+        lm._post_discovery([])
+        self.assertEqual(fw.outputs["LastError"], b"PERSIST_CORRUPT")
+        lm._write_error("DISCOVERY: boom")
+        lm._post_discovery([])
+        self.assertEqual(fw.outputs["LastError"], b"")
+
+    def test_browse_pages_until_total(self):
+        calls = []
+
+        def page(host, oid, start, count, timeout):
+            calls.append((start, count))
+            n = min(count, 250 - start)
+            return [{"title": str(start + i)} for i in range(n)], 250
+        orig = self.mod._browse_page
+        self.mod._browse_page = page
+        try:
+            items = self.mod.browse_content("10.0.0.1", "FV:2", count=500)
+        finally:
+            self.mod._browse_page = orig
+        self.assertEqual(len(items), 250)
+        self.assertEqual(calls, [(0, 100), (100, 100), (200, 100)])
+        self.mod._browse_page = lambda *a: None
+        try:
+            self.assertEqual(self.mod.browse_content("10.0.0.1"), [])
+            with self.assertRaises(ValueError):
+                self.mod.browse_content("10.0.0.1", raise_errors=True)
+        finally:
+            self.mod._browse_page = orig
+
+    def test_numeric_entities_decoded(self):
+        self.assertEqual(self.mod._unescape_xml("Rock &#39;n&#x2019; roll &amp;#39;"),
+                         "Rock 'n\u2019 roll &#39;")
+
+    def test_cloud_authorized_respects_expiry(self):
+        with self.mod._registry_lock:
+            saved = dict(self.mod._cloud)
+            self.mod._cloud.update(accessToken="t", expiresAt=time.time() - 10)
+        try:
+            self.assertFalse(self.mod._cloud_authorized())
+            with self.mod._registry_lock:
+                self.mod._cloud["expiresAt"] = time.time() + 100
+            self.assertTrue(self.mod._cloud_authorized())
+        finally:
+            with self.mod._registry_lock:
+                self.mod._cloud.clear()
+                self.mod._cloud.update(saved)
+
     def test_player_record_lookup_by_registry_id(self):
         self._players_abc()
         self.assertEqual(self.mod.get_player_record("b")["uuid"], "RINCON_B")
@@ -1932,7 +2148,8 @@ class TestSonosAdmin(unittest.TestCase):
             for k in [k for k, r in self.mod._sounds.items()
                       if r.get("source") != "builtin"]:
                 del self.mod._sounds[k]
-        chunk = base64.b64encode(b"x" * self.mod.MAX_SOUND_BYTES).decode()
+        wav = b"RIFF\0\0\0\0WAVE"
+        chunk = base64.b64encode(wav + b"x" * (self.mod.MAX_SOUND_BYTES - len(wav))).decode()
         n = self.mod.MAX_SOUNDS_TOTAL_BYTES // self.mod.MAX_SOUND_BYTES
         for i in range(n):
             lm.api_add_sound({"name": "s%d" % i, "data_b64": chunk})
@@ -3000,6 +3217,37 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
             with adm._auth_lock:
                 adm._login_failures.clear()
 
+    def test_first_persist_after_load_writes_nothing(self):
+        """Loading and immediately saving (on_init, then the first
+        change-free _persist) must not rewrite the stores."""
+        adm = self.admin
+        with adm._registry_lock:
+            adm._sounds["snd_seed"] = {
+                "id": "snd_seed", "name": "S", "filename": "s.wav",
+                "mime": "audio/wav", "source": "uploaded", "size": 8,
+                "_data": b"RIFFxxxx",
+            }
+        try:
+            fw = StubFramework()
+            lm = adm.LogicModule(fw)
+            lm._persist()
+            self.assertIn("PersistedRegistry", fw.stores)
+
+            class _Slot:
+                def __init__(self, v): self.value = v
+            store = {k: _Slot(v) for k, v in fw.stores.items()}
+            fw2 = StubFramework()
+            lm2 = adm.LogicModule(fw2)
+            lm2._load_persisted(store)
+            lm2._seed_persist_cache()
+            writes = []
+            fw2.set_store = lambda k, v: writes.append(k)
+            lm2._persist()
+            self.assertEqual(writes, [])
+        finally:
+            with adm._registry_lock:
+                adm._sounds.pop("snd_seed", None)
+
     def test_lan_page_refuses_foreign_host_names(self):
         """DNS-rebinding guard: a browser that reaches the HS through
         an attacker's domain sends that domain in Host."""
@@ -3031,6 +3279,49 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
         finally:
             with adm._registry_lock:
                 adm._web_access["hosts"] = ""
+            stop()
+
+    def test_sound_serving_supports_head_and_ranges(self):
+        import http.client
+        adm = self.admin
+        data = b"RIFF" + bytes(range(256)) * 4 + b"WAVEtail"
+        with adm._registry_lock:
+            adm._sounds["snd_rng"] = {
+                "id": "snd_rng", "name": "R", "filename": "r.wav",
+                "mime": "audio/wav", "source": "uploaded",
+                "size": len(data), "_data": data,
+            }
+        lm, _req, stop = self._remote_server()
+        lm.is_forwarded = lambda *_a: False
+        port = lm.listener_port or lm.server.server_address[1]
+
+        def get(method, rng=None):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            h = {"Range": rng} if rng else {}
+            c.request(method, "/sounds/snd_rng/r.wav", headers=h)
+            r = c.getresponse()
+            body = r.read()
+            c.close()
+            return r.status, dict((k.lower(), v) for k, v in r.getheaders()), body
+        try:
+            st, h, body = get("GET")
+            self.assertEqual((st, body), (200, data))
+            self.assertEqual(h["accept-ranges"], "bytes")
+            self.assertEqual(h["x-content-type-options"], "nosniff")
+            st, h, body = get("HEAD")
+            self.assertEqual((st, body), (200, b""))
+            self.assertEqual(h["content-length"], str(len(data)))
+            st, h, body = get("GET", "bytes=4-9")
+            self.assertEqual((st, body), (206, data[4:10]))
+            self.assertEqual(h["content-range"], "bytes 4-9/{}".format(len(data)))
+            st, _h, body = get("GET", "bytes=-8")
+            self.assertEqual((st, body), (206, b"WAVEtail"))
+            st, h, _b = get("GET", "bytes={}-".format(len(data) + 5))
+            self.assertEqual(st, 416)
+            self.assertEqual(h["content-range"], "bytes */{}".format(len(data)))
+        finally:
+            with adm._registry_lock:
+                adm._sounds.pop("snd_rng", None)
             stop()
 
     def test_oauth_callback_requires_issued_state(self):
@@ -3126,6 +3417,34 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
             with adm._registry_lock:
                 adm._players.clear()
                 adm._player_defaults["marqueeMaxLength"] = 0
+
+    def test_cloud_block_inputs_win_over_stored_values(self):
+        adm = self.admin
+
+        class _Slot:
+            def __init__(self, v): self.value = v
+        saved = json.dumps({"v": 1, "cloud": {"clientId": "stored-id",
+                                              "clientSecret": "stored-secret",
+                                              "redirectBase": "https://old"}})
+        inputs = {k: _Slot(v) for k, v in {
+            "HttpPort": 0, "AutoDiscoverInterval": 300, "DiscoveryTimeout": 1,
+            "CloudClientId": b"input-id", "CloudClientSecret": b"",
+            "OAuthRedirectBase": b"", "TriggerDiscovery": 0,
+            "WebBasePath": b""}.items()}
+        fw = StubFramework()
+        lm = adm.LogicModule(fw)
+        lm._start_server = lambda port: None
+        try:
+            lm.on_init(inputs, {"PersistedRegistry": _Slot(saved.encode())})
+            with adm._registry_lock:
+                self.assertEqual(adm._cloud["clientId"], "input-id")
+                # Empty inputs keep what was set in the web UI.
+                self.assertEqual(adm._cloud["clientSecret"], "stored-secret")
+                self.assertEqual(adm._cloud["redirectBase"], "https://old")
+        finally:
+            with adm._registry_lock:
+                for k in ("clientId", "clientSecret", "redirectBase"):
+                    adm._cloud[k] = ""
 
     def test_corrupt_envelope_is_not_overwritten_or_replaced_by_legacy(self):
         adm = self.admin
@@ -3388,6 +3707,7 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
             # SetVolume / SetMute) succeeds silently.
             return (True, "", "")
         lm._soap = fake_soap
+        lm._clip_start_grace_s = 0
         # Don't actually sleep in the test poll loop.
         original_sleep = self.player.time.sleep
         self.player.time.sleep = lambda *_a, **_kw: None
@@ -3458,6 +3778,7 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
                     on_sound_play(lm)
                 return (True, "", "")
             lm._soap = fake_soap
+            lm._clip_start_grace_s = 0
             return lm, calls
 
         orig_sleep = self.player.time.sleep
@@ -3490,6 +3811,162 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
             self.assertIsNone(lm._sound_snapshot)
         finally:
             self.player.time.sleep = orig_sleep
+
+    def test_wait_until_stopped_ignores_stopped_before_clip_starts(self):
+        """STOPPED reported while the clip is still buffering must not
+        end the wait; STOPPED after the clip ran does."""
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm._host = "10.0.0.5"
+        seq = ["STOPPED", "STOPPED", "TRANSITIONING", "PLAYING", "STOPPED", "PLAYING"]
+        seen = []
+        def soap(service, action, envelope, host=None):
+            st = seq[len(seen)]
+            seen.append(st)
+            return (True, "<CurrentTransportState>%s</CurrentTransportState>" % st, "")
+        lm._soap = soap
+        orig = self.player.time.sleep
+        self.player.time.sleep = lambda *_a, **_k: None
+        try:
+            lm._wait_until_stopped(timeout_s=30)
+        finally:
+            self.player.time.sleep = orig
+        self.assertEqual(len(seen), 5)
+
+    def test_s1_restore_returns_to_queue_track(self):
+        """Queue playback restores the track number before the time
+        offset; a radio stream gets no TRACK_NR seek."""
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm._host = "10.0.0.5"
+        calls = []
+        lm._soap = lambda s, a, e, host=None: (calls.append((a, e)) or (True, "", ""))
+        lm._restore_transport({
+            "currentUri": "x-rincon-queue:RINCON_X#0", "currentUriMeta": "",
+            "relTime": "0:01:30", "track": 7, "state": "PLAYING",
+            "volume": None, "mute": None})
+        seeks = [e for (a, e) in calls if a == "Seek"]
+        self.assertEqual(len(seeks), 2)
+        self.assertIn("<Unit>TRACK_NR</Unit><Target>7</Target>", seeks[0])
+        self.assertIn("<Unit>REL_TIME</Unit><Target>0:01:30</Target>", seeks[1])
+        calls.clear()
+        lm._restore_transport({
+            "currentUri": "x-sonosapi-stream:s1", "currentUriMeta": "",
+            "relTime": "0:00:00", "track": 1, "state": "PLAYING",
+            "volume": None, "mute": None})
+        self.assertNotIn("Seek", [a for (a, _e) in calls])
+
+    def test_play_sound_unreachable_does_not_run_s1_fallback(self):
+        for mod_name, mod in list(sys.modules.items()):
+            if mod is not None and "sonos_admin" in mod_name and hasattr(mod, "_sounds"):
+                with mod._registry_lock:
+                    mod._sounds.clear()
+                    mod._sounds["snd_1"] = {
+                        "id": "snd_1", "name": "Doorbell", "filename": "doorbell.wav",
+                        "mime": "audio/wav", "source": "uploaded", "size": 4,
+                        "_data": b"RIFF",
+                    }
+                ref = getattr(mod, "_admin_instance_ref", None)
+                if ref is not None:
+                    class _FakeAdmin:
+                        listener_port = 8080
+                    ref["instance"] = _FakeAdmin()
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._host = "10.0.0.5"
+        calls = []
+        lm._soap = lambda s, a, e, host=None: (calls.append(a) or (False, "", "UNREACHABLE"))
+        lm._action_play_sound(1)
+        self.assertEqual(calls, ["LoadAudioClip"])
+        self.assertIn(b"UNREACHABLE", fw.outputs.get("LastError", b""))
+
+    def test_title_names_tv_and_line_in_sources(self):
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm._active_station_name = "Radio 538"
+        self.assertEqual(lm._resolve_title("", "", "x-sonos-htastream:RINCON_X:spdif"), "TV")
+        self.assertEqual(lm._resolve_title("", "", "x-rincon-stream:RINCON_X"), "Line-In")
+        self.assertEqual(lm._resolve_title("", "", "x-rincon:RINCON_Y"), "")
+        self.assertEqual(lm._resolve_title("", "", "x-rincon-mp3radio://a/b"), "Radio 538")
+        self.assertEqual(lm._resolve_title("Song", "", "x-sonos-htastream:X"), "Song")
+
+    def test_failed_position_poll_keeps_track_and_group(self):
+        """GetPositionInfo failing on an otherwise good poll must not
+        blank the title or make a group member look standalone."""
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._last_title = "Song"
+        lm._last_artist = "Band"
+        lm._last_group_master = "RINCON_AA"
+        lm._apply_status_poll(True, "PLAYING", 10, False, "", "", "", "",
+                              None, None, None, "")
+        self.assertEqual(lm._last_title, "Song")
+        self.assertEqual(lm._last_artist, "Band")
+        self.assertEqual(lm._last_group_master, "RINCON_AA")
+
+    def test_notify_with_old_sid_is_ignored(self):
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._sid_av = "uuid:NEW"
+        body = ("<e:propertyset xmlns:e=\"urn:schemas-upnp-org:event-1-0\"><e:property>"
+                "<LastChange>&lt;Event&gt;&lt;InstanceID val=&quot;0&quot;&gt;"
+                "&lt;TransportState val=&quot;PLAYING&quot;/&gt;"
+                "&lt;/InstanceID&gt;&lt;/Event&gt;</LastChange></e:property></e:propertyset>")
+        applied = []
+        lm._apply_notify_parsed = lambda parsed: applied.append(parsed)
+        lm._dispatch_notify("av", body, "uuid:OLD")
+        self.assertEqual(applied, [])
+        lm._dispatch_notify("av", body, "uuid:NEW")
+        self.assertEqual(len(applied), 1)
+        # No SID yet (SUBSCRIBE in flight): the initial event is taken.
+        lm._sid_av = ""
+        lm._dispatch_notify("av", body, "uuid:ANY")
+        self.assertEqual(len(applied), 2)
+
+    def test_local_ip_prefers_route_towards_speaker(self):
+        dests = []
+
+        class FakeSock:
+            def __init__(self, *_a):
+                self.dest = None
+            def connect(self, dest):
+                dests.append(dest)
+                if dest[0] == "8.8.8.8":
+                    raise OSError("no default route")
+                self.dest = dest
+            def getsockname(self):
+                return ("192.168.50.2", 0)
+            def close(self):
+                pass
+        orig = self.player.socket.socket
+        self.player.socket.socket = FakeSock
+        try:
+            self.assertEqual(self.player._get_local_lan_ip("192.168.50.20"), "192.168.50.2")
+            self.assertEqual(dests, [("192.168.50.20", 1400)])
+            dests.clear()
+            # Isolated LAN, no target known: falls back to loopback.
+            self.assertEqual(self.player._get_local_lan_ip(), "127.0.0.1")
+            self.assertEqual(dests, [("8.8.8.8", 80)])
+        finally:
+            self.player.socket.socket = orig
+
+    def test_tick_timer_rearmed_even_if_reload_fails(self):
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm._poll_interval_s = 30
+        def boom(**_kw):
+            raise RuntimeError("x")
+        lm._reload_tunables = boom
+        lm._run_detached = lambda fn: None
+        class _T:
+            changed = True
+        class _F:
+            changed = False
+        lm.on_timer({"Tick": _T(), "Marquee": _F()})
+        self.assertEqual(fw.timers["Tick"], 30)
 
     def test_action_play_sound_unknown_writes_error(self):
         """Unknown sound (empty library or out-of-range index) surfaces
@@ -3982,6 +4459,7 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
         # action loops over Admin's member list.
         lm._host_spec = "RINCON_BB"
         lm._host = "10.0.0.11"
+        lm._peer_ok = lambda ip, uuid: True
 
         calls = []
         own_host_seen = set()
@@ -4001,9 +4479,106 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
         member_hosts = {h for (h, a, _) in calls if a == "SetAVTransportURI"}
         self.assertEqual(member_hosts, {"10.0.0.11", "10.0.0.12"})
         self.assertNotIn("10.0.0.10", member_hosts)
-        # Every payload references the master's RINCON UUID via x-rincon:.
-        for _h, _a, env in calls:
-            self.assertIn("x-rincon:RINCON_AA", env)
+        # Every join payload references the master's RINCON UUID.
+        for _h, a, env in calls:
+            if a == "SetAVTransportURI":
+                self.assertIn("x-rincon:RINCON_AA", env)
+        # Master was standalone: no detach needed.
+        self.assertNotIn("BecomeCoordinatorOfStandaloneGroup",
+                         [a for (_h, a, _e) in calls])
+
+    def _group_fixture(self):
+        with self.admin._registry_lock:
+            self.admin._players.clear()
+            self.admin._groups.clear()
+            for pid, ip, uuid in (("a", "10.0.0.10", "RINCON_AA"),
+                                  ("b", "10.0.0.11", "RINCON_BB"),
+                                  ("c", "10.0.0.12", "RINCON_CC")):
+                self.admin._players[pid] = {
+                    "id": pid, "name": pid, "zoneName": pid.upper(),
+                    "ip": ip, "mac": "", "uuid": uuid, "model": "",
+                    "source": "ssdp",
+                }
+            self.admin._groups["g1"] = {
+                "id": "g1", "name": "All", "master": "a", "members": ["b", "c"],
+            }
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._host = "10.0.0.11"
+        return fw, lm
+
+    def test_group_form_skips_member_whose_ip_moved(self):
+        """A member whose registry IP now answers with another UDN is
+        never joined (it would pull the wrong room into the group)."""
+        fw, lm = self._group_fixture()
+        lm._peer_ok = lambda ip, uuid: ip != "10.0.0.12"
+        hosts = []
+        lm._soap = lambda s, a, e, host=None: (hosts.append((host, a)) or (True, "", ""))
+        lm._action_group_form("All")
+        self.assertNotIn(("10.0.0.12", "SetAVTransportURI"), hosts)
+        self.assertIn(b"GROUP_PARTIAL: C (not reachable)", fw.outputs.get("LastError", b""))
+
+    def test_group_form_unreachable_master_aborts(self):
+        fw, lm = self._group_fixture()
+        lm._peer_ok = lambda ip, uuid: ip != "10.0.0.10"
+        hosts = []
+        lm._soap = lambda s, a, e, host=None: (hosts.append((host, a)) or (True, "", ""))
+        lm._action_group_form("All")
+        self.assertEqual(hosts, [])
+        self.assertIn(b"GROUP_MASTER_UNREACHABLE: A", fw.outputs.get("LastError", b""))
+
+    def test_group_form_detaches_grouped_master(self):
+        fw, lm = self._group_fixture()
+        lm._peer_ok = lambda ip, uuid: True
+        calls = []
+        def soap(s, a, e, host=None):
+            calls.append((host, a))
+            if a == "GetMediaInfo":
+                return (True, "<CurrentURI>x-rincon:RINCON_ZZ</CurrentURI>", "")
+            return (True, "", "")
+        lm._soap = soap
+        lm._action_group_form("All")
+        self.assertIn(("10.0.0.10", "BecomeCoordinatorOfStandaloneGroup"), calls)
+        joins = [c for c in calls if c[1] == "SetAVTransportURI"]
+        self.assertGreater(calls.index(("10.0.0.10", "BecomeCoordinatorOfStandaloneGroup")),
+                           calls.index(("10.0.0.10", "GetMediaInfo")))
+        self.assertEqual(len(joins), 2)
+
+    def test_member_transport_goes_to_coordinator(self):
+        """Pause on a grouped member is sent to the coordinator."""
+        fw, lm = self._group_fixture()
+        lm._last_group_master = "RINCON_AA"
+        lm._peer_ok = lambda ip, uuid: True
+        calls = []
+        lm._soap = lambda s, a, e, host=None: (calls.append((host, a)) or (True, "", ""))
+        lm._action_pause()
+        self.assertEqual(calls, [("10.0.0.10", "Pause")])
+        # Standalone / coordinator itself: own host (host=None).
+        calls.clear()
+        lm._last_group_master = ""
+        lm._action_pause()
+        self.assertEqual(calls, [(None, "Pause")])
+        # Unverified coordinator address: fall back to own host.
+        calls.clear()
+        lm._last_group_master = "RINCON_AA"
+        lm._peer_ok = lambda ip, uuid: False
+        lm._action_pause()
+        self.assertEqual(calls, [(None, "Pause")])
+
+    def test_peer_ok_checks_udn_and_caches(self):
+        fw, lm = self._group_fixture()
+        fetches = []
+        def fetch(ip):
+            fetches.append(ip)
+            return "<root><UDN>uuid:RINCON_AA</UDN></root>"
+        lm._fetch_device_xml = fetch
+        self.assertTrue(lm._peer_ok("10.0.0.10", "RINCON_AA"))
+        self.assertTrue(lm._peer_ok("10.0.0.10", "RINCON_AA"))
+        self.assertEqual(fetches, ["10.0.0.10"])
+        self.assertFalse(lm._peer_ok("10.0.0.10", "RINCON_BB"))
+        self.assertFalse(lm._peer_ok("", "RINCON_AA"))
+        self.assertFalse(lm._peer_ok("10.0.0.10", ""))
 
     def test_group_form_partial_failure_reports_error(self):
         """When some members can't be joined (resolve fails or SOAP
@@ -4029,6 +4604,7 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
         lm = self.player.LogicModule(fw)
         lm.debug = fw.create_debug_section()
         lm._host = "10.0.0.1"
+        lm._peer_ok = lambda ip, uuid: True
         lm._soap = lambda *a, **kw: (True, "", "")
         lm._action_group_form("G")
         self.assertIn(b"GROUP_PARTIAL", fw.outputs.get("LastError", b""))
@@ -4531,6 +5107,45 @@ class TestSonosSoundLogicModule(unittest.TestCase):
         lm._pending["SetBass"] = 7
         lm._poll_mark("SetBass", lm._mark_bass, 4)
         self.assertEqual(fw.outputs["Bass"], 3.0)
+
+    def test_sound_shared_group_address_does_not_loop(self):
+        fw, lm = self._make()
+        lm._last_bass = 0
+        queue, echoes, soap = [], [], []
+        lm._run_serial = lambda key, fn: queue.append(fn)
+        lm._soap = lambda s_, a, e: (soap.append(e) or (True, "", ""))
+        orig = fw.set_output
+
+        def bus(k, v):
+            orig(k, v)
+            if k == "Bass":
+                echoes.append(int(v))
+        fw.set_output = bus
+        lm.on_calc(make_sound_inputs(host="10.0.0.5", SetBass=StubSlot(5, changed=True)))
+        lm.on_calc(make_sound_inputs(host="10.0.0.5", SetBass=StubSlot(0, changed=True)))
+        for _ in range(20):
+            if not queue and not echoes:
+                break
+            if queue:
+                queue.pop(0)()
+            while echoes:
+                lm.on_calc(make_sound_inputs(host="10.0.0.5",
+                                             SetBass=StubSlot(echoes.pop(0), changed=True)))
+        self.assertEqual(len(soap), 2)
+        self.assertEqual(lm._pending, {})
+        self.assertEqual(lm._last_bass, 0)
+
+    def test_sound_refused_command_restores_output(self):
+        fw, lm = self._make()
+        lm._mark_night(0)
+        queue = []
+        lm._run_serial = lambda key, fn: queue.append(fn)
+        lm._soap = lambda *a: (False, "", "402")
+        lm.on_calc(make_sound_inputs(host="10.0.0.5", SetNightMode=StubSlot(1, changed=True)))
+        fw.outputs["NightMode"] = 1             # the bus shows the request
+        queue.pop(0)()
+        self.assertEqual(lm._pending, {})
+        self.assertEqual(fw.outputs["NightMode"], 0)
 
     def test_sound_switch_off_while_on_is_pending(self):
         fw, lm = self._make()

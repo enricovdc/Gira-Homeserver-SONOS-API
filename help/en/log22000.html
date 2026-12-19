@@ -119,7 +119,7 @@
     <tr><td class="io-nr output center">A24</td><td class="io-name">IsCoordinator</td><td class="io-init center">1</td><td class="o-sbc center">yes</td><td class="io-descr">1 when this player is the group coordinator (or standalone), 0 when it is a slave member. Detected by inspecting the CurrentTrackURI — slaves have x-rincon:&lt;master-uuid&gt;.</td></tr>
     <tr><td class="io-nr output center">A25</td><td class="io-name">ActiveStation</td><td class="io-init center">0</td><td class="o-sbc center">yes</td><td class="io-descr">Index of the last preset started. 0 = none yet. 1..10 = this player&apos;s per-player slot; 11+ = a global preset&apos;s offset index. Stable across name / index / PresetNextPrev triggers.</td></tr>
     <tr><td class="io-nr output center">A26</td><td class="io-name">ActiveStationName</td><td class="io-init string center"></td><td class="o-sbc center">yes</td><td class="io-descr">Name of the last preset started. Prefixed with "Loading: " the moment the integrator triggers the preset (StartRadio / StartRadioName / PresetNextPrev) so the visualisation moves immediately, even though the SOAP dispatch — especially group-join and queue-playback presets — may take a few seconds. The prefix is dropped once the player accepts the new source. On failure the "Loading: " prefix stays until the next preset starts and LastError carries the reason.</td></tr>
-    <tr><td class="io-nr output center">A27</td><td class="io-name">LastError</td><td class="io-init string center"></td><td class="o-sbc center">yes</td><td class="io-descr">Last error code from the player or HTTP layer. Cleared automatically (empty string) once the player has been reachable again for 30 s, so a stale error doesn&apos;t keep a visualisation red.</td></tr>
+    <tr><td class="io-nr output center">A27</td><td class="io-name">LastError</td><td class="io-init string center"></td><td class="o-sbc center">yes</td><td class="io-descr">Last error code from the player or HTTP layer. Cleared automatically (empty string) once the player has been reachable again for 30 s, so a stale error doesn&apos;t keep a visualisation red. Group presets report GROUP_PARTIAL: &lt;rooms + reason&gt; when some members could not be joined, and GROUP_MASTER_UNREACHABLE: &lt;room&gt; when the master can&apos;t be reached (nothing is changed then). While this player is a group member, Play / Pause / Stop / Next / Prev / Shuffle / Repeat go to the group coordinator, as in the Sonos app.</td></tr>
     <tr><td class="io-nr output center">A28</td><td class="io-name">Subscribed</td><td class="io-init center">0</td><td class="o-sbc center">yes</td><td class="io-descr">1 when both UPnP subscriptions are healthy.</td></tr>
   </table>
 </div>
@@ -131,7 +131,7 @@
   </h2>
   <table class="table-logic-info">
     <tr><td>LBS</td><td>22000</td></tr>
-    <tr><td>Version</td><td>1.1.2</td></tr>
+    <tr><td>Version</td><td>1.1.3</td></tr>
     <tr><td>Firmware</td><td>HSL3, HS 4.13 or newer</td></tr>
     <tr><td>External libraries</td><td>requests (bundled)</td></tr>
     <tr><td>Network</td><td>TCP 8081 inbound for NOTIFY, TCP 1400 outbound to player</td></tr>

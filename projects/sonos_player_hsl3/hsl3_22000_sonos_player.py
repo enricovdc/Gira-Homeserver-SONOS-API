@@ -114,6 +114,13 @@ ENV_SEEK_REL_TIME = (
     "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit>"
     "<Target>{pos}</Target></u:Seek></s:Body></s:Envelope>"
 )
+ENV_SEEK_TRACK_NR = (
+    '<?xml version="1.0" encoding="utf-8"?>'
+    '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
+    '<s:Body><u:Seek xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">'
+    "<InstanceID>0</InstanceID><Unit>TRACK_NR</Unit>"
+    "<Target>{track}</Target></u:Seek></s:Body></s:Envelope>"
+)
 # Sonos S2 native announcement. Plays the clip on top of whatever's
 # already playing — Sonos handles ducking + automatic resume.
 # ClipType=CUSTOM with a StreamUrl tells the player to fetch and play
@@ -518,7 +525,7 @@ def _lookup_station_via_admin(idx_or_name, player_spec=None):
     return None
 
 
-def _admin_sound_record(idx_or_name):
+def _admin_sound_record(idx_or_name, speaker_ip=None):
     """Resolve a sound index/name into ``{"name", "url"}`` so the
     Player can build a native AudioClip envelope (which carries both
     the StreamUrl and a display Name) without two Admin calls. Returns
@@ -538,7 +545,7 @@ def _admin_sound_record(idx_or_name):
                 if inst is None:
                     continue
                 port = getattr(inst, "listener_port", 0) or 0
-                lan_ip = _get_local_lan_ip()
+                lan_ip = _get_local_lan_ip(speaker_ip)
                 url = get_url(idx_or_name, lan_ip, port)
                 if not url:
                     continue
@@ -652,14 +659,29 @@ def normalize_radio_uri(uri):
     return uri
 
 
+_NUM_ENTITY = re.compile(r"&#(x[0-9A-Fa-f]{1,6}|[0-9]{1,7});")
+
+
+def _num_entity_char(m):
+    ref = m.group(1)
+    try:
+        cp = int(ref[1:], 16) if ref[0] in "xX" else int(ref)
+        return chr(cp) if 0 < cp <= 0x10FFFF else m.group(0)
+    except ValueError:
+        return m.group(0)
+
+
 def unescape_xml(s):
     if s is None:
         return ""
-    return (s.replace("&lt;", "<")
-             .replace("&gt;", ">")
-             .replace("&quot;", '"')
-             .replace("&apos;", "'")
-             .replace("&amp;", "&"))
+    s = (s.replace("&lt;", "<")
+          .replace("&gt;", ">")
+          .replace("&quot;", '"')
+          .replace("&apos;", "'"))
+    if "&#" in s:
+        # Numeric references (&#39; in ICY stream titles, &#x2019; ...).
+        s = _NUM_ENTITY.sub(_num_entity_char, s)
+    return s.replace("&amp;", "&")
 
 
 def extract_response_field(body, field):
@@ -856,7 +878,8 @@ class _NotifyHandler(BaseHTTPRequestHandler):
                 service = parts[2]
                 instance = _instances_by_host.get(host)
                 if instance is not None:
-                    instance._dispatch_notify(service, body)
+                    instance._dispatch_notify(service, body,
+                                              self.headers.get("SID", ""))
             self.send_response(200)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -989,20 +1012,30 @@ def _ensure_listener_alive(preferred_port, logger=None):
     return _ensure_listener_started(preferred_port, logger=logger)
 
 
-def _get_local_lan_ip():
+def _get_local_lan_ip(target=None):
     """Best-effort LAN IP detection without resolving hostnames.
 
-    Returns 127.0.0.1 if discovery fails — events will not work but control
-    still does, so the module degrades gracefully."""
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    With ``target`` (the speaker's IP) this is the HomeServer address
+    the speaker can reach back to — right on a HomeServer with two
+    network ports, and on an isolated LAN without default gateway,
+    where routing towards 8.8.8.8 fails. No packet is sent: a UDP
+    connect only selects the route. Returns 127.0.0.1 if everything
+    fails — events will not work but control still does."""
+    for dest in ((target, 1400), ("8.8.8.8", 80)):
+        if not dest[0]:
+            continue
         try:
-            s.connect(("8.8.8.8", 80))
-            return s.getsockname()[0]
-        finally:
-            s.close()
-    except OSError:
-        return "127.0.0.1"
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect(dest)
+                ip = s.getsockname()[0]
+                if ip and not ip.startswith("127."):
+                    return ip
+            finally:
+                s.close()
+        except (OSError, ValueError):
+            continue
+    return "127.0.0.1"
 
 
 # ===========================================================================
@@ -1158,6 +1191,9 @@ class LogicModule:
         }
         self._active_station = 0
         self._active_station_name = ""
+        # S1 clip fallback: how long a STOPPED right after Play is taken
+        # for "still buffering" rather than "clip finished".
+        self._clip_start_grace_s = 8.0
         self._online = False
         self._poll_interval_s = 60
         self._renew_threshold_s = 300  # renew when < this remaining
@@ -1165,6 +1201,7 @@ class LogicModule:
         self._http_timeout_s = 5
         self._vol_step = 2
         self._out_cache = {}
+        self._peer_cache = {}      # other speaker ip -> (uuid, verified at)
         # Requested-but-unconfirmed values (echo suppression must compare
         # against what we asked for, not what the speaker last reported).
         self._want_volume = None
@@ -1178,6 +1215,7 @@ class LogicModule:
         # preset they count from.
         self._pending_steps = 0
         self._step_base = 0
+        self._step_burst = False
         self._callback_base = ""
         self._callback_auto = True     # derived from LAN IP + listener port
         self._sub_callback_base = ""   # callback the current SIDs deliver to
@@ -1207,8 +1245,7 @@ class LogicModule:
         self._restore_active_preset(store)
         # Register under the spec (raw Host input) — typically a UUID — so
         # the NOTIFY routing key stays stable across IP changes.
-        if self._host_spec:
-            _instances_by_host[self._host_spec] = self
+        self._register_route()
 
         # Start the NOTIFY listener (idempotent — only first call binds).
         # Debug key is "Notify port" (not "Listener port") so it doesn't
@@ -1248,8 +1285,7 @@ class LogicModule:
             # Re-register under the new routing key (the new spec value).
             if prev_spec and _instances_by_host.get(prev_spec) is self:
                 _instances_by_host.pop(prev_spec, None)
-            if self._host_spec:
-                _instances_by_host[self._host_spec] = self
+            self._register_route()
             # Invalidate everything learned about the old speaker:
             # subscriptions, its UUID (the identity gate would reject
             # the new one forever; playlist presets would target the
@@ -1264,6 +1300,11 @@ class LogicModule:
             self._sub_callback_base = ""
             self._want_volume = self._want_mute = None
             self._want_shuffle = self._want_repeat = None
+            self._last_volume = -1
+            self._last_mute = None
+            self._last_shuffle = self._last_repeat = False
+            self._pending_steps = 0
+            self._step_burst = False
             self._last_title = self._last_artist = self._last_album = ""
             self._last_album_art = ""
             self._last_group_master = ""
@@ -1298,8 +1339,7 @@ class LogicModule:
             ref = self._want_volume if self._want_volume is not None else self._last_volume
             if level != ref:
                 self._want_volume = level
-                self._run_control_threaded(lambda v=level: self._action_set_volume(v),
-                                           key="volume")
+                self._run_wanted("volume", level, lambda v=level: self._action_set_volume(v))
 
         if inputs["VolUp"].changed and inputs["VolUp"].value != 0:
             self._run_control_threaded(lambda: self._action_adjust_volume(+self._vol_step))
@@ -1320,8 +1360,7 @@ class LogicModule:
             ref = self._want_mute if self._want_mute is not None else self._last_mute
             if ref is None or bool(ref) != mute:
                 self._want_mute = mute
-                self._run_control_threaded(lambda m=mute: self._action_set_mute(m),
-                                           key="mute")
+                self._run_wanted("mute", mute, lambda m=mute: self._action_set_mute(m))
         if inputs["MuteToggle"].changed and inputs["MuteToggle"].value != 0:
             self._run_control_threaded(self._action_toggle_mute)
 
@@ -1346,10 +1385,9 @@ class LogicModule:
             # Loop suppression — same idea as SetVolume above.
             if new_shuffle != cur_shuffle or new_repeat != cur_repeat:
                 self._want_shuffle, self._want_repeat = new_shuffle, new_repeat
-                self._run_control_threaded(
-                    lambda s=new_shuffle, r=new_repeat: self._action_set_play_mode(s, r),
-                    key="playmode",
-                )
+                self._run_wanted(
+                    "playmode", (new_shuffle, new_repeat),
+                    lambda s=new_shuffle, r=new_repeat: self._action_set_play_mode(s, r))
 
         # Start a radio station from the admin's central library OR from
         # the per-player StationNUri inputs. Two routes:
@@ -1363,6 +1401,7 @@ class LogicModule:
             idx = int(inputs["StartRadio"].value or 0)
             if idx > 0:
                 self._pending_steps = 0
+                self._step_burst = False
                 v = self._bump_preset_version()
                 self._run_control_threaded(
                     lambda i=idx, ver=v: self._action_start_radio(i, version=ver),
@@ -1372,6 +1411,7 @@ class LogicModule:
             name = to_str(inputs["StartRadioName"].value).strip()
             if name:
                 self._pending_steps = 0
+                self._step_burst = False
                 v = self._bump_preset_version()
                 self._run_control_threaded(
                     lambda n=name, ver=v: self._action_start_radio(n, version=ver),
@@ -1397,7 +1437,7 @@ class LogicModule:
             self._sid_rc = ""
             self._sub_av_exp = 0.0
             self._sub_rc_exp = 0.0
-            self._run_detached(self._maintain_subscriptions)
+            self._run_detached(self._resubscribe_guarded)
 
         # Value-driven toggles. Unlike the rising-edge Play / Pause /
         # Next / Prev / StartRadio inputs above, these dispatch on
@@ -1420,7 +1460,12 @@ class LogicModule:
             # Quick presses coalesce into one worker run; count them so
             # 3× Next moves three presets, counted from where the burst
             # started.
-            if self._pending_steps == 0:
+            if not self._step_burst:
+                # First press of a burst: count from the preset that is
+                # active now (later presses would see the "Loading"
+                # one). The flag, not the count, marks the burst —
+                # Next + Prev sums to 0 while the burst is still open.
+                self._step_burst = True
                 self._step_base = self._active_station
             self._pending_steps += direction
             v = self._bump_preset_version()
@@ -1444,13 +1489,20 @@ class LogicModule:
 
     def on_timer(self, timer):
         if timer["Tick"].changed:
+            # Re-arm first: if anything below raised, a Tick that was
+            # never re-armed would stop polling for good.
+            self.fw.set_timer("Tick", self._poll_interval_s)
             # Pick up Admin changes (poll interval, manual callback URL,
             # marquee length) and an Admin that initialised after this
             # block — a Player without input telegrams never runs
             # on_calc again.
-            self._reload_tunables(compute_auto=False)
-            # Re-arm immediately so we never miss a tick.
-            self.fw.set_timer("Tick", self._poll_interval_s)
+            armed = self._poll_interval_s
+            try:
+                self._reload_tunables(compute_auto=False)
+            except Exception:  # noqa: BLE001 — keep the poll loop alive
+                pass
+            if self._poll_interval_s != armed:
+                self.fw.set_timer("Tick", self._poll_interval_s)
             self._run_detached(self._tick_guarded)
         if timer["Marquee"].changed:
             # 1 Hz scroll for any text output that exceeds the
@@ -1461,12 +1513,45 @@ class LogicModule:
 
     # ----- Public API used by the shared NOTIFY listener -------------------
 
-    def _dispatch_notify(self, service, body):
+    def _dispatch_notify(self, service, body, sid=""):
         """Called from the listener thread when a NOTIFY arrives for this host."""
+        # Events from a subscription we no longer hold (made with a
+        # speaker that has since lost this IP, or replaced by a
+        # resubscribe) would show another room's state until it
+        # expires. While a SUBSCRIBE is in flight there is no SID yet;
+        # its initial event may arrive before the response is read, so
+        # an empty own SID accepts.
+        own = {"av": self._sid_av, "rc": self._sid_rc}.get(service, "")
+        if sid and own and sid.strip() != own:
+            if self.debug is not None:
+                self.fw.run_in_context(self._note_foreign_notify, ())
+            return
         parsed = parse_notify(body)
         if not parsed:
             return
         self.fw.run_in_context(self._apply_notify_parsed, (parsed,))
+
+    def _register_route(self):
+        """Route NOTIFYs for our Host spec to this instance. Two Player
+        blocks with the same Host share one routing key: only the last
+        one would get events (the other runs on polls). Noted on the
+        debug page rather than LastError: after a project reload the
+        previous instance of this very block can still be registered."""
+        if not self._host_spec:
+            return
+        other = _instances_by_host.get(self._host_spec)
+        if (other is not None and other is not self
+                and getattr(other, "_host_spec", None) == self._host_spec
+                and self.debug is not None):
+            try:
+                self.debug.set("Duplicate Host", str(self._host_spec))
+            except Exception:
+                pass
+        _instances_by_host[self._host_spec] = self
+
+    def _note_foreign_notify(self):
+        if self.debug is not None:
+            self.debug.inc("Notifies ignored (old SID)")
 
     def _apply_notify_parsed(self, parsed):
         """Runs in node context — safe to call set_output."""
@@ -1482,6 +1567,7 @@ class LogicModule:
             self._last_volume = parsed["volume"]
         if "mute" in parsed:
             self._last_mute = parsed["mute"]
+        self._settle_wants()
         # parse_notify guarantees that when a CurrentTrackMetaData
         # block was found, the title / artist / album / albumArtURI
         # keys are all present (possibly empty). Always overwrite
@@ -1495,6 +1581,7 @@ class LogicModule:
             self._last_title = self._resolve_title(
                 parsed.get("title", ""),
                 parsed.get("streamContent", ""),
+                parsed.get("trackUri"),
             )
         if "artist" in parsed:
             self._last_artist = parsed["artist"]
@@ -1538,7 +1625,7 @@ class LogicModule:
         if not cb:
             if not compute_auto and was_auto and self._callback_base:
                 return      # the tick keeps the auto URL current
-            cb = "http://{}:{}".format(_get_local_lan_ip(), self._notify_port)
+            cb = "http://{}:{}".format(_get_local_lan_ip(self._host), self._notify_port)
         self._callback_base = cb
 
     # ----- Action wrappers -------------------------------------------------
@@ -1574,6 +1661,17 @@ class LogicModule:
         t = threading.Thread(target=self._run_safely, args=(fn,), daemon=True)
         t.start()
 
+    def _resubscribe_guarded(self):
+        # Shares the tick's lock: a tick renewing at the same moment
+        # would otherwise create a second pair of subscriptions, one of
+        # which is then orphaned on the speaker.
+        if not self._tick_lock.acquire(timeout=60):
+            return      # the next tick subscribes (SIDs are cleared)
+        try:
+            self._maintain_subscriptions()
+        finally:
+            self._tick_lock.release()
+
     def _tick_guarded(self):
         if not self._tick_lock.acquire(blocking=False):
             # Previous poll still busy (speaker hanging); skip this one
@@ -1585,7 +1683,62 @@ class LogicModule:
         finally:
             self._tick_lock.release()
 
+    def _run_wanted(self, key, value, fn):
+        """Queue a SetVolume / SetMute / play-mode command whose value is
+        remembered as "wanted" until confirmed. Whatever happens to it
+        (success, SOAP fault, offline speaker) the marker is resolved
+        afterwards — a marker left behind suppressed every later input
+        with the same value."""
+        def run():
+            try:
+                fn()
+            finally:
+                self.fw.run_in_context(self._want_done, (key, value))
+        self._run_control_threaded(run, key=key)
+
+    def _want_done(self, key, value):
+        """Command for ``key`` finished. If its value is still the wanted
+        one it was not confirmed (failed): drop the marker and re-send
+        the speaker's real value so a slider sharing the group address
+        jumps back to the truth instead of showing the rejected value."""
+        if key == "volume" and self._want_volume == value:
+            self._want_volume = None
+            self._republish("Volume")
+        elif key == "mute" and self._want_mute == value:
+            self._want_mute = None
+            self._republish("Mute")
+        elif key == "playmode" and (self._want_shuffle, self._want_repeat) == tuple(value):
+            self._want_shuffle = self._want_repeat = None
+            self._republish("ShuffleState", "RepeatState")
+
+    def _settle_wants(self):
+        """An event / poll that reports exactly the wanted value confirms
+        it (the command's own result may still be on its way)."""
+        if self._want_volume is not None and self._want_volume == self._last_volume:
+            self._want_volume = None
+        if self._want_mute is not None and self._last_mute is not None \
+                and self._want_mute == bool(self._last_mute):
+            self._want_mute = None
+        if self._want_shuffle is not None and \
+                (self._want_shuffle, self._want_repeat) == (bool(self._last_shuffle),
+                                                             bool(self._last_repeat)):
+            self._want_shuffle = self._want_repeat = None
+
+    def _republish(self, *keys):
+        for k in keys:
+            self._out_cache.pop(k, None)
+        self._publish_outputs()
+
     def _note_cmd_dropped(self):
+        # The queue overflowed (speaker unreachable for a while): any
+        # wanted value may belong to a dropped command. Forget them and
+        # show the speaker's real values again.
+        if (self._want_volume, self._want_mute, self._want_shuffle) != (None, None, None):
+            self._want_volume = self._want_mute = None
+            self._want_shuffle = self._want_repeat = None
+            self._republish("Volume", "Mute", "ShuffleState", "RepeatState")
+        self._pending_steps = 0
+        self._step_burst = False
         if self.debug is not None:
             try:
                 self.debug.set("Commands dropped", int(self._serial.dropped))
@@ -1652,36 +1805,80 @@ class LogicModule:
             return None, {}
         return resp.status_code, {k.lower(): v for k, v in resp.headers.items()}
 
+    # ----- Other speakers (group coordinator, group members) ---------------
+
+    def _peer_ok(self, ip, uuid):
+        """True when ``ip`` currently is the speaker ``uuid``. Addresses
+        of other speakers come from the Admin registry, which only a
+        discovery scan refreshes; after a DHCP swap a stale entry would
+        point at another room. Results are cached for 5 minutes."""
+        if not ip or not uuid:
+            return False
+        now = time.monotonic()
+        hit = self._peer_cache.get(ip)
+        if hit and hit[0] == uuid and now - hit[1] < 300:
+            return True
+        xml = self._fetch_device_xml(ip)
+        m = re.search(r"<UDN>uuid:([A-Za-z0-9_-]+)</UDN>", xml or "")
+        if not m or m.group(1) != uuid:
+            self._peer_cache.pop(ip, None)
+            return False
+        if len(self._peer_cache) > 64:
+            self._peer_cache.clear()
+        self._peer_cache[ip] = (uuid, now)
+        return True
+
+    def _coordinator_host(self):
+        """IP of the group coordinator when this player is a group
+        member, else None (= this player). Play / Pause / Next / play
+        mode on a member are refused by Sonos ("not coordinator"), so
+        they must go to the coordinator — pressing Pause in the kitchen
+        pauses the group it is in, as in the Sonos app."""
+        master = self._last_group_master
+        if not master:
+            return None
+        rec = _admin_player_record(master) or {}
+        ip = rec.get("ip") or ""
+        if ip and ip != self._host and self._peer_ok(ip, master):
+            return ip
+        return None
+
+    def _transport(self, action, envelope):
+        coord = self._coordinator_host()
+        if coord:
+            return self._soap("AVTransport", action, envelope, host=coord)
+        return self._soap("AVTransport", action, envelope)
+
     # ----- Control actions (run in worker threads) --------------------------
 
     def _action_play(self):
-        ok, _body, err = self._soap("AVTransport", "Play", ENV_PLAY)
+        ok, _body, err = self._transport("Play", ENV_PLAY)
         if ok:
             self.fw.run_in_context(self._mark_state, ("PLAYING",))
         else:
             self.fw.run_in_context(self._write_error, (err,))
 
     def _action_pause(self):
-        ok, _body, err = self._soap("AVTransport", "Pause", ENV_PAUSE)
+        ok, _body, err = self._transport("Pause", ENV_PAUSE)
         if ok:
             self.fw.run_in_context(self._mark_state, ("PAUSED_PLAYBACK",))
         else:
             self.fw.run_in_context(self._write_error, (err,))
 
     def _action_stop(self):
-        ok, _body, err = self._soap("AVTransport", "Stop", ENV_STOP)
+        ok, _body, err = self._transport("Stop", ENV_STOP)
         if ok:
             self.fw.run_in_context(self._mark_state, ("STOPPED",))
         else:
             self.fw.run_in_context(self._write_error, (err,))
 
     def _action_next(self):
-        ok, _body, err = self._soap("AVTransport", "Next", ENV_NEXT)
+        ok, _body, err = self._transport("Next", ENV_NEXT)
         if not ok:
             self.fw.run_in_context(self._write_error, (err,))
 
     def _action_previous(self):
-        ok, _body, err = self._soap("AVTransport", "Previous", ENV_PREV)
+        ok, _body, err = self._transport("Previous", ENV_PREV)
         if not ok:
             self.fw.run_in_context(self._write_error, (err,))
 
@@ -1732,7 +1929,7 @@ class LogicModule:
     def _action_set_play_mode(self, shuffle, repeat):
         mode = flags_to_play_mode(bool(shuffle), bool(repeat))
         envelope = ENV_SET_PLAY_MODE.format(mode=mode)
-        ok, _body, err = self._soap("AVTransport", "SetPlayMode", envelope)
+        ok, _body, err = self._transport("SetPlayMode", envelope)
         if ok:
             self.fw.run_in_context(self._mark_play_mode, (bool(shuffle), bool(repeat)))
         else:
@@ -1871,22 +2068,42 @@ class LogicModule:
         if not master_uuid:
             self.fw.run_in_context(self._write_error, ("GROUP_MASTER_NO_UUID",))
             return
+        master_ip = master_rec.get("ip") or ""
+        if not self._peer_ok(master_ip, master_uuid):
+            self.fw.run_in_context(self._write_error, (
+                "GROUP_MASTER_UNREACHABLE: {}".format(
+                    master_rec.get("zoneName") or master_rec.get("name") or master_id),))
+            return
+        # A master that is itself a member of another group can't take
+        # members (and a group led by one of our own members would be
+        # circular): make it standalone first, keeping what it plays.
+        ok, body, _err = self._soap("AVTransport", "GetMediaInfo", ENV_GET_MEDIA,
+                                    host=master_ip)
+        if ok and (extract_response_field(body, "CurrentURI") or "").startswith("x-rincon:"):
+            self._soap("AVTransport", "BecomeCoordinatorOfStandaloneGroup",
+                       ENV_STANDALONE, host=master_ip)
         join_uri = "x-rincon:{}".format(master_uuid)
         env_join = ENV_SET_URI.replace("{uri}", _xml_escape(join_uri)).replace("{meta}", "")
         failed = []
         for member_id in members:
             mrec = _admin_player_record(member_id)
+            label = (mrec or {}).get("zoneName") or (mrec or {}).get("name") or member_id
             if not mrec or not mrec.get("ip"):
-                failed.append(member_id)
+                failed.append("{} (no IP)".format(label))
+                continue
+            if not self._peer_ok(mrec["ip"], mrec.get("uuid", "")):
+                # Unreachable, or the address now belongs to another
+                # speaker: never pull a wrong room into the group.
+                failed.append("{} (not reachable)".format(label))
                 continue
             ok, _b, err = self._soap("AVTransport", "SetAVTransportURI",
                                      env_join, host=mrec["ip"])
             if not ok:
-                failed.append(member_id)
+                failed.append("{} ({})".format(label, err or "error"))
         if failed:
             self.fw.run_in_context(
                 self._write_error,
-                ("GROUP_PARTIAL: {} members not joined".format(len(failed)),),
+                ("GROUP_PARTIAL: " + ", ".join(failed),),
             )
 
     def _action_ungroup(self):
@@ -2071,6 +2288,8 @@ class LogicModule:
     def _step_preset(self, direction, version, base):
         if not self._preset_still_current(version):
             return  # superseded between dispatch and worker start
+        if direction == 0:
+            return  # Next + Prev cancelled out: don't re-buffer the stream
         indices = _admin_station_indices(self._host_spec)
         if not indices:
             self.fw.run_in_context(self._write_error, ("NO_PRESETS",))
@@ -2092,6 +2311,7 @@ class LogicModule:
         # in meanwhile has its own (larger) count queued.
         if version is None or version == self._preset_version:
             self._pending_steps = 0
+            self._step_burst = False
 
     # ----- Sound notifications ---------------------------------------------
 
@@ -2115,7 +2335,7 @@ class LogicModule:
         Runs in the worker thread spawned by `_run_control_threaded` so
         the polling loop in the fallback path never blocks node context.
         """
-        sound = _admin_sound_record(spec)
+        sound = _admin_sound_record(spec, self._host)
         if not sound or not sound.get("url"):
             self.fw.run_in_context(
                 self._write_error,
@@ -2131,9 +2351,15 @@ class LogicModule:
         env_clip = ENV_LOAD_AUDIO_CLIP \
             .replace("{name}", _xml_escape(name)) \
             .replace("{url}",  _xml_escape(url))
-        ok, _b, _err = self._soap("AudioClip", "LoadAudioClip", env_clip)
+        ok, _b, err = self._soap("AudioClip", "LoadAudioClip", env_clip)
         if ok:
             # The service handles ducking + auto-resume — we're done.
+            return
+        if err in ("UNREACHABLE", "HOST_IDENTITY_MISMATCH"):
+            # Not an S1 speaker answering "no AudioClip" — there is no
+            # speaker (or the wrong one). The fallback would only burn
+            # five more timeouts, or snapshot another room.
+            self.fw.run_in_context(self._write_error, (err,))
             return
 
         # Fallback for S1 / older firmware: snapshot, play, restore.
@@ -2186,7 +2412,7 @@ class LogicModule:
         safe empty values so a player that's idle restores to idle."""
         snap = {
             "currentUri": "", "currentUriMeta": "",
-            "trackUri": "", "relTime": "0:00:00",
+            "trackUri": "", "relTime": "0:00:00", "track": 0,
             "state": "STOPPED", "volume": None, "mute": None,
         }
         ok, body, _err = self._soap("AVTransport", "GetMediaInfo", ENV_GET_MEDIA)
@@ -2206,6 +2432,10 @@ class LogicModule:
             snap["trackUri"] = unescape_xml(
                 extract_response_field(body, "TrackURI") or "")
             snap["relTime"]  = extract_response_field(body, "RelTime")  or "0:00:00"
+            try:
+                snap["track"] = int(extract_response_field(body, "Track") or 0)
+            except ValueError:
+                snap["track"] = 0
         ok, body, _err = self._soap("AVTransport", "GetTransportInfo", ENV_GET_TRANSPORT)
         if ok:
             snap["state"] = extract_response_field(body, "CurrentTransportState") or "STOPPED"
@@ -2225,7 +2455,15 @@ class LogicModule:
         # Monotonic clock: a wall-clock step (NTP sync, DST, user
         # setting the HS time) must not turn a 2-minute wait into
         # either an instant return or a 25-hour hang.
-        deadline = time.monotonic() + timeout_s
+        start = time.monotonic()
+        deadline = start + timeout_s
+        # Right after Play the speaker can still report STOPPED while
+        # it buffers the clip; accepting that would restore the old
+        # source before the clip was heard. Only a STOPPED after the
+        # clip was seen running counts — or after a grace period, for a
+        # clip that failed to start at all.
+        seen_running = False
+        grace_s = self._clip_start_grace_s
         while time.monotonic() < deadline:
             if abort is not None and abort():
                 return
@@ -2238,7 +2476,10 @@ class LogicModule:
                 continue
             state = extract_response_field(body, "CurrentTransportState") or ""
             if state == "STOPPED":
-                return
+                if seen_running or time.monotonic() - start >= grace_s:
+                    return
+            elif state:
+                seen_running = True
             time.sleep(poll_interval_s)
 
     def _restore_transport(self, snap):
@@ -2252,6 +2493,13 @@ class LogicModule:
                 .replace("{uri}",  _xml_escape(snap["currentUri"])) \
                 .replace("{meta}", _xml_escape(snap.get("currentUriMeta") or ""))
             self._soap("AVTransport", "SetAVTransportURI", env)
+
+        # Queue playback: the clip replaced the transport, so the
+        # queue restarts at track 1 — go back to the track that was
+        # playing before seeking within it.
+        track = snap.get("track") or 0
+        if (track > 1 and (snap.get("currentUri") or "").startswith("x-rincon-queue:")):
+            self._soap("AVTransport", "Seek", ENV_SEEK_TRACK_NR.format(track=track))
 
         # Seek back to where playback was. Radio streams reject Seek
         # with UPnP error 711 ("transport is not seekable") — that's
@@ -2389,7 +2637,7 @@ class LogicModule:
             # would otherwise leave every subscription delivering into
             # the void while renewals keep "succeeding".
             if self._callback_auto:
-                ip = _get_local_lan_ip()
+                ip = _get_local_lan_ip(self._host)
                 if ip:
                     self._callback_base = "http://{}:{}".format(ip, self._notify_port)
             # Surface counters so the integrator can see in the debug
@@ -2447,7 +2695,10 @@ class LogicModule:
             play_mode = self._get_play_mode_blocking()
             actions = self._get_transport_actions_blocking()
             pos_ok, pos_body, _err = self._soap("AVTransport", "GetPositionInfo", ENV_GET_POSITION)
-            title = artist = album = album_art = track_uri = stream_content = ""
+            title = artist = album = album_art = stream_content = ""
+            # None = position unknown this poll: keep the last track
+            # and group information instead of blanking it.
+            track_uri = None
             if pos_ok:
                 track_uri = extract_response_field(pos_body, "TrackURI") or ""
                 meta_raw = extract_response_field(pos_body, "TrackMetaData") or ""
@@ -2502,8 +2753,8 @@ class LogicModule:
 
     def _go_offline(self):
         """No usable speaker this tick (unresolvable Host, identity
-        mismatch): show it as offline instead of leaving Online /
-        IsPlaying / Subscribed at their last values indefinitely. The
+        mismatch): show it as offline instead of leaving Online and
+        Subscribed at their last values indefinitely. The
         SIDs belong to whatever speaker they were made with — drop them
         so its events can't keep arriving under our routing key."""
         self._reachable = False
@@ -2702,7 +2953,7 @@ class LogicModule:
             return rec["zoneName"]
         return self._last_group_master
 
-    def _resolve_title(self, dc_title, stream_content):
+    def _resolve_title(self, dc_title, stream_content, track_uri=None):
         """Pick the best human-readable title from the metadata Sonos
         reports. streamContent is the ICY 'now playing' label radio
         stations send, so it wins when available; dc:title is the
@@ -2714,6 +2965,17 @@ class LogicModule:
         for candidate in (stream_content, dc_title):
             if candidate and not _is_url_like_title(candidate):
                 return _friendly_title(candidate)
+        uri = track_uri or ""
+        # Inputs without metadata: name the source rather than show
+        # the last preset, which is no longer what is playing.
+        if uri.startswith("x-sonos-htastream:"):
+            return "TV"
+        if uri.startswith("x-rincon-stream:"):
+            return "Line-In"
+        if uri.startswith("x-rincon:"):
+            # Group member: it plays the coordinator's content, not
+            # this player's last preset.
+            return ""
         name = self._active_station_name or ""
         if name.startswith("Loading: "):
             name = name[len("Loading: "):]
@@ -2739,9 +3001,14 @@ class LogicModule:
         # we have a known state (all 0 when state hasn't been read yet).
         self._publish_state_flags()
         self._publish_allowed_flags()
-        if self._last_volume >= 0:
+        # While a requested value is still on its way, the speaker can
+        # report intermediate values (0 -> 5 -> 0: the 5 lands first).
+        # Publishing them would echo back over a shared group address
+        # as new requests and start an endless 5/0 loop — hold the
+        # output until the wanted value is confirmed or given up.
+        if self._last_volume >= 0 and self._want_volume is None:
             self._set_out("Volume", float(self._last_volume))
-        if self._last_mute is not None:
+        if self._last_mute is not None and self._want_mute is None:
             self._set_out("Mute", 1 if self._last_mute else 0)
         # Long-text outputs route through _publish_text so they can
         # scroll marquee-style when the integrator has opted in via
@@ -2750,8 +3017,9 @@ class LogicModule:
         self._publish_text("Artist", self._last_artist)
         self._publish_text("Album", self._last_album)
         self._set_out("AlbumArtURI", to_iso_bytes(self._last_album_art))
-        self._set_out("ShuffleState", 1 if self._last_shuffle else 0)
-        self._set_out("RepeatState", 1 if self._last_repeat else 0)
+        if self._want_shuffle is None:
+            self._set_out("ShuffleState", 1 if self._last_shuffle else 0)
+            self._set_out("RepeatState", 1 if self._last_repeat else 0)
         self._publish_text("GroupInfo", self._group_info_string())
         self._set_out("IsCoordinator", 0 if self._last_group_master else 1)
         self._set_out("ActiveStation", float(self._active_station))
@@ -2831,14 +3099,21 @@ class LogicModule:
         # otherwise stay on the output. An offline poll (online=False
         # passes empty strings) keeps the last known values so a
         # transient network glitch doesn't blank the display.
-        if online:
-            self._last_title = self._resolve_title(title, stream_content)
+        # track_uri None means GetPositionInfo failed while the
+        # speaker was otherwise reachable: one dropped request must not
+        # blank Title/Artist or make a group member look standalone.
+        pos_known = track_uri is not None
+        if track_uri is None:
+            track_uri = ""
+        if online and pos_known:
+            self._last_title = self._resolve_title(title, stream_content, track_uri)
             self._last_artist = artist
             self._last_album = album
             self._last_album_art = self._absolute_album_art(album_art)
         if play_mode:
             self._last_shuffle, self._last_repeat = play_mode_to_flags(play_mode)
-        if track_uri or online:
+        self._settle_wants()
+        if pos_known and (track_uri or online):
             # Refresh group membership only when we actually had a poll;
             # offline players keep their last known state.
             self._last_group_master = extract_group_master_uuid(track_uri)
@@ -2865,14 +3140,13 @@ class LogicModule:
         s = bool(shuffle)
         r = bool(repeat)
         self._state_event_at = time.monotonic()
-        if self._want_shuffle == s and self._want_repeat == r:
+        self._last_shuffle, self._last_repeat = s, r
+        if self._want_shuffle is not None:
+            if (self._want_shuffle, self._want_repeat) != (s, r):
+                return          # intermediate result; see _publish_outputs
             self._want_shuffle = self._want_repeat = None
-        if s != bool(self._last_shuffle):
-            self._last_shuffle = s
-            self._set_out("ShuffleState", 1 if s else 0)
-        if r != bool(self._last_repeat):
-            self._last_repeat = r
-            self._set_out("RepeatState", 1 if r else 0)
+        self._set_out("ShuffleState", 1 if s else 0)
+        self._set_out("RepeatState", 1 if r else 0)
 
     def _mark_volume(self, level):
         # Send-by-change. Without this guard, every NOTIFY / poll
@@ -2883,21 +3157,21 @@ class LogicModule:
         # other end.
         level = int(level)
         self._state_event_at = time.monotonic()
-        if self._want_volume == level:
-            self._want_volume = None
-        if level == self._last_volume:
-            return
         self._last_volume = level
+        if self._want_volume is not None:
+            if self._want_volume != level:
+                return          # intermediate result; see _publish_outputs
+            self._want_volume = None
         self._set_out("Volume", float(level))
 
     def _mark_mute(self, mute):
         m = bool(mute)
         self._state_event_at = time.monotonic()
-        if self._want_mute == m:
-            self._want_mute = None
-        if self._last_mute is not None and bool(self._last_mute) == m:
-            return
         self._last_mute = m
+        if self._want_mute is not None:
+            if self._want_mute != m:
+                return          # intermediate result; see _publish_outputs
+            self._want_mute = None
         self._set_out("Mute", 1 if m else 0)
 
     def _mark_active_station(self, idx, name=""):

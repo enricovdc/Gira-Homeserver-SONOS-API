@@ -2,7 +2,7 @@
 
 Run through this list against real Sonos hardware when commissioning
 the HSL3 modules, after a Sonos firmware update, or after network
-changes. The 148 unit tests under `tests/test_logic_modules.py` cover
+changes. The 257 unit tests under `tests/test_logic_modules.py` cover
 the pure logic against a stubbed framework; this checklist is for
 hardware-in-the-loop validation.
 
@@ -163,7 +163,33 @@ Trigger the corresponding KNX address (or simulate the input in Experte):
 - [ ] Write 1 to `Ungroup` on a slave → slave drops out of the group.
       The master keeps playing.
 - [ ] Form a group with an unknown player id (edit the Admin record
-      out-of-band, then trigger the preset) → `LastError = GROUP_PARTIAL: <n>`.
+      out-of-band, then trigger the preset) → `LastError = GROUP_PARTIAL: <name> (no IP)`.
+- [ ] Unplug one member, then trigger the group preset → the other
+      members join; `LastError = GROUP_PARTIAL: <name> (not reachable)`.
+      With the master unplugged nothing is sent and
+      `LastError = GROUP_MASTER_UNREACHABLE: <name>`.
+- [ ] Trigger a group preset whose master is currently a member of
+      another group → the master leaves that group first (keeps
+      playing) and the members join it.
+- [ ] While a player is a group member, press Pause / Next / Shuffle
+      on its block → the command goes to the coordinator and the whole
+      group pauses / skips (as in the Sonos app), no `LastError`.
+
+## Discovery, sounds and persistence
+
+- [ ] A Sonos Sub, surround speakers or a Boost/Bridge are not added
+      as players by a discovery scan; an existing record for such a
+      device shows "not playable on its own".
+- [ ] Upload a non-audio file (e.g. a .txt renamed to .mp3) under
+      Sounds → refused. A real MP3/WAV is accepted and its type comes
+      from the content, not the file name.
+- [ ] `curl -I http://<HS>:8080/sounds/<id>/<file>` → 200 with
+      `Accept-Ranges: bytes`; `curl -r 0-99 …` → 206 with 100 bytes.
+- [ ] Reboot the HomeServer without changing anything → the debug
+      page shows no PersistedRegistry rewrite on the first save.
+- [ ] Corrupt envelope (only reproducible with a hand-edited store):
+      the Admin page shows a red banner and LastError
+      `PERSIST_CORRUPT` until a change is made in the UI.
 
 ## Player tunables (Admin-managed)
 

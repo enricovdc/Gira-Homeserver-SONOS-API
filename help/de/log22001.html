@@ -59,7 +59,7 @@
     <tr><td class="io-nr input center">E2</td><td class="io-name">AutoDiscoverInterval</td><td class="io-init center">300</td><td class="io-descr">Periodischer SSDP-Suchzyklus in Sekunden. Minimum 60.</td></tr>
     <tr><td class="io-nr input center">E3</td><td class="io-name">TriggerDiscovery</td><td class="io-init center">0</td><td class="io-descr">Startet sofortige SSDP-Suche.</td></tr>
     <tr><td class="io-nr input center">E4</td><td class="io-name">DiscoveryTimeout</td><td class="io-init center">4</td><td class="io-descr">Wartezeit pro Suche in Sekunden.</td></tr>
-    <tr><td class="io-nr input center">E5</td><td class="io-name">CloudClientId</td><td class="io-init string center"></td><td class="io-descr">Sonos Developer Client ID. Optional.</td></tr>
+    <tr><td class="io-nr input center">E5</td><td class="io-name">CloudClientId</td><td class="io-init string center"></td><td class="io-descr">Sonos Developer Client ID. Optional. Ein Wert an E5..E7 hat bei jedem Start Vorrang vor dem in der UI gespeicherten; Eingang leer lassen, um ihn in der UI zu pflegen.</td></tr>
     <tr><td class="io-nr input center">E6</td><td class="io-name">CloudClientSecret</td><td class="io-init string center"></td><td class="io-descr">Sonos Developer Client Secret. Optional.</td></tr>
     <tr><td class="io-nr input center">E7</td><td class="io-name">OAuthRedirectBase</td><td class="io-init string center"></td><td class="io-descr">Externe URL des HomeServers, z.B. http://192.168.1.10:8080.</td></tr>
     <tr><td class="io-nr input center">E8</td><td class="io-name">WebBasePath</td><td class="io-init string center">sonos</td><td class="io-descr">Basis-Pfad (Eingangstyp <em>Basis-Pfad</em>), unter dem der HomeServer per HTTPS an den Admin weiterleitet: https://&lt;HS&gt;/sonos/ — mit Adresse und Zertifikat des HomeServers. Diese weitergeleiteten Adressen sind nicht durch die HomeServer-Anmeldung geschuetzt; der Admin sperrt sie deshalb, bis in der Web-UI (Bereich <em>Remote access</em>) ein Passwort gesetzt ist. Lokaler Zugriff ueber Port 8080 bleibt ohne Passwort.</td></tr>
@@ -77,7 +77,7 @@
     <tr><td class="io-nr output center">A5</td><td class="io-name">CloudAuthorized</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">1 wenn Sonos Cloud OAuth Token vorhanden.</td></tr>
     <tr><td class="io-nr output center">A6</td><td class="io-name">DiscoveredPlayers</td><td class="io-init string center"></td><td class="o-sbc center">ja</td><td class="io-descr">Letztes Suchergebnis als ip;uuid;modell pro Zeile.</td></tr>
     <tr><td class="io-nr output center">A7</td><td class="io-name">LastDiscoveryCount</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">Anzahl Treffer der letzten Suche.</td></tr>
-    <tr><td class="io-nr output center">A8</td><td class="io-name">LastError</td><td class="io-init string center"></td><td class="o-sbc center">ja</td><td class="io-descr">Letzte Fehlermeldung (z. B. PORT_BIND_FAILED, PERSIST_CORRUPT). Wird nach der naechsten erfolgreichen Discovery oder einem erfolgreichen Port-Rebind automatisch geleert. PERSIST_CORRUPT: das gespeicherte Register war nicht lesbar; es bleibt unveraendert und der Admin startet leer, bis in der Web-UI etwas geaendert wird.</td></tr>
+    <tr><td class="io-nr output center">A8</td><td class="io-name">LastError</td><td class="io-init string center"></td><td class="o-sbc center">ja</td><td class="io-descr">Letzte Fehlermeldung (z. B. PORT_BIND_FAILED, PERSIST_CORRUPT). Jeder Code wird von dem geleert, was ihn behebt: DISCOVERY: … von der naechsten erfolgreichen Discovery, PORT_BIND_FAILED von einem erfolgreichen Rebind, PERSIST_CORRUPT von der ersten Aenderung in der Web-UI. PERSIST_CORRUPT: das gespeicherte Register war nicht lesbar; es bleibt unveraendert und der Admin startet leer, bis in der Web-UI etwas geaendert wird.</td></tr>
   </table>
 </div>
 
@@ -85,7 +85,7 @@
   <h2 class="t-line"><a id="auto_index_anchor_4_"></a><span class="t-chapter">4.</span><span class="t-text">Sonstiges</span></h2>
   <table class="table-logic-info">
     <tr><td>LBS</td><td>22001</td></tr>
-    <tr><td>Version</td><td>1.1.1</td></tr>
+    <tr><td>Version</td><td>1.1.2</td></tr>
     <tr><td>Firmware</td><td>HSL3, HS 4.13 oder neuer</td></tr>
     <tr><td>Externe Bibliotheken</td><td>requests (gebuendelt)</td></tr>
     <tr><td>Netzwerk</td><td>TCP 8080 eingehend (Web-UI), UDP 1900 (SSDP), HTTPS ausgehend (OAuth)</td></tr>

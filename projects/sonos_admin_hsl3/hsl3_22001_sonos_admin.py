@@ -109,10 +109,10 @@ _player_defaults = {
     # narrow text field still shows the whole content.
     "marqueeMaxLength":  0,
 }
-_admin_instance_ref = {"instance": None}
+_admin_instance_ref = {"instance": None}   # Wrapped in dict so swap is atomic.
 # Stores of the pre-envelope layout; read once for migration only.
 _LEGACY_STORES = ("PersistedPlayers", "PersistedStations", "PersistedGroups",
-                  "PersistedCloud", "PersistedPlayerDefaults")   # Wrapped in dict so swap is atomic.
+                  "PersistedCloud", "PersistedPlayerDefaults")
 
 
 # ---------------------------------------------------------------------------
@@ -152,6 +152,19 @@ _blocked_host = {"host": "", "at": ""}
 # account by sending the browser to /oauth/callback?code=...).
 _oauth_states = {}
 OAUTH_STATE_TTL_S = 900
+
+
+def _cloud_authorized():
+    """Token present and not expired (Sonos access tokens last ~24 h and
+    nothing refreshes them yet). Caller may hold _registry_lock (RLock)."""
+    with _registry_lock:
+        if not _cloud.get("accessToken"):
+            return False
+        try:
+            exp = float(_cloud.get("expiresAt") or 0)
+        except (TypeError, ValueError):
+            exp = 0
+    return exp <= 0 or exp > time.time()
 
 
 def new_oauth_state():
@@ -878,6 +891,34 @@ _AUDIO_MIME_BY_EXT = {
 }
 
 
+_AUDIO_MIMES = frozenset(_AUDIO_MIME_BY_EXT.values()) | {"audio/x-wav", "audio/mp3"}
+
+
+def _sniff_audio_mime(data):
+    """Audio type from the file's first bytes, or "" when it is not a
+    format Sonos plays. The type the browser claims is not trusted: it
+    ends up in a response header, and anything served as text/html
+    from this origin (or the HomeServer's own HTTPS origin, through the
+    forwarding) would run as script there."""
+    head = bytes(data[:16])
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "audio/wav"
+    if head[:3] == b"ID3":
+        return "audio/mpeg"
+    if head[:4] == b"fLaC":
+        return "audio/flac"
+    if head[:4] == b"OggS":
+        return "audio/ogg"
+    if head[4:8] == b"ftyp":
+        return "audio/mp4"
+    if len(head) >= 2 and head[0] == 0xFF:
+        if head[1] & 0xF6 == 0xF0:       # ADTS (AAC): layer bits 00
+            return "audio/aac"
+        if head[1] & 0xE0 == 0xE0:       # MPEG audio frame sync
+            return "audio/mpeg"
+    return ""
+
+
 def _guess_audio_mime(filename):
     if not filename:
         return "application/octet-stream"
@@ -957,19 +998,56 @@ def _ssdp_scan(timeout_sec=4):
             if "sonos" not in server and "rincon" not in usn and "zoneplayer" not in usn:
                 continue
             ip = addr[0]
-            if ip in found:
-                continue
-            m = re.search(r"uuid:([A-Za-z0-9_-]+)", headers.get("USN", ""))
-            uuid = m.group(1) if m else ""
-            location = headers.get("LOCATION", "")
-            info = _fetch_device_info(location) if location else {"model": "", "zoneName": ""}
-            found[ip] = {"ip": ip, "uuid": uuid, "model": info["model"], "zoneName": info["zoneName"]}
-        return list(found.values())
+            uuid = _speaker_uuid(headers.get("USN", ""))
+            prev = found.get(ip)
+            # Only collect here: fetching descriptions inside this loop
+            # let a few slow speakers eat the deadline so the replies
+            # of others were never read.
+            if prev is None or (uuid and not prev["uuid"]):
+                found[ip] = {"ip": ip, "uuid": uuid,
+                             "location": headers.get("LOCATION", "")}
     finally:
         try:
             sock.close()
         except Exception:
             pass
+    # Device descriptions in parallel, after the replies are in. The
+    # description's UDN is authoritative for the speaker's identity.
+    results = {}
+
+    def _describe(entry):
+        loc = entry["location"] or "http://{}:1400/xml/device_description.xml".format(entry["ip"])
+        results[entry["ip"]] = _fetch_device_info(loc)
+
+    threads = [threading.Thread(target=_describe, args=(e,), daemon=True)
+               for e in found.values()]
+    for t in threads:
+        t.start()
+    end = time.monotonic() + 3.0
+    for t in threads:
+        t.join(max(0.0, end - time.monotonic()))
+    out = []
+    for ip, e in found.items():
+        info = results.get(ip) or {}
+        uuid = info.get("uuid") or e["uuid"]
+        out.append({"ip": ip, "uuid": uuid, "model": info.get("model", ""),
+                    "zoneName": info.get("zoneName", "")})
+    return out
+
+
+def _speaker_uuid(usn):
+    """'uuid:RINCON_000E58AABBCC01400_MR::urn:...' -> 'RINCON_000E58AABBCC01400'.
+    With ST ssdp:all each speaker also answers for its embedded
+    MediaRenderer / MediaServer devices, whose UDN carries an _MR / _MS
+    suffix; taken literally that created a second 'player' per speaker
+    and the two records then fought over the IP."""
+    m = re.search(r"uuid:(RINCON_[0-9A-Fa-f]{12}\d{5})", usn or "")
+    if m:
+        return m.group(1)
+    m = re.search(r"uuid:([A-Za-z0-9_-]+)", usn or "")
+    if not m:
+        return ""
+    return re.sub(r"_M[RS]$", "", m.group(1))
 
 
 def _fetch_device_info(location):
@@ -981,13 +1059,53 @@ def _fetch_device_info(location):
         resp = requests.get(location, timeout=2)
         text = resp.text
     except Exception:
-        return {"model": "", "zoneName": ""}
+        return {"model": "", "zoneName": "", "uuid": ""}
     model_m = re.search(r"<modelName>([^<]+)</modelName>", text)
     room_m = re.search(r"<roomName>([^<]+)</roomName>", text)
+    # First UDN is the root (ZonePlayer) device; embedded ones follow.
+    udn_m = re.search(r"<UDN>uuid:([A-Za-z0-9_-]+)</UDN>", text)
     return {
-        "model": model_m.group(1) if model_m else "",
-        "zoneName": room_m.group(1) if room_m else "",
+        "model": _unescape_xml(model_m.group(1)) if model_m else "",
+        "zoneName": _unescape_xml(room_m.group(1)) if room_m else "",
+        "uuid": _speaker_uuid("uuid:" + udn_m.group(1)) if udn_m else "",
     }
+
+
+_ZGT_ENV = (
+    '<?xml version="1.0" encoding="utf-8"?>'
+    '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+    's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>'
+    '<u:GetZoneGroupState xmlns:u="urn:schemas-upnp-org:service:ZoneGroupTopology:1">'
+    '</u:GetZoneGroupState></s:Body></s:Envelope>'
+)
+
+
+def _fetch_hidden_uuids(ip, timeout=3):
+    """UUIDs of devices that are not playable on their own: home-theater
+    satellites and Subs, the second speaker of a stereo pair (all
+    Invisible="1") and Boost / Bridge (IsZoneBridge="1"). They answer
+    SSDP like any ZonePlayer, but commands sent to them fail. Returns
+    None when the topology could not be read."""
+    try:
+        resp = requests.post(
+            "http://{}:1400/ZoneGroupTopology/Control".format(ip),
+            data=_ZGT_ENV.encode("utf-8"),
+            headers={"Content-Type": 'text/xml; charset="utf-8"',
+                     "SOAPACTION": '"urn:schemas-upnp-org:service:ZoneGroupTopology:1#GetZoneGroupState"'},
+            timeout=timeout,
+        )
+    except Exception:
+        return None
+    if not (200 <= resp.status_code < 300):
+        return None
+    state = _unescape_xml(resp.text or "")
+    hidden = set()
+    for m in re.finditer(r"<(?:ZoneGroupMember|Satellite)\s([^>]*)>", state):
+        attrs = dict(re.findall(r'(\w+)="([^"]*)"', m.group(1)))
+        if attrs.get("Invisible") == "1" or attrs.get("IsZoneBridge") == "1":
+            if attrs.get("UUID"):
+                hidden.add(attrs["UUID"])
+    return hidden
 
 
 def scan_and_merge(timeout_sec=4):
@@ -1007,6 +1125,12 @@ def scan_and_merge(timeout_sec=4):
     mac_lookup = {}
     for d in discovered:
         mac_lookup[d["ip"]] = arp.get(d["ip"], "") or _resolve_mac_for_ip(d["ip"])
+    # One topology read covers the whole household.
+    hidden = None
+    for d in discovered[:3]:
+        hidden = _fetch_hidden_uuids(d["ip"])
+        if hidden is not None:
+            break
     now = time.time()
     with _registry_lock:
         for d in discovered:
@@ -1061,8 +1185,18 @@ def scan_and_merge(timeout_sec=4):
             # that IP from DHCP), leave the IP alone until that other
             # device is reclaimed by its own match. A later pass picks
             # up the real speaker's new IP via its own UUID.
+            is_hidden = bool(hidden) and d["uuid"] in hidden
+            if existing is None and is_hidden:
+                # Don't add satellites / Subs / Boosts as players. They
+                # still count in the raw scan list (DiscoveredPlayers).
+                continue
             if existing:
                 rec_existing = _players[existing]
+                if hidden is not None:
+                    if is_hidden:
+                        rec_existing["hidden"] = True
+                    else:
+                        rec_existing.pop("hidden", None)
                 # The record's identity is this speaker. Update IP,
                 # MAC and metadata. UUID stays sticky: the device is
                 # identified by UUID and that must not change out from
@@ -1086,9 +1220,13 @@ def scan_and_merge(timeout_sec=4):
             # holding it is stale (its speaker got a new lease and has
             # not answered this scan); left in place, a Player block
             # addressed by that record's name would control this speaker.
+            # Only on a positive identity conflict (that record is a
+            # different speaker by UUID): a manual record known only by
+            # MAC may simply not have been matched (other interface,
+            # routed subnet) and must keep working.
             for pid, p in _players.items():
-                if pid != owner and p.get("ip") == d["ip"] and (
-                        p.get("uuid") or p.get("mac")):
+                if pid != owner and p.get("ip") == d["ip"] and d["uuid"] \
+                        and p.get("uuid") and p.get("uuid") != d["uuid"]:
                     p["ip"] = ""
     return discovered
 
@@ -1119,16 +1257,31 @@ ENV_BROWSE = (
 )
 
 
+_NUM_ENTITY = re.compile(r"&#(x[0-9A-Fa-f]{1,6}|[0-9]{1,7});")
+
+
+def _num_entity_char(m):
+    ref = m.group(1)
+    try:
+        cp = int(ref[1:], 16) if ref[0] in "xX" else int(ref)
+        return chr(cp) if 0 < cp <= 0x10FFFF else m.group(0)
+    except ValueError:
+        return m.group(0)
+
+
 def _unescape_xml(s):
     """XML-entity decode. Sonos wraps Browse responses in double XML
     escaping — call this twice for the inner DIDL-Lite payload."""
     if s is None:
         return ""
-    return (s.replace("&lt;", "<")
-             .replace("&gt;", ">")
-             .replace("&quot;", '"')
-             .replace("&apos;", "'")
-             .replace("&amp;", "&"))
+    s = (s.replace("&lt;", "<")
+          .replace("&gt;", ">")
+          .replace("&quot;", '"')
+          .replace("&apos;", "'"))
+    if "&#" in s:
+        # Numeric references (&#39; in ICY stream titles, &#x2019; ...).
+        s = _NUM_ENTITY.sub(_num_entity_char, s)
+    return s.replace("&amp;", "&")
 
 
 def _extract_tag(xml, tag):
@@ -1236,12 +1389,34 @@ def _classify(upnp_class, uri):
     return "other"
 
 
-def browse_content(host, object_id="FV:2", start=0, count=200, timeout=5):
-    """Run ContentDirectory#Browse against the player. Returns the parsed
-    item list (possibly empty on errors — we never raise to the API layer
-    because a slow / offline player must not crash the web UI)."""
+def browse_content(host, object_id="FV:2", start=0, count=200, timeout=5,
+                   raise_errors=False):
+    """Run ContentDirectory#Browse against the player, page by page
+    until ``count`` items or the end of the list (a player returns at
+    most ~100 per call; long favourite lists were silently cut off).
+    Returns the parsed item list. Errors give [] — or, with
+    ``raise_errors``, a ValueError the UI can show instead of the
+    misleading "nothing here yet"."""
+    items = []
+    while len(items) < count:
+        page = _browse_page(host, object_id, start + len(items),
+                            min(100, count - len(items)), timeout)
+        if page is None:
+            if raise_errors and not items:
+                raise ValueError("the player did not answer the browse request "
+                                 "(offline or busy?) - try again")
+            break
+        got, total = page
+        items.extend(got)
+        if not got or (total and start + len(items) >= total):
+            break
+    return items
+
+
+def _browse_page(host, object_id, start, count, timeout):
+    """One Browse call: (items, TotalMatches) or None on any error."""
     if not host:
-        return []
+        return None
     headers = {
         "Content-Type": 'text/xml; charset="utf-8"',
         "SOAPACTION": '"urn:schemas-upnp-org:service:ContentDirectory:1#Browse"',
@@ -1255,15 +1430,16 @@ def browse_content(host, object_id="FV:2", start=0, count=200, timeout=5):
             timeout=timeout,
         )
     except requests.exceptions.RequestException:
-        return []
+        return None
     if resp.status_code != 200:
-        return []
+        return None
     # The response Result is XML-escaped DIDL-Lite text wrapped in <Result>.
     result_match = re.search(r"<Result>([\s\S]*?)</Result>", resp.text)
     if not result_match:
-        return []
+        return None
+    total_m = re.search(r"<TotalMatches>(\d+)</TotalMatches>", resp.text)
     didl = _unescape_xml(result_match.group(1))
-    return _parse_didl_items(didl)
+    return _parse_didl_items(didl), int(total_m.group(1)) if total_m else 0
 
 
 # ---------------------------------------------------------------------------
@@ -1472,6 +1648,12 @@ input.num { width: 64px; font-weight: bold; }
 <div class="content">
 <div class="header">
   <h1>Sonos Admin</h1>
+</div>
+<div id="persist-warn" class="block" style="display:none;border:2px solid #c0392b;padding:12px">
+  <strong>The saved configuration could not be read.</strong>
+  It has been left untouched and this page starts empty. The first change
+  you make here is saved and replaces it. Restoring a project backup of the
+  HomeServer brings the old configuration back.
 </div>
 <div class="block">
   <section>
@@ -1828,6 +2010,7 @@ async function refreshPlayers() {
       '</div>' +
       '<div class="pc-meta">' +
         (p.model ? '<span class="pc-model">' + esc(p.model) + '</span>' : '') +
+        (p.hidden ? '<span class="pc-model" title="Satellite, Sub, second speaker of a stereo pair, Boost or Bridge: cannot play on its own. Use the main speaker instead.">not playable on its own</span>' : '') +
       '</div>' +
       // Per-player tunable overrides. Empty fields = use the project
       // default from the Player Defaults section. The placeholder
@@ -1941,6 +2124,7 @@ function fmtSize(n) {
 }
 async function refreshSounds() {
   const r = await api('GET', '/api/sounds');
+  _soundMaxBytes = r.maxBytes || 0;
   const tbody = document.querySelector('#sounds tbody');
   tbody.innerHTML = '';
   for (const s of (r.sounds || [])) {
@@ -1998,6 +2182,8 @@ document.getElementById('ra-logout').addEventListener('click', async () => {
 async function refreshDiag() {
   const r = await api('GET', '/api/info');
   document.getElementById('ra-logout').style.display = r.remote ? '' : 'none';
+  const warn = document.getElementById('persist-warn');
+  warn.style.display = r.persistCorrupt ? '' : 'none';
   document.getElementById('diag').innerHTML =
     'Listener port: <code>' + r.listenPort + '</code> &middot; ' +
     'Players: <code>' + r.playerCount + '</code> &middot; ' +
@@ -2480,6 +2666,7 @@ document.getElementById('nj-add').addEventListener('click', async () => {
 });
 // Read a File as base64 in a single non-blocking step. FileReader is
 // the only cross-browser way to get bytes out of a <input type="file">.
+let _soundMaxBytes = 0;
 function fileToBase64(file) {
   return new Promise((resolve, reject) => {
     const r = new FileReader();
@@ -2499,6 +2686,8 @@ document.getElementById('snd-upload').addEventListener('click', async () => {
   const file = fileInput.files && fileInput.files[0];
   if (!name) return toast('name required', true);
   if (!file)  return toast('pick a file', true);
+  if (_soundMaxBytes && file.size > _soundMaxBytes)
+    return toast('file is ' + fmtSize(file.size) + ', the limit is ' + fmtSize(_soundMaxBytes), true);
   const stateEl = document.getElementById('snd-state');
   stateEl.textContent = 'Uploading ' + fmtSize(file.size) + '...';
   try {
@@ -2551,7 +2740,16 @@ function userBusy() {
   return !!document.querySelector('details[open], [data-open="1"]');
 }
 refreshAll();
-setInterval(() => { if (!document.hidden && !userBusy()) refreshAll(); }, 15000);
+let _lastRefresh = Date.now();
+setInterval(() => {
+  if (document.hidden) return;
+  const a = document.activeElement;
+  const typing = a && /^(INPUT|TEXTAREA)$/.test(a.tagName);
+  // An open panel pauses refreshing for at most 5 minutes.
+  if (typing || (userBusy() && Date.now() - _lastRefresh < 300000)) return;
+  _lastRefresh = Date.now();
+  refreshAll();
+}, 15000);
 </script>
 </body>
 </html>
@@ -2729,6 +2927,21 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self._slots.release()
+
+    def handle_error(self, request, client_address):
+        # The default prints a traceback to stderr for every client that
+        # hangs up (speakers abort fetches all the time). Only log the
+        # unexpected ones, once, through the module logger.
+        import sys as _sys
+        exc = _sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, socket.timeout)):
+            return
+        try:
+            admin = getattr(self, "admin", None)
+            if admin is not None:
+                admin.logger.warning("Admin HTTP handler error: %r", exc)
+        except Exception:
+            pass
 
 
 class _AdminHandler(BaseHTTPRequestHandler):
@@ -3112,25 +3325,78 @@ class _AdminHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             self._err(500, "INTERNAL", str(exc))
 
-    def _serve_sound_bytes(self, sound_id):
-        """Stream the audio bytes Sonos requested. Uses the MIME the
-        upload provided so MP3/AAC/OGG decoders pick the right codec."""
+    def _serve_sound_bytes(self, sound_id, head_only=False):
+        """Send the audio bytes Sonos requested, with HEAD and single
+        byte-range support (decoders probe the end of the file for
+        tags), in chunks so a speaker that reads at playback speed is
+        not cut off by the 30 s socket timeout."""
         data = get_sound_bytes(sound_id)
         if data is None:
             return self._err(404, "NOT_FOUND", "no such sound")
         with _registry_lock:
             rec = _sounds.get(sound_id)
-        mime = (rec or {}).get("mime", "audio/wav")
-        self.send_response(200)
+        mime = (rec or {}).get("mime", "")
+        if mime not in _AUDIO_MIMES:
+            # Records uploaded before the type check: decide by content.
+            mime = _sniff_audio_mime(data) or "application/octet-stream"
+        total = len(data)
+        start, end = 0, total - 1
+        status = 200
+        rng = (self.headers.get("Range") or "").strip()
+        m = re.match(r"^bytes=(\d*)-(\d*)$", rng)
+        if m and total and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                if m.group(2):
+                    end = min(int(m.group(2)), total - 1)
+            else:                                   # suffix: last N bytes
+                start = max(0, total - int(m.group(2)))
+            if start >= total or start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */{}".format(total))
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            status = 206
+        self.send_response(status)
         self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(len(data)))
-        # No Accept-Ranges: Range requests are not implemented, and
-        # advertising them makes some decoders seek with a Range header
-        # and then choke on the full-body 200.
-        self.send_header("Accept-Ranges", "none")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Accept-Ranges", "bytes")
+        if status == 206:
+            self.send_header("Content-Range", "bytes {}-{}/{}".format(start, end, total))
         self.send_header("Cache-Control", "max-age=3600")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "sandbox")
         self.end_headers()
-        self.wfile.write(data)
+        if head_only:
+            return
+        view = memoryview(data)
+        pos = start
+        try:
+            while pos <= end:
+                chunk = view[pos:min(pos + 65536, end + 1)]
+                self.wfile.write(chunk)
+                pos += len(chunk)
+        except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
+            # Speakers often drop the connection once they have enough
+            # (or on skip); nothing to report.
+            self.close_connection = True
+
+    def do_HEAD(self):  # noqa: N802
+        try:
+            path = self._prepare()
+            if path is None:
+                return
+            m = re.match(r"^/sounds/([^/]+)/.+$", path)
+            if m:
+                return self._serve_sound_bytes(urllib.parse.unquote(m.group(1)),
+                                               head_only=True)
+            self.send_response(405)
+            self.send_header("Allow", "GET")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        except Exception:
+            self.close_connection = True
 
     # --- OAuth helpers -----------------------------------------------------
     def _oauth_start(self):
@@ -3192,6 +3458,8 @@ class LogicModule:
         # flash when the content actually changed.
         self._persisted_core = None
         self._persisted_sound_sig = None
+        self._loaded_core_raw = ""
+        self._sounds_from_store = False
         # True while the stores must not be written: during on_init
         # until they have been read (an early discovery or UI request
         # would otherwise overwrite the saved registry with an empty
@@ -3201,6 +3469,7 @@ class LogicModule:
         self._envelope_corrupt = False
         self._legacy_to_clear = False
         self._has_error = False
+        self._error_code = ""
         # HS HTTPS forwarding (inputs of type base_path/destination_port).
         self.web_base_path = WEB_BASE_PATH_DEFAULT
         self.web_dest_port = ADMIN_PORT_DEFAULT
@@ -3236,13 +3505,11 @@ class LogicModule:
         self._lan_ip = _get_local_lan_ip() or ""
         self._auto_discover_s = max(60, int(inputs["AutoDiscoverInterval"].value or DEFAULT_AUTO_DISCOVER_S))
         self._discovery_timeout = max(1, int(inputs["DiscoveryTimeout"].value or 4))
-        # Pre-seed cloud config from inputs (the UI can override at runtime).
-        with _registry_lock:
-            _cloud["clientId"] = self._decode(inputs["CloudClientId"].value)
-            secret = self._decode(inputs["CloudClientSecret"].value)
-            if secret:
-                _cloud["clientSecret"] = secret
-            _cloud["redirectBase"] = self._decode(inputs["OAuthRedirectBase"].value)
+        cloud_inputs = {
+            "clientId": self._decode(inputs["CloudClientId"].value).strip(),
+            "clientSecret": self._decode(inputs["CloudClientSecret"].value).strip(),
+            "redirectBase": self._decode(inputs["OAuthRedirectBase"].value).strip(),
+        }
 
         # Restore registries from HSL3 retentive stores BEFORE anything
         # can mutate them: the web server answers requests from its own
@@ -3253,9 +3520,19 @@ class LogicModule:
         self._persist_blocked = True
         try:
             self._load_persisted(store)
+            if not self._envelope_corrupt:
+                self._seed_persist_cache()
         finally:
             if not self._envelope_corrupt:
                 self._persist_blocked = False
+        # Cloud settings: a value filled in on the block's inputs wins
+        # over the stored one (otherwise changing E5..E7 in the GPA had
+        # no effect once anything had been saved); empty inputs leave
+        # what was set in the web UI.
+        with _registry_lock:
+            for k, v in cloud_inputs.items():
+                if v:
+                    _cloud[k] = v
 
         # Register this instance for cross-LBS access (Player / Sound
         # resolve their Host through it) — independent of the web UI.
@@ -3507,7 +3784,7 @@ class LogicModule:
                 pass
             return
         self.listener_port = bound
-        self._clear_error()
+        self._clear_error("PORT_BIND_FAILED")
         try:
             self.fw.set_output("ListenPort", float(bound))
         except Exception:
@@ -3636,7 +3913,7 @@ class LogicModule:
 
     def _post_discovery(self, discovered):
         n = len(discovered)
-        self._clear_error()
+        self._clear_error("DISCOVERY")
         if self.debug is not None:
             self.debug.set("Last discovery", time.strftime("%H:%M:%S"))
             self.debug.set("Discovered", float(n))
@@ -3656,7 +3933,7 @@ class LogicModule:
             np = len(_players)
             ns = len(_stations)
             ng = len(_groups)
-            authed = bool(_cloud.get("accessToken"))
+            authed = _cloud_authorized()
         self.fw.set_output("PlayerCount", float(np))
         self.fw.set_output("StationCount", float(ns))
         self.fw.set_output("GroupCount", float(ng))
@@ -3727,6 +4004,8 @@ class LogicModule:
         # code; absence (or empty) means fall back to the legacy
         # six-store layout and migrate on the next write.
         raw_envelope = _read_str("PersistedRegistry")
+        self._loaded_core_raw = ""
+        self._sounds_from_store = False
         envelope = _safe_json(raw_envelope, None)
         self._envelope_corrupt = bool(raw_envelope.strip()) and not isinstance(envelope, dict)
         if self._envelope_corrupt:
@@ -3753,7 +4032,9 @@ class LogicModule:
             access_data   = envelope.get("access", {})
             # Sounds live in their own store; an envelope written by the
             # short-lived build that bundled them is still honoured.
+            self._loaded_core_raw = raw_envelope
             sounds_data   = _safe_json(_read_str("PersistedSounds"), None)
+            self._sounds_from_store = isinstance(sounds_data, list)
             if sounds_data is None:
                 sounds_data = envelope.get("sounds", [])
         else:
@@ -3853,25 +4134,9 @@ class LogicModule:
             for reg in (_stations, _groups, _sounds):
                 _assign_nums(reg)
 
-    def _persist(self, user_change=False):
-        """Serialize every registry to the single envelope store
-        ``PersistedRegistry``. Must run in node context (set_store is a
-        node-context API).
-
-        One envelope = one atomic write. If the HomeServer loses power
-        mid-write the OS either committed all six registries together
-        or none — never a half-updated inconsistency like the old
-        six-store layout, where a crash between the Players write and
-        the Stations write would leave presets with dangling
-        ``playerId`` references.
-        """
-        if self._persist_blocked:
-            if not (user_change and self._envelope_corrupt):
-                return
-            # The user saw PERSIST_CORRUPT and made a change in the UI:
-            # from now on the current registry is what they want kept.
-            self._envelope_corrupt = False
-            self._persist_blocked = False
+    def _persist_snapshot(self):
+        """(core_json, uploaded sounds, sound signature) of the current
+        registries, or None when serialisation failed."""
         with _registry_lock:
             for reg in (_stations, _groups, _sounds):
                 _assign_nums(reg)
@@ -3909,7 +4174,58 @@ class LogicModule:
                     self.logger.warning("Persist serialization failed: %s", exc)
                 except Exception:
                     pass
+                return None
+        sound_sig = tuple(sorted((sid, name, fn, src, mime, num, len(data))
+                              for sid, name, fn, src, mime, num, data in uploaded))
+        return core_json, uploaded, sound_sig
+
+    def _seed_persist_cache(self):
+        """Right after loading, the stores already hold what _persist
+        would write: remember that, so the first save after a reboot
+        does not rewrite the envelope and up to ~10 MB of sounds for
+        nothing (flash wear, and a large allocation in node context)."""
+        snap = self._persist_snapshot()
+        if snap is None:
+            return
+        core_json, _uploaded, sound_sig = snap
+        # Compare by value: loading normalises some fields (an int
+        # expiresAt comes back as 0.0), which changes the text but not
+        # what would be stored.
+        same = False
+        if self._loaded_core_raw:
+            try:
+                same = json.loads(core_json) == json.loads(self._loaded_core_raw)
+            except ValueError:
+                same = False
+        if same:
+            self._persisted_core = core_json
+        if self._sounds_from_store:
+            self._persisted_sound_sig = sound_sig
+
+    def _persist(self, user_change=False):
+        """Serialize every registry to the single envelope store
+        ``PersistedRegistry``. Must run in node context (set_store is a
+        node-context API).
+
+        One envelope = one atomic write. If the HomeServer loses power
+        mid-write the OS either committed all six registries together
+        or none — never a half-updated inconsistency like the old
+        six-store layout, where a crash between the Players write and
+        the Stations write would leave presets with dangling
+        ``playerId`` references.
+        """
+        if self._persist_blocked:
+            if not (user_change and self._envelope_corrupt):
                 return
+            # The user saw PERSIST_CORRUPT and made a change in the UI:
+            # from now on the current registry is what they want kept.
+            self._envelope_corrupt = False
+            self._persist_blocked = False
+            self._clear_error("PERSIST_CORRUPT")
+        snap = self._persist_snapshot()
+        if snap is None:
+            return
+        core_json, uploaded, sound_sig = snap
         if core_json != self._persisted_core:
             try:
                 self.fw.set_store(
@@ -3929,8 +4245,6 @@ class LogicModule:
                 except Exception:
                     pass
             self._legacy_to_clear = False
-        sound_sig = tuple(sorted((sid, name, fn, src, mime, num, len(data))
-                                 for sid, name, fn, src, mime, num, data in uploaded))
         if sound_sig != self._persisted_sound_sig:
             import base64 as _b64
             payload = [{
@@ -3961,13 +4275,17 @@ class LogicModule:
 
     def _write_error(self, msg):
         self._has_error = True
+        self._error_code = msg
         self.fw.set_output("LastError", msg.encode("iso-8859-15", "replace"))
 
-    def _clear_error(self):
-        """LastError is "empty when healthy" — cleared once the failing
-        thing (discovery, HTTP bind) works again."""
-        if self._has_error:
+    def _clear_error(self, source):
+        """LastError is "empty when healthy" — cleared once the thing
+        that failed works again. Only that thing may clear it: a good
+        discovery scan says nothing about a port that is still taken or
+        a saved registry that could not be read."""
+        if self._has_error and self._error_code.startswith(source):
             self._has_error = False
+            self._error_code = ""
             self.fw.set_output("LastError", b"")
 
     def _decode(self, value):
@@ -3987,7 +4305,9 @@ class LogicModule:
                 "playerCount": len(_players),
                 "stationCount": len(_stations),
                 "groupCount": len(_groups),
-                "cloudAuthorized": bool(_cloud.get("accessToken")),
+                "cloudAuthorized": _cloud_authorized(),
+                "persistCorrupt": bool(self._envelope_corrupt),
+                "lastError": self._error_code if self._has_error else "",
                 "lastDiscoveryAt": (time.strftime("%Y-%m-%dT%H:%M:%S",
                                                   time.localtime(self._last_discovery_at))
                                     if self._last_discovery_at else None),
@@ -4219,7 +4539,7 @@ class LogicModule:
         ip = rec.get("ip", "")
         if not ip:
             raise ValueError("player has no IP — run discovery first")
-        favorites = browse_content(ip, "FV:2", count=200)
+        favorites = browse_content(ip, "FV:2", count=500, raise_errors=True)
         sources = browse_content(ip, "AI:", count=20)
 
         zone = rec.get("zoneName") or rec.get("name") or rec.get("ip") or "Player"
@@ -4259,7 +4579,7 @@ class LogicModule:
         ip = rec.get("ip", "")
         if not ip:
             raise ValueError("player has no IP — run discovery first")
-        items = browse_content(ip, "SQ:", count=200)
+        items = browse_content(ip, "SQ:", count=500, raise_errors=True)
         return {"ok": True, "playerId": pid, "playlists": items}
 
     def api_update_station(self, sid, body):
@@ -4356,6 +4676,15 @@ class LogicModule:
                         "no free per-player slot on this player (all {} are taken); "
                         "remove one first".format(PER_PLAYER_PRESET_SLOTS))
                 slot = free[0]
+            old = next((p for p in current if int(p.get("slot") or 0) == slot), None)
+            if old is not None and old.get("uri") == uri:
+                # Renaming in the UI sends only name + uri: keep the
+                # music-service metadata (Spotify / TuneIn / Apple need
+                # it to play) unless the request replaces it.
+                if "metadata" not in body:
+                    metadata = old.get("metadata") or ""
+                if "type" not in body:
+                    ptype = old.get("type") or ""
             presets = [p for p in current if int(p.get("slot") or 0) != slot]
             if name and uri:
                 presets.append({"slot": slot, "name": name, "uri": uri,
@@ -4478,7 +4807,7 @@ class LogicModule:
                     "clientId": _cloud.get("clientId", ""),
                     "clientSecretSet": bool(_cloud.get("clientSecret")),
                     "redirectBase": _cloud.get("redirectBase", ""),
-                    "authorized": bool(_cloud.get("accessToken")),
+                    "authorized": _cloud_authorized(),
                     "expiresIn": expires_in,
                 },
             }
@@ -4559,8 +4888,14 @@ class LogicModule:
             raise ValueError(
                 "audio exceeds {} bytes".format(MAX_SOUND_BYTES)
             )
+        mime = _sniff_audio_mime(data)
+        if not mime:
+            raise ValueError("not an audio file Sonos can play "
+                             "(MP3, WAV, AAC/M4A, OGG or FLAC)")
         filename = (body.get("filename") or "").strip() or (name + ".bin")
-        mime = (body.get("mime") or "").strip() or _guess_audio_mime(filename)
+        # The filename ends up in the URL the speaker fetches; keep it
+        # to plain characters (the id in the path keeps it unique).
+        filename = re.sub(r"[^A-Za-z0-9._ -]", "_", filename)[:80] or "sound"
         rec = {
             "id":       "",
             "name":     name,
@@ -4590,13 +4925,15 @@ class LogicModule:
             rec = _sounds.get(sid)
             if rec is None:
                 raise ValueError("unknown sound id")
+            name = None
             if "name" in body:
-                v = (body["name"] or "").strip()
-                if not v:
+                name = (body["name"] or "").strip()
+                if not name:
                     raise ValueError("name cannot be empty")
-                rec["name"] = v
             if "index" in body:
-                _set_num(_sounds, rec, body["index"])
+                _set_num(_sounds, rec, body["index"])   # last check that can fail
+            if name is not None:
+                rec["name"] = name
         self._sync_async()
         return {"ok": True, "sound": _public_sound(rec)}
 

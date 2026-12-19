@@ -94,7 +94,7 @@ sends to the wired KNX group address with the configured DPT.
 | 5/0/100 | 16.001 | `ZoneName`  | The Sonos Zone Name from the Sonos app ("Living Room"). Updated on every Tick — picks up app-side renames within one poll interval. |
 | 5/0/101 | 1.002  | `Online`    | 1 = player responded recently |
 | 5/0/102 | 1.002  | `Subscribed`| 1 = both AVTransport + RenderingControl UPnP subscriptions alive |
-| 5/0/103 | 16.001 | `LastError` | Last error code (`UNREACHABLE`, UPnP fault code, `PRESET_NOT_FOUND`, `NO_PRESETS`, `GROUP_PARTIAL`, `SOUND_NOT_FOUND`, `HOST_IDENTITY_MISMATCH`, `EXCEPTION: …`). Empty when healthy. |
+| 5/0/103 | 16.001 | `LastError` | Last error code (`UNREACHABLE`, UPnP fault code, `PRESET_NOT_FOUND`, `NO_PRESETS`, `GROUP_PARTIAL`, `GROUP_MASTER_UNREACHABLE`, `SOUND_NOT_FOUND`, `HOST_IDENTITY_MISMATCH`, `EXCEPTION: …`). Empty when healthy. |
 
 ### Playback state
 
