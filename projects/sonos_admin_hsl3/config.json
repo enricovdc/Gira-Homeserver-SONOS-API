@@ -4,16 +4,17 @@
     "context": "sonos.bridge",
     "category": "Multimedia\\Sonos",
     "name": "Sonos Admin",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "hsl_filename": "22001_sonos_admin.hsl",
     "inputs": [
-      { "type": "number", "identifier": "HttpPort",             "init_value": 8080, "label": "Admin HTTP Port" },
+      { "type": "destination_port", "identifier": "HttpPort",   "init_value": 8080, "label": "Admin HTTP Port" },
       { "type": "number", "identifier": "AutoDiscoverInterval", "init_value": 300,  "label": "Auto Discover Interval seconds" },
       { "type": "number", "identifier": "TriggerDiscovery",     "init_value": 0,    "label": "Trigger Discovery Now" },
       { "type": "number", "identifier": "DiscoveryTimeout",     "init_value": 4,    "label": "Discovery Timeout seconds" },
       { "type": "string", "identifier": "CloudClientId",        "init_value": "",   "label": "Sonos Cloud Client ID optional" },
       { "type": "string", "identifier": "CloudClientSecret",    "init_value": "",   "label": "Sonos Cloud Client Secret optional" },
-      { "type": "string", "identifier": "OAuthRedirectBase",    "init_value": "",   "label": "OAuth Redirect Base URL optional" }
+      { "type": "string", "identifier": "OAuthRedirectBase",    "init_value": "",   "label": "OAuth Redirect Base URL optional" },
+      { "type": "base_path", "identifier": "WebBasePath",       "init_value": "sonos", "label": "HS Web Base Path" }
     ],
     "outputs": [
       { "type": "number", "identifier": "ListenPort",          "init_value": 0,  "label": "Admin Listener Port" },
@@ -52,7 +53,8 @@
           { "label": "Suche Timeout Sekunden" },
           { "label": "Sonos Cloud Client ID optional" },
           { "label": "Sonos Cloud Client Secret optional" },
-          { "label": "OAuth Redirect Basis URL optional" }
+          { "label": "OAuth Redirect Basis URL optional" },
+          { "label": "HS Web Basis-Pfad" }
         ],
         "translation_outputs": [
           { "label": "Admin Listener Port" },

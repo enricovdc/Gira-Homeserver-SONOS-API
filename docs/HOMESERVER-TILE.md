@@ -6,7 +6,57 @@ with tiles grouped under headings like *Information*, *Configurations*,
 *Diagnostics*, *System*. Each tile is one `<a class="box">` element.
 You can add a tile that opens the Sonos Admin web UI in one click.
 
-There are three paths, in order of integrator effort:
+There are three paths, in order of integrator effort. First, though,
+the simplest option: let the HomeServer itself serve the Admin.
+
+## Via the HomeServer's own HTTPS forwarding (`https://<HS>/sonos/`)
+
+Since version 1.1.0 the Admin block declares the two HSL3 input types
+the HomeServer uses for web forwarding:
+
+| Input | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| E1 `HttpPort` | `destination_port` | 8080 | Port the HS forwards to (the Admin's own port). Never 0 — the HS then answers 503. |
+| E8 `WebBasePath` | `base_path` | `sonos` | Path on the HS: `https://<HS>/sonos/`. |
+
+The HomeServer then forwards `https://<HS>/sonos/…` to the Admin, with
+the HomeServer's own address and certificate — so the Admin opens on
+the same HTTPS address as the HS itself, and can be linked from a tile
+or the visualisation without mixed-content or port problems.
+
+**Security.** These forwarded URLs are *not* behind the HomeServer
+login, and a HS is often reachable from the internet. The Admin
+therefore keeps them locked (403) until you set a password in its web
+UI, section *Remote access via the HomeServer* (open it once on the LAN:
+`http://<homeserver-ip>:8080/`). After that, `https://<HS>/sonos/`
+shows a login page; a session lasts 30 days, or until the password is
+changed or the HS restarts. After 10 wrong passwords in 15 minutes all
+logins via the HS are refused for the rest of that window. LAN access
+on port 8080 stays password-free, and Sonos speakers keep fetching
+sound clips from port 8080 directly.
+
+How the Admin recognises a forwarded request: the HS proxy connects
+from the HomeServer itself (loopback or its own address); proxy headers
+(`X-Forwarded-*`, `Forwarded`) or the `/sonos` path prefix count as
+well. It works whether or not the HS strips the prefix.
+
+**First test on a real HomeServer** (this path is built from the SDK
+generator and community modules; Gira's own doc only has one sentence
+on it, with the two descriptions swapped):
+
+1. Import the new `22001_sonos_admin.hslz`, update the block, transfer
+   the project. Leave E1 = 8080 and E8 = `sonos`.
+2. Open `https://<homeserver-ip>/sonos/` — expect the "locked" page.
+   404 means the HS set up no forwarding; 503 means it forwards to a
+   port nobody listens on (check the debug page: *Listener port*).
+3. Debug page of the block: *Remote requests* counts up and
+   *Remote last request* shows exactly what the HS sent (path with or
+   without `/sonos`, client address, proxy headers).
+4. On the LAN UI set a password, then log in via `https://…/sonos/`
+   and check that adding/removing a preset works.
+
+For a tile, use `https://<homeserver-ip>/sonos/` as the `href`.
+
 
 ## Path 1 — Iframe-embed the standalone tile page
 
@@ -49,7 +99,7 @@ The Admin block also exposes `/tile.fragment` which returns the bare
 
 If you can't modify the landing page HTML at all but can still place
 visualisation widgets, write a one-shot logic block that reads
-`http://localhost:8080/info` once at HS startup and writes the
+`http://<homeserver-ip>:8080/api/info` once at HS startup and writes the
 `adminUrl` field into a string data point bound to a visualisation
 text widget. The end user clicks the URL.
 

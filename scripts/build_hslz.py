@@ -102,9 +102,10 @@ def verify_hsl_field_count(hsl_path: Path, n_inputs: int, n_outputs: int) -> boo
               <out_labels> | "version" | <flag1> | <flag2>
 
     Field count = 4 + n_inputs + 1 + n_outputs + 1 + 2 = 8 + n_in + n_out.
-    The two trailing flags are not documented in the public SDK doc but
-    are emitted by every generator run. The SKILL.md formula omits them
-    so this check uses the empirically-correct HSL3 formula."""
+    The two trailing fields are the 1-based numbers of the input of type
+    ``destination_port`` and of type ``base_path`` (0 when absent) — read
+    from the SDK 3.0 generator. The HomeServer sets up its HTTPS
+    forwarding from them; ``|0|0`` means no forwarding."""
     expected = 8 + n_inputs + n_outputs
     try:
         with hsl_path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -119,6 +120,27 @@ def verify_hsl_field_count(hsl_path: Path, n_inputs: int, n_outputs: int) -> boo
     except OSError as e:
         print(f"  WARNING: could not open .hsl for verification: {e}")
     return True
+
+
+def verify_forwarding_slots(hsl_path: Path, config_json: Path) -> bool:
+    """When the config declares base_path / destination_port inputs, the
+    record-5000 tail must name them. A tail of |0|0 makes the HomeServer
+    skip the forwarding (404 on https://<HS>/<base>/)."""
+    with config_json.open() as fh:
+        inputs = json.load(fh)["module"].get("inputs", [])
+    want_dp = next((i for i, x in enumerate(inputs, 1) if x.get("type") == "destination_port"), 0)
+    want_bp = next((i for i, x in enumerate(inputs, 1) if x.get("type") == "base_path"), 0)
+    if not (want_dp or want_bp):
+        return True
+    with hsl_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.startswith("5000|"):
+                tail = line.rstrip("\n").split("|")[-2:]
+                ok = tail == [str(want_dp), str(want_bp)]
+                print(f"  HS forwarding slots: destination_port=E{tail[0]} base_path=E{tail[1]}"
+                      + ("" if ok else f"  WARNING: expected E{want_dp}/E{want_bp}"))
+                return ok
+    return False
 
 
 def count_io(config_json: Path) -> tuple[int, int]:
@@ -256,6 +278,7 @@ def main() -> int:
             if run_generator(gen_path, py39, config_json, target_hsl):
                 hsl_produced = target_hsl
                 verify_hsl_field_count(target_hsl, n_in, n_out)
+                verify_forwarding_slots(target_hsl, config_json)
         else:
             print("  generator not found (set GIRA_HSL3_GEN); copying Python source as fallback.")
             shutil.copy(py_src, DIST_DIR / py_src.name)

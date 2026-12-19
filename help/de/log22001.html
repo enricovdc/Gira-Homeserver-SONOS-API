@@ -55,13 +55,14 @@
   <h2 class="t-line"><a id="auto_index_anchor_2_"></a><span class="t-chapter">2.</span><span class="t-text">Eingaenge</span></h2>
   <table class="table-in">
     <tr><td class="io-nr center">E#</td><td class="io-name">Name</td><td class="io-init center">Init</td><td class="io-descr">Beschreibung</td></tr>
-    <tr><td class="io-nr input center">E1</td><td class="io-name">HttpPort</td><td class="io-init center">8080</td><td class="io-descr">Bevorzugter Admin HTTP-Port. Faellt auf 8081-8083 zurueck.</td></tr>
+    <tr><td class="io-nr input center">E1</td><td class="io-name">HttpPort</td><td class="io-init center">8080</td><td class="io-descr">Admin HTTP-Port (Eingangstyp <em>Ziel-Port</em>). Der HomeServer leitet zusaetzlich https://&lt;HS&gt;/&lt;E8&gt;/ an diesen Port weiter. Nie 0 (sonst antwortet der HS mit 503). Ist der Port belegt, weicht der Admin auf 8081-8083 aus; die HS-Weiterleitung zeigt aber weiter auf diesen Wert, die Debug-Seite meldet dann PORT MISMATCH.</td></tr>
     <tr><td class="io-nr input center">E2</td><td class="io-name">AutoDiscoverInterval</td><td class="io-init center">300</td><td class="io-descr">Periodischer SSDP-Suchzyklus in Sekunden. Minimum 60.</td></tr>
     <tr><td class="io-nr input center">E3</td><td class="io-name">TriggerDiscovery</td><td class="io-init center">0</td><td class="io-descr">Startet sofortige SSDP-Suche.</td></tr>
     <tr><td class="io-nr input center">E4</td><td class="io-name">DiscoveryTimeout</td><td class="io-init center">4</td><td class="io-descr">Wartezeit pro Suche in Sekunden.</td></tr>
     <tr><td class="io-nr input center">E5</td><td class="io-name">CloudClientId</td><td class="io-init string center"></td><td class="io-descr">Sonos Developer Client ID. Optional.</td></tr>
     <tr><td class="io-nr input center">E6</td><td class="io-name">CloudClientSecret</td><td class="io-init string center"></td><td class="io-descr">Sonos Developer Client Secret. Optional.</td></tr>
     <tr><td class="io-nr input center">E7</td><td class="io-name">OAuthRedirectBase</td><td class="io-init string center"></td><td class="io-descr">Externe URL des HomeServers, z.B. http://192.168.1.10:8080.</td></tr>
+    <tr><td class="io-nr input center">E8</td><td class="io-name">WebBasePath</td><td class="io-init string center">sonos</td><td class="io-descr">Basis-Pfad (Eingangstyp <em>Basis-Pfad</em>), unter dem der HomeServer per HTTPS an den Admin weiterleitet: https://&lt;HS&gt;/sonos/ — mit Adresse und Zertifikat des HomeServers. Diese weitergeleiteten Adressen sind nicht durch die HomeServer-Anmeldung geschuetzt; der Admin sperrt sie deshalb, bis in der Web-UI (Bereich <em>Remote access</em>) ein Passwort gesetzt ist. Lokaler Zugriff ueber Port 8080 bleibt ohne Passwort.</td></tr>
   </table>
 </div>
 
@@ -84,11 +85,11 @@
   <h2 class="t-line"><a id="auto_index_anchor_4_"></a><span class="t-chapter">4.</span><span class="t-text">Sonstiges</span></h2>
   <table class="table-logic-info">
     <tr><td>LBS</td><td>22001</td></tr>
-    <tr><td>Version</td><td>1.0.0</td></tr>
+    <tr><td>Version</td><td>1.1.0</td></tr>
     <tr><td>Firmware</td><td>HSL3, HS 4.13 oder neuer</td></tr>
     <tr><td>Externe Bibliotheken</td><td>requests (gebuendelt)</td></tr>
     <tr><td>Netzwerk</td><td>TCP 8080 eingehend (Web-UI), UDP 1900 (SSDP), HTTPS ausgehend (OAuth)</td></tr>
-    <tr><td>UI URL</td><td>http://&lt;homeserver-ip&gt;:8080/</td></tr>
+    <tr><td>UI URL</td><td>http://&lt;homeserver-ip&gt;:8080/ (LAN) &middot; https://&lt;homeserver&gt;/sonos/ (ueber den HomeServer, Passwort)</td></tr>
     <tr><td>Historie</td><td>Ersetzt die zuvor getrennten LBS 22001 (Discover) und LBS 22002 (Admin).</td></tr>
   </table>
 </div>

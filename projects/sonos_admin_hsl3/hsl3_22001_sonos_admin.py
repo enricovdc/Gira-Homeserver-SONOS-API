@@ -112,6 +112,135 @@ _player_defaults = {
 _admin_instance_ref = {"instance": None}   # Wrapped in dict so swap is atomic.
 
 
+# ---------------------------------------------------------------------------
+# Remote access through the HomeServer's own HTTPS forwarding.
+#
+# HSL3 inputs of type ``base_path`` (string) and ``destination_port``
+# (number) make the HomeServer forward https://<HS>/<base_path>/… to
+# this block's HTTP port, with the HS's own address and certificate.
+# Those forwarded URLs are NOT behind the HomeServer login — and a HS
+# is often reachable from the internet — so every request that comes
+# in through that forwarding needs the Admin's own password. Direct
+# LAN access on http://<HS>:8080/ is unchanged.
+# ---------------------------------------------------------------------------
+
+WEB_BASE_PATH_DEFAULT = "sonos"
+SESSION_COOKIE = "sonos_admin_session"
+SESSION_TTL_S = 30 * 24 * 3600
+MAX_SESSIONS = 32
+LOGIN_FAIL_WINDOW_S = 900
+LOGIN_FAIL_MAX = 10
+LOGIN_FAIL_DELAY_S = 1.0
+PW_MIN_LEN = 8
+PBKDF2_ITERATIONS = 60000
+# Headers a reverse proxy adds; their presence marks a forwarded request.
+_FORWARD_HEADERS = ("X-Forwarded-For", "X-Forwarded-Host",
+                    "X-Forwarded-Proto", "Forwarded", "X-Real-IP")
+
+_web_access = {"pwHash": "", "salt": ""}   # persisted in the envelope
+_auth_lock = threading.Lock()
+_sessions = {}         # token -> monotonic expiry (in memory: reboot = log in again)
+_login_failures = []   # monotonic timestamps of recent failed logins
+
+
+def _normalize_base_path(value):
+    """'/Sonos/ ' -> 'Sonos'. Only URL-path-safe characters survive."""
+    s = value.decode("iso-8859-15", "replace") if isinstance(value, bytes) else str(value or "")
+    s = s.strip().strip("/").strip()
+    return re.sub(r"[^A-Za-z0-9._~/-]", "", s)
+
+
+def _hash_password(password, salt_hex):
+    import hashlib
+    return hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex),
+        PBKDF2_ITERATIONS,
+    ).hex()
+
+
+def remote_password_set():
+    with _registry_lock:
+        return bool(_web_access.get("pwHash"))
+
+
+def set_remote_password(password):
+    """Set (or with "" clear) the remote-access password. Every
+    existing session is dropped either way."""
+    import os
+    if password:
+        if len(password) < PW_MIN_LEN:
+            raise ValueError("password must be at least {} characters".format(PW_MIN_LEN))
+        salt = os.urandom(16).hex()
+        pw_hash = _hash_password(password, salt)
+    else:
+        salt, pw_hash = "", ""
+    with _registry_lock:
+        _web_access["salt"] = salt
+        _web_access["pwHash"] = pw_hash
+    with _auth_lock:
+        _sessions.clear()
+
+
+def check_remote_password(password):
+    """Constant-time password check with a global brake: after
+    LOGIN_FAIL_MAX failures inside LOGIN_FAIL_WINDOW_S every further
+    attempt is refused until the window has passed. Returns
+    "ok", "bad" or "locked"."""
+    import hmac
+    now = time.monotonic()
+    with _auth_lock:
+        _login_failures[:] = [t for t in _login_failures if now - t < LOGIN_FAIL_WINDOW_S]
+        if len(_login_failures) >= LOGIN_FAIL_MAX:
+            return "locked"
+    with _registry_lock:
+        salt = _web_access.get("salt") or ""
+        stored = _web_access.get("pwHash") or ""
+    ok = False
+    if stored and salt and isinstance(password, str) and password:
+        try:
+            ok = hmac.compare_digest(_hash_password(password, salt), stored)
+        except ValueError:
+            ok = False
+    if not ok:
+        with _auth_lock:
+            _login_failures.append(now)
+        return "bad"
+    return "ok"
+
+
+def new_session():
+    import secrets
+    token = secrets.token_urlsafe(32)
+    now = time.monotonic()
+    with _auth_lock:
+        for t, exp in list(_sessions.items()):
+            if exp <= now:
+                del _sessions[t]
+        while len(_sessions) >= MAX_SESSIONS:
+            # Drop the session closest to expiry (= the oldest).
+            del _sessions[min(_sessions, key=_sessions.get)]
+        _sessions[token] = now + SESSION_TTL_S
+    return token
+
+
+def session_valid(token):
+    if not token:
+        return False
+    with _auth_lock:
+        exp = _sessions.get(token)
+        if exp is None:
+            return False
+        if exp <= time.monotonic():
+            del _sessions[token]
+            return False
+        return True
+
+
+def drop_session(token):
+    with _auth_lock:
+        _sessions.pop(token, None)
+
+
 def get_player_defaults():
     """Return a snapshot copy of the project-wide player tunable
     defaults. LBS 22000 + LBS 22002 layer per-player overrides on
@@ -1383,28 +1512,54 @@ input.num { width: 64px; font-weight: bold; }
   </section>
 
   <section>
+    <h2>Remote access via the HomeServer</h2>
+    <p class="muted">
+      The HomeServer forwards <code id="ra-url">https://&lt;homeserver&gt;/sonos/</code>
+      to this page, over HTTPS with the HomeServer&apos;s own address and
+      certificate (inputs E1 <em>port</em> and E8 <em>base path</em> of this
+      block). That address is <strong>not</strong> protected by the
+      HomeServer login and may be reachable from the internet, so it stays
+      locked until you set a password here. Access on the local network
+      (port 8080) needs no password and is unchanged.
+    </p>
+    <div class="grid">
+      <label>Status</label><div id="ra-status" class="muted">Loading...</div>
+      <label for="ra-pw">New password (min. 8 characters)</label><input id="ra-pw" type="password" autocomplete="new-password">
+    </div>
+    <div class="row">
+      <button id="ra-save">Set password</button>
+      <button id="ra-clear" class="secondary">Remove password (lock)</button>
+      <button id="ra-logout" class="secondary" style="display:none">Log out</button>
+    </div>
+    <div id="ra-last" class="muted"></div>
+  </section>
+
+  <section>
     <h2>Diagnostics</h2>
     <div class="muted" id="diag">Loading...</div>
   </section>
 </div>
 <div class="footer1">
   <div class="left">Sonos Admin &middot; LBS 22001</div>
-  <div class="right"><a href="/info" target="_blank">/info</a></div>
+  <div class="right"><a data-href="/api/info" target="_blank">/api/info</a></div>
 </div>
 <div class="footer2">
-  <a href="/api/players">/api/players</a>
-  <a href="/api/stations">/api/stations</a>
-  <a href="/api/cloud">/api/cloud</a>
-  <a href="/api/player-defaults">/api/player-defaults</a>
-  <a href="/api/sounds">/api/sounds</a>
-  <a href="/tile.html">/tile.html</a>
+  <a data-href="/api/players">/api/players</a>
+  <a data-href="/api/stations">/api/stations</a>
+  <a data-href="/api/cloud">/api/cloud</a>
+  <a data-href="/api/player-defaults">/api/player-defaults</a>
+  <a data-href="/api/sounds">/api/sounds</a>
+  <a data-href="/tile.html">/tile.html</a>
 </div>
 </div>
 </div>
 <div id="toast" class="toast"></div>
 
 <script>
-const BASE = location.origin;
+// Page base: '' on http://<hs>:8080/, '/sonos' when the HomeServer
+// forwards https://<hs>/sonos/ — with or without the trailing slash.
+const BASE = location.pathname.replace(/\/(index\.html)?$/, '');
+document.querySelectorAll('a[data-href]').forEach(a => { a.href = BASE + a.dataset.href; });
 function toast(msg, err) {
   const t = document.getElementById('toast');
   t.textContent = msg; t.className = 'toast' + (err ? ' error' : '');
@@ -1414,6 +1569,7 @@ async function api(method, path, body) {
   const opts = { method, headers: { 'Content-Type': 'application/json' } };
   if (body) opts.body = JSON.stringify(body);
   const res = await fetch(BASE + path, opts);
+  if (res.status === 401) { location.href = BASE + '/'; throw new Error('Login required'); }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.message || ('HTTP ' + res.status));
   return data;
@@ -1639,7 +1795,7 @@ async function refreshCloud() {
   const r = await api('GET', '/api/cloud');
   document.getElementById('c-id').value = r.cloud.clientId || '';
   document.getElementById('c-secret').value = (r.cloud.clientSecretSet ? '(set)' : '');
-  document.getElementById('c-redirect').value = r.cloud.redirectBase || location.origin;
+  document.getElementById('c-redirect').value = r.cloud.redirectBase || (location.origin + BASE);
   document.getElementById('c-state').textContent =
     r.cloud.authorized ? 'Authorized; token expires in ' + r.cloud.expiresIn + 's' : 'Not authorized';
 }
@@ -1677,8 +1833,35 @@ async function refreshSounds() {
       '</td></tr>';
   }
 }
+async function refreshRemote() {
+  const r = await api('GET', '/api/remote-access');
+  document.getElementById('ra-url').textContent = r.url || '(off: base path E8 is empty)';
+  document.getElementById('ra-status').textContent = r.status;
+  const l = r.lastRequest || {};
+  document.getElementById('ra-last').innerHTML = r.requests
+    ? 'Forwarded requests seen: <code>' + r.requests + '</code> &middot; last: <code>' +
+      esc((l.method || '') + ' ' + (l.path || '') + ' from ' + (l.client || '') +
+          (l.forwardHeaders ? ' [' + l.forwardHeaders + ']' : '')) + '</code>'
+    : 'No request has come in through the HomeServer forwarding yet.';
+}
+document.getElementById('ra-save').addEventListener('click', async () => {
+  const pw = document.getElementById('ra-pw').value;
+  try { await api('PUT', '/api/remote-access', { password: pw });
+        document.getElementById('ra-pw').value = ''; toast('Password set'); refreshRemote(); }
+  catch (e) { toast(e.message, true); }
+});
+document.getElementById('ra-clear').addEventListener('click', async () => {
+  if (!confirm('Remove the password? Remote access through the HomeServer is then locked.')) return;
+  try { await api('PUT', '/api/remote-access', { clear: true }); toast('Remote access locked'); refreshRemote(); }
+  catch (e) { toast(e.message, true); }
+});
+document.getElementById('ra-logout').addEventListener('click', async () => {
+  try { await fetch(BASE + '/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' } }); }
+  finally { location.href = BASE + '/'; }
+});
 async function refreshDiag() {
   const r = await api('GET', '/api/info');
+  document.getElementById('ra-logout').style.display = r.remote ? '' : 'none';
   document.getElementById('diag').innerHTML =
     'Listener port: <code>' + r.listenPort + '</code> &middot; ' +
     'Players: <code>' + r.playerCount + '</code> &middot; ' +
@@ -1910,7 +2093,7 @@ document.addEventListener('change', async (ev) => {
 async function refreshAll() {
   try { await refreshPlayers(); await refreshStations(); await refreshGroups();
         await refreshSounds(); await refreshPlayerDefaults();
-        await refreshCloud(); await refreshDiag(); }
+        await refreshCloud(); await refreshRemote(); await refreshDiag(); }
   catch (e) { toast(e.message, true); }
 }
 document.addEventListener('change', async (ev) => {
@@ -2220,7 +2403,7 @@ document.getElementById('c-save').addEventListener('click', async () => {
   catch (e) { toast(e.message, true); }
 });
 document.getElementById('c-authorize').addEventListener('click', () => {
-  location.href = '/oauth/start';
+  location.href = BASE + '/oauth/start';
 });
 
 refreshAll();
@@ -2244,6 +2427,62 @@ def _icon_svg():
         '<circle cx="12" cy="30" r="6" fill="none" stroke="#505050" stroke-width="1.5"/>'
         '<circle cx="12" cy="30" r="2" fill="#505050"/>'
         '</svg>'
+    )
+
+
+_SMALL_PAGE_CSS = (
+    "body{margin:0;background:#e6e6e6;color:#202020;"
+    "font-family:'Univers Next W1G','Verdana','Helvetica','Arial',sans-serif;font-size:14px}"
+    ".box{max-width:420px;margin:60px auto;background:#fff;padding:30px}"
+    "h1{margin:0 0 20px;font-weight:normal;font-size:28px}"
+    "input{width:100%;box-sizing:border-box;padding:8px;font-size:14px;"
+    "border:1px solid #c0c0c0;margin-bottom:12px}"
+    "button{background:#BACE00;color:#fff;border:0;padding:9px 18px;font-size:14px;cursor:pointer}"
+    ".err{color:#c00000;min-height:20px;margin-top:10px}"
+    ".muted{color:#808080;font-size:12px}"
+)
+
+
+def _login_page():
+    """Login form for requests that arrive through the HomeServer's
+    HTTPS forwarding. Posts JSON (the API's CSRF rule) to <base>/login,
+    where <base> is derived from the page's own URL so it works with
+    or without the HS stripping the base path."""
+    return (
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+        "<title>Sonos Admin login</title><style>" + _SMALL_PAGE_CSS + "</style></head>"
+        "<body><div class=\"box\"><h1>Sonos Admin</h1>"
+        "<form id=\"f\"><input id=\"pw\" type=\"password\" placeholder=\"Password\" "
+        "autocomplete=\"current-password\" autofocus>"
+        "<button type=\"submit\">Log in</button><div class=\"err\" id=\"e\"></div></form>"
+        "<p class=\"muted\">Remote access through the HomeServer. The password is set "
+        "in the Sonos Admin on the local network (section Remote access).</p></div>"
+        "<script>"
+        "const BASE=location.pathname.replace(/\\/(index\\.html|login)?$/,'');"
+        "document.getElementById('f').addEventListener('submit',async ev=>{"
+        "ev.preventDefault();const e=document.getElementById('e');e.textContent='';"
+        "try{const r=await fetch(BASE+'/login',{method:'POST',"
+        "headers:{'Content-Type':'application/json'},credentials:'same-origin',"
+        "body:JSON.stringify({password:document.getElementById('pw').value})});"
+        "const d=await r.json().catch(()=>({}));"
+        "if(r.ok){location.href=BASE+'/';}else{e.textContent=d.message||('HTTP '+r.status);}"
+        "}catch(x){e.textContent=String(x);}});"
+        "</script></body></html>"
+    )
+
+
+def _remote_locked_page():
+    return (
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+        "<title>Sonos Admin</title><style>" + _SMALL_PAGE_CSS + "</style></head>"
+        "<body><div class=\"box\"><h1>Sonos Admin</h1>"
+        "<p>Remote access through the HomeServer is reachable, but no password "
+        "has been set yet, so it stays locked.</p>"
+        "<p>Open the Sonos Admin on the local network "
+        "(<code>http://&lt;homeserver-ip&gt;:8080/</code>), section "
+        "<b>Remote access</b>, and set a password.</p></div></body></html>"
     )
 
 
@@ -2308,7 +2547,16 @@ class _AdminHandler(BaseHTTPRequestHandler):
 
     server_version = "SonosAdmin/1.0"
 
-    def _send(self, status, body, ctype="application/json; charset=utf-8"):
+    # Requests through the HS forwarding that need no login.
+    _PUBLIC_REMOTE = ("/login", "/logout", "/icon.svg")
+    # First path segments of our own routes; a base path equal to one
+    # of them is never stripped (it would shadow a real route).
+    _RESERVED_SEGMENTS = ("api", "sounds", "oauth", "login", "logout",
+                          "tile.html", "tile.fragment", "icon.svg", "index.html")
+    _remote = False
+
+    def _send(self, status, body, ctype="application/json; charset=utf-8",
+              headers=None):
         if isinstance(body, (dict, list)):
             body = json.dumps(body).encode("utf-8")
         elif isinstance(body, str):
@@ -2317,8 +2565,89 @@ class _AdminHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or ()):
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+
+    # --- Remote-access gate -----------------------------------------------
+    def _prepare(self):
+        """Work out the path to route on and apply the remote-access
+        gate. Returns the path, or None when a response (login page,
+        401, 403) has already been sent.
+
+        Whether the HomeServer strips /<base_path> before forwarding
+        is not documented, so both forms are accepted."""
+        admin = self.server.admin
+        raw = urllib.parse.urlparse(self.path).path or "/"
+        path = raw
+        base = getattr(admin, "web_base_path", "") or ""
+        prefix_seen = False
+        if base and base.split("/")[0] not in self._RESERVED_SEGMENTS:
+            prefix = "/" + base
+            if raw == prefix or raw.startswith(prefix + "/"):
+                path = raw[len(prefix):] or "/"
+                prefix_seen = True
+        client_ip = self.client_address[0] if self.client_address else ""
+        self._remote = admin.is_forwarded(client_ip, self.headers, prefix_seen)
+        if not self._remote:
+            return path
+        admin.note_remote_request(self.command, raw, client_ip, self.headers)
+        if path in self._PUBLIC_REMOTE:
+            return path
+        wants_html = self.command == "GET" and not path.startswith("/api/")
+        if not remote_password_set():
+            if wants_html:
+                self._send(403, _remote_locked_page(), "text/html; charset=utf-8")
+            else:
+                self._err(403, "REMOTE_LOCKED",
+                          "set a remote-access password in the admin UI on the LAN first")
+            return None
+        if session_valid(self._session_token()):
+            return path
+        if wants_html:
+            # Served in place (no redirect): the page works out its own
+            # base URL from location, whatever prefix the HS uses.
+            self._send(401, _login_page(), "text/html; charset=utf-8")
+        else:
+            self._err(401, "LOGIN_REQUIRED", "log in first")
+        return None
+
+    def _session_token(self):
+        raw = self.headers.get("Cookie") or ""
+        try:
+            from http.cookies import SimpleCookie
+            c = SimpleCookie()
+            c.load(raw)
+            m = c.get(SESSION_COOKIE)
+            return m.value if m is not None else ""
+        except Exception:
+            return ""
+
+    def _cookie_header(self, value, max_age):
+        parts = ["{}={}".format(SESSION_COOKIE, value), "Path=/",
+                 "HttpOnly", "SameSite=Strict", "Max-Age={}".format(max_age)]
+        if (self.headers.get("X-Forwarded-Proto") or "").lower() == "https":
+            parts.append("Secure")
+        return ("Set-Cookie", "; ".join(parts))
+
+    def _login(self):
+        body = self._read_mutation_body()
+        if body is None:
+            return
+        verdict = check_remote_password(body.get("password"))
+        if verdict == "locked":
+            return self._err(429, "TOO_MANY_ATTEMPTS",
+                             "too many failed logins - wait 15 minutes")
+        if verdict != "ok":
+            time.sleep(LOGIN_FAIL_DELAY_S)  # slow down guessing (handler thread only)
+            return self._err(401, "BAD_PASSWORD", "wrong password")
+        token = new_session()
+        self._send(200, {"ok": True}, headers=[self._cookie_header(token, SESSION_TTL_S)])
+
+    def _logout(self):
+        drop_session(self._session_token())
+        self._send(200, {"ok": True}, headers=[self._cookie_header("", 0)])
 
     def _json_content_type_ok(self):
         """Mutating requests must declare JSON. A browser can send a
@@ -2375,11 +2704,19 @@ class _AdminHandler(BaseHTTPRequestHandler):
     # --- Routing -----------------------------------------------------------
     def do_GET(self):  # noqa: N802
         try:
-            path = urllib.parse.urlparse(self.path).path
+            path = self._prepare()
+            if path is None:
+                return
             if path in ("/", "/index.html"):
                 return self._send(200, INDEX_HTML, "text/html; charset=utf-8")
+            if path == "/login":
+                return self._send(200, _login_page(), "text/html; charset=utf-8")
+            if path == "/api/remote-access":
+                return self._send(200, self.server.admin.api_get_remote_access())
             if path == "/api/info":
-                return self._send(200, self.server.admin.api_info())
+                info = self.server.admin.api_info()
+                info["remote"] = bool(self._remote)
+                return self._send(200, info)
             if path == "/api/players":
                 return self._send(200, self.server.admin.api_list_players())
             if path == "/api/stations":
@@ -2439,6 +2776,12 @@ class _AdminHandler(BaseHTTPRequestHandler):
     def _public_origin(self):
         """Best-effort public URL for this Admin instance, used in the tile
         snippet so the rendered fragment points back at the right HS-IP."""
+        if self._remote:
+            proto = (self.headers.get("X-Forwarded-Proto") or "https").split(",")[0].strip()
+            host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "").split(",")[0].strip()
+            base = self.server.admin.web_base_path
+            if host:
+                return "{}://{}/{}".format(proto, host, base) if base else "{}://{}".format(proto, host)
         host_hdr = self.headers.get("Host", "")
         if host_hdr:
             return "http://" + host_hdr
@@ -2446,7 +2789,13 @@ class _AdminHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802
         try:
-            path = urllib.parse.urlparse(self.path).path
+            path = self._prepare()
+            if path is None:
+                return
+            if path == "/login":
+                return self._login()
+            if path == "/logout":
+                return self._logout()
             body = self._read_mutation_body()
             if body is None:
                 return
@@ -2468,12 +2817,16 @@ class _AdminHandler(BaseHTTPRequestHandler):
 
     def do_PUT(self):  # noqa: N802
         try:
-            path = urllib.parse.urlparse(self.path).path
+            path = self._prepare()
+            if path is None:
+                return
             body = self._read_mutation_body()
             if body is None:
                 return
             if path == "/api/cloud":
                 return self._send(200, self.server.admin.api_set_cloud(body))
+            if path == "/api/remote-access":
+                return self._send(200, self.server.admin.api_set_remote_access(body))
             if path == "/api/player-defaults":
                 return self._send(200, self.server.admin.api_set_player_defaults(body))
             m = re.match(r"^/api/players/(.+)/presets/(\d+)$", path)
@@ -2489,7 +2842,9 @@ class _AdminHandler(BaseHTTPRequestHandler):
 
     def do_PATCH(self):  # noqa: N802
         try:
-            path = urllib.parse.urlparse(self.path).path
+            path = self._prepare()
+            if path is None:
+                return
             body = self._read_mutation_body()
             if body is None:
                 return
@@ -2513,7 +2868,9 @@ class _AdminHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):  # noqa: N802
         try:
-            path = urllib.parse.urlparse(self.path).path
+            path = self._prepare()
+            if path is None:
+                return
             m = re.match(r"^/api/players/(.+)/presets/(\d+)$", path)
             if m:
                 pid = urllib.parse.unquote(m.group(1))
@@ -2612,6 +2969,12 @@ class LogicModule:
         self._persisted_core = None
         self._persisted_sound_sig = None
         self._has_error = False
+        # HS HTTPS forwarding (inputs of type base_path/destination_port).
+        self.web_base_path = WEB_BASE_PATH_DEFAULT
+        self.web_dest_port = ADMIN_PORT_DEFAULT
+        self._lan_ip = ""
+        self._remote_diag = {}
+        self._remote_count = 0
 
     # ----- HSL3 entry points -----------------------------------------------
 
@@ -2628,8 +2991,17 @@ class LogicModule:
         self.debug.set("Cloud authorized", "no")
         self.debug.set("Last discovery", "-")
 
+        self.debug.set("Remote URL", "-")
+        self.debug.set("Remote access", "-")
+        self.debug.set("Remote requests", 0)
+        self.debug.set("Remote last request", "-")
+
         # Read configuration inputs.
         port = int(inputs["HttpPort"].value or ADMIN_PORT_DEFAULT)
+        # E1 is also the HS forwarding target (type destination_port).
+        self.web_dest_port = port
+        self.web_base_path = self._read_base_path(inputs)
+        self._lan_ip = _get_local_lan_ip() or ""
         self._auto_discover_s = max(60, int(inputs["AutoDiscoverInterval"].value or DEFAULT_AUTO_DISCOVER_S))
         self._discovery_timeout = max(1, int(inputs["DiscoveryTimeout"].value or 4))
         # Pre-seed cloud config from inputs (the UI can override at runtime).
@@ -2651,6 +3023,7 @@ class LogicModule:
         self.fw.set_output("ListenPort", float(bound))
         self.debug.set("Listener port", float(bound))
         self._publish_admin_url(bound)
+        self._publish_remote_status()
 
         # Register this instance for cross-LBS access.
         _admin_instance_ref["instance"] = self
@@ -2668,6 +3041,12 @@ class LogicModule:
 
     def on_calc(self, inputs):
         # Allow the integrator to re-tune at runtime; HTTP server stays bound.
+        try:
+            if inputs["WebBasePath"].changed:
+                self.web_base_path = self._read_base_path(inputs)
+                self._publish_remote_status()
+        except KeyError:
+            pass
         self._auto_discover_s = max(60, int(inputs["AutoDiscoverInterval"].value or DEFAULT_AUTO_DISCOVER_S))
         self._discovery_timeout = max(1, int(inputs["DiscoveryTimeout"].value or 4))
         if inputs["TriggerDiscovery"].changed and inputs["TriggerDiscovery"].value:
@@ -2685,6 +3064,127 @@ class LogicModule:
             # the UI back. set_output runs in node context (Tick fires
             # in the right place).
             self._ensure_server_alive()
+            # DHCP may have moved the HS; the forwarded-request check
+            # and the Remote URL use this address.
+            self._lan_ip = _get_local_lan_ip() or self._lan_ip
+            self._publish_remote_status()
+
+    # ----- Remote access via the HomeServer's HTTPS forwarding ------------
+
+    def _read_base_path(self, inputs):
+        try:
+            raw = inputs["WebBasePath"].value
+        except KeyError:
+            return WEB_BASE_PATH_DEFAULT
+        return _normalize_base_path(raw)
+
+    def remote_url(self):
+        if not self.web_base_path:
+            return ""
+        ip = self._lan_ip if self._lan_ip and self._lan_ip != "127.0.0.1" else "<homeserver-ip>"
+        return "https://{}/{}/".format(ip, self.web_base_path)
+
+    def remote_status(self):
+        """One-line state for the debug page and the UI."""
+        if not self.web_base_path:
+            return "off (E8 base path empty)"
+        if not self.web_dest_port:
+            return "off (E1 port is 0 - HS answers 503)"
+        if self.listener_port and self.listener_port != self.web_dest_port:
+            return ("PORT MISMATCH: HS forwards to {} but the admin listens "
+                    "on {} (port {} busy?)").format(
+                        self.web_dest_port, self.listener_port, self.web_dest_port)
+        if not remote_password_set():
+            return "locked - set a password in the admin UI (LAN)"
+        return "enabled (password set)"
+
+    def _publish_remote_status(self):
+        if self.debug is None:
+            return
+        try:
+            self.debug.set("Remote URL", self.remote_url() or "-")
+            self.debug.set("Remote access", self.remote_status())
+        except Exception:
+            pass
+
+    def is_forwarded(self, client_ip, headers, prefix_seen):
+        """True when a request came in through the HomeServer's
+        forwarding rather than straight from a LAN browser. The proxy
+        is the HS itself, so its connection originates from loopback or
+        the HS's own address — a LAN client can't fake that. Proxy
+        headers and the base-path prefix are extra signals."""
+        if prefix_seen:
+            return True
+        ip = (client_ip or "").strip()
+        if ip.startswith("::ffff:"):
+            ip = ip[7:]
+        if ip.startswith("127.") or ip == "::1":
+            return True
+        if ip and self._lan_ip and ip == self._lan_ip:
+            return True
+        for h in _FORWARD_HEADERS:
+            if headers.get(h):
+                return True
+        return False
+
+    def note_remote_request(self, method, raw_path, client_ip, headers):
+        """Remember what the HS proxy actually sends (path with or
+        without prefix, proxy headers) — that's the data needed to
+        verify the forwarding on a real HomeServer."""
+        fwd = ", ".join("{}={}".format(h, headers.get(h)) for h in _FORWARD_HEADERS
+                        if headers.get(h))
+        diag = {
+            "method": method,
+            "path": raw_path[:200],
+            "client": client_ip,
+            "host": (headers.get("Host") or "")[:100],
+            "forwardHeaders": fwd[:300],
+            "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        self._remote_diag = diag
+        self._remote_count += 1
+        line = "{at} {method} {path} from {client} Host={host} {forwardHeaders}".format(**diag)
+        try:
+            self.fw.run_in_context(self._note_remote_debug, (line[:400],))
+        except Exception:
+            pass
+
+    def _note_remote_debug(self, line):
+        if self.debug is None:
+            return
+        try:
+            self.debug.set("Remote requests", self._remote_count)
+            self.debug.set("Remote last request", line)
+        except Exception:
+            pass
+
+    def api_get_remote_access(self):
+        return {
+            "ok": True,
+            "basePath": self.web_base_path,
+            "destinationPort": self.web_dest_port,
+            "listenPort": self.listener_port,
+            "url": self.remote_url(),
+            "passwordSet": remote_password_set(),
+            "status": self.remote_status(),
+            "requests": self._remote_count,
+            "lastRequest": dict(self._remote_diag),
+        }
+
+    def api_set_remote_access(self, body):
+        if body.get("clear"):
+            set_remote_password("")
+        else:
+            pw = body.get("password")
+            if not isinstance(pw, str) or not pw:
+                raise ValueError("password required")
+            set_remote_password(pw)
+        self._sync_async()
+        try:
+            self.fw.run_in_context(self._publish_remote_status, ())
+        except Exception:
+            pass
+        return self.api_get_remote_access()
 
     def _publish_admin_url(self, port):
         """Write the admin UI's URL to the debug page as a string.
@@ -2769,6 +3269,7 @@ class LogicModule:
         # The IP could have changed since the last bind (DHCP renumber);
         # refresh the URL too so the debug page stays accurate.
         self._publish_admin_url(bound)
+        self._publish_remote_status()
 
     # ----- HTTP server lifecycle ------------------------------------------
 
@@ -2974,6 +3475,7 @@ class LogicModule:
             groups_data   = envelope.get("groups", [])
             cloud_data    = envelope.get("cloud", {})
             defaults_data = envelope.get("defaults", {})
+            access_data   = envelope.get("access", {})
             # Sounds live in their own store; an envelope written by the
             # short-lived build that bundled them is still honoured.
             sounds_data   = _safe_json(_read_str("PersistedSounds"), None)
@@ -2992,6 +3494,7 @@ class LogicModule:
             cloud_data    = _safe_json(_read_str("PersistedCloud"), {})
             defaults_data = _safe_json(_read_str("PersistedPlayerDefaults"), {})
             sounds_data   = _safe_json(_read_str("PersistedSounds"), [])
+            access_data   = {}
 
         with _registry_lock:
             if isinstance(players_data, list):
@@ -3032,6 +3535,13 @@ class LogicModule:
                 cb = defaults_data.get("callbackBase")
                 if isinstance(cb, str):
                     _player_defaults["callbackBase"] = cb
+            # Remote-access password (salted PBKDF2 hash, never the
+            # password itself).
+            if isinstance(access_data, dict):
+                for k in ("pwHash", "salt"):
+                    v = access_data.get(k)
+                    if isinstance(v, str):
+                        _web_access[k] = v
             # Uploaded sounds — the audio bytes ride along as base64 in
             # the same JSON blob so a HomeServer restart inherits both
             # the metadata AND the playable data. Built-in sounds are
@@ -3085,6 +3595,7 @@ class LogicModule:
                 "groups":   list(_groups.values()),
                 "cloud":    dict(_cloud),
                 "defaults": dict(_player_defaults),
+                "access":   dict(_web_access),
             }
             # Uploaded sounds go to their own store: they can be megabytes
             # of base64, and keeping them out of the envelope means a

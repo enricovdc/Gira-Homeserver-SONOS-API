@@ -105,6 +105,12 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
   play / restore cycle. Library starts empty; drop in any MP3 / WAV /
   AAC / OGG / FLAC up to 2 MB per clip, 8 MB in total (kept in the
   HomeServer's retentive store).
+- **Admin via the HomeServer's own HTTPS address.** The Admin block
+  declares the HSL3 `base_path` / `destination_port` inputs, so the
+  HomeServer forwards `https://<HS>/sonos/` to it (same address and
+  certificate as the HS). Those URLs are not behind the HS login, so
+  they stay locked until you set a password in the Admin UI; LAN access
+  on port 8080 is unchanged. See `docs/HOMESERVER-TILE.md`.
 - **Optional sound-tuning companion (LBS 22002).** Per-player,
   additive — leave it off when you don't need the extras. 16 inputs
   / 20 outputs covering Bass, Treble, Loudness, soundbar Night Mode
@@ -190,7 +196,7 @@ on a machine that has the SDK.
 python3 tests/test_logic_modules.py
 ```
 
-176 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
+182 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
 URI normalisation, play-mode composition, transport-actions parsing,
 iso-8859-15 encoding), the
 `LogicModule` IO contract (string outputs are bytes, numeric outputs

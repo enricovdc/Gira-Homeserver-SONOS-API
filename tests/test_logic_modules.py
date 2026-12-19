@@ -2323,6 +2323,10 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
             self.assertEqual(b._start_server(0), port)
             self.assertIs(b.server, a.server)
             self.assertIs(a.server.admin, b)
+            # The test client connects from 127.0.0.1, which the admin
+            # treats as "came through the HS forwarding". Simulate a
+            # plain LAN browser for this test.
+            b.is_forwarded = lambda *_a: False
 
             def req(method, path, body, ctype):
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -2347,6 +2351,180 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
             a.server.shutdown()
             a.server.server_close()
             adm._http_holder.update(server=None, thread=None, port=0)
+
+    def _remote_server(self):
+        """Live admin server + request helper for the HS-forwarding
+        tests. Requests come from 127.0.0.1, i.e. look forwarded."""
+        import http.client
+        adm = self.admin
+        lm = adm.LogicModule(StubFramework())
+        lm.web_base_path = "sonos"
+        lm.web_dest_port = 0
+        port = lm._start_server(0)
+        lm.web_dest_port = port
+
+        def req(method, path, body=None, cookie=None, ctype="application/json"):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            headers = {}
+            if body is not None:
+                headers["Content-Type"] = ctype
+            if cookie:
+                headers["Cookie"] = cookie
+            conn.request(method, path, body=body, headers=headers)
+            r = conn.getresponse()
+            data = r.read()
+            set_cookie = r.getheader("Set-Cookie") or ""
+            conn.close()
+            return r.status, data, set_cookie
+
+        def stop():
+            lm.server.shutdown()
+            lm.server.server_close()
+            adm._http_holder.update(server=None, thread=None, port=0)
+            adm.set_remote_password("")
+            with adm._auth_lock:
+                adm._login_failures.clear()
+        return lm, req, stop
+
+    def test_remote_access_locked_until_password_set(self):
+        adm = self.admin
+        adm.set_remote_password("")
+        lm, req, stop = self._remote_server()
+        try:
+            st, body, _ = req("GET", "/sonos/")
+            self.assertEqual(st, 403)
+            self.assertIn(b"no password", body)
+            st, body, _ = req("GET", "/sonos/api/players")
+            self.assertEqual(st, 403)
+            self.assertIn(b"REMOTE_LOCKED", body)
+            # The diagnostics recorded what the "HS" sent.
+            self.assertEqual(lm._remote_diag.get("path"), "/sonos/api/players")
+            self.assertIn("locked", lm.remote_status())
+        finally:
+            stop()
+
+    def test_remote_login_flow_with_and_without_prefix(self):
+        adm = self.admin
+        adm.set_remote_password("geheim123")
+        lm, req, stop = self._remote_server()
+        orig_delay = adm.LOGIN_FAIL_DELAY_S
+        adm.LOGIN_FAIL_DELAY_S = 0
+        try:
+            # No session: the index serves the login page, the API says 401.
+            st, body, _ = req("GET", "/sonos/")
+            self.assertEqual(st, 401)
+            self.assertIn(b'type="password"', body)
+            st, _, _ = req("GET", "/sonos/api/info")
+            self.assertEqual(st, 401)
+            # Wrong password.
+            st, _, ck = req("POST", "/sonos/login", '{"password":"nope"}')
+            self.assertEqual(st, 401)
+            self.assertEqual(ck, "")
+            # Login must be JSON (same CSRF rule as the API).
+            st, _, _ = req("POST", "/sonos/login", "password=geheim123",
+                           ctype="application/x-www-form-urlencoded")
+            self.assertEqual(st, 415)
+            # Right password -> session cookie.
+            st, _, ck = req("POST", "/sonos/login", '{"password":"geheim123"}')
+            self.assertEqual(st, 200)
+            self.assertIn("HttpOnly", ck)
+            self.assertIn("SameSite=Strict", ck)
+            cookie = ck.split(";")[0]
+            # Works with the prefix still on the path…
+            st, body, _ = req("GET", "/sonos/api/info", cookie=cookie)
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(body)["remote"])
+            # …and when the HS strips it.
+            st, _, _ = req("GET", "/api/info", cookie=cookie)
+            self.assertEqual(st, 200)
+            st, body, _ = req("GET", "/sonos", cookie=cookie)
+            self.assertEqual(st, 200)
+            self.assertIn(b"Sonos Admin", body)
+            # Logout kills the session.
+            st, _, ck = req("POST", "/sonos/logout", "{}", cookie=cookie)
+            self.assertEqual(st, 200)
+            self.assertIn("Max-Age=0", ck)
+            st, _, _ = req("GET", "/sonos/api/info", cookie=cookie)
+            self.assertEqual(st, 401)
+            # A new password invalidates every session.
+            st, _, ck = req("POST", "/sonos/login", '{"password":"geheim123"}')
+            cookie = ck.split(";")[0]
+            adm.set_remote_password("anders456")
+            st, _, _ = req("GET", "/sonos/api/info", cookie=cookie)
+            self.assertEqual(st, 401)
+        finally:
+            adm.LOGIN_FAIL_DELAY_S = orig_delay
+            stop()
+
+    def test_remote_login_brake_after_repeated_failures(self):
+        adm = self.admin
+        adm.set_remote_password("geheim123")
+        lm, req, stop = self._remote_server()
+        orig_delay = adm.LOGIN_FAIL_DELAY_S
+        adm.LOGIN_FAIL_DELAY_S = 0
+        try:
+            for _ in range(adm.LOGIN_FAIL_MAX):
+                st, _, _ = req("POST", "/sonos/login", '{"password":"x"}')
+                self.assertEqual(st, 401)
+            # Even the right password is refused while the brake holds.
+            st, _, _ = req("POST", "/sonos/login", '{"password":"geheim123"}')
+            self.assertEqual(st, 429)
+        finally:
+            adm.LOGIN_FAIL_DELAY_S = orig_delay
+            stop()
+
+    def test_is_forwarded_detection(self):
+        adm = self.admin
+        lm = adm.LogicModule(StubFramework())
+        lm._lan_ip = "192.168.1.10"
+        self.assertFalse(lm.is_forwarded("192.168.1.50", {}, False))
+        self.assertTrue(lm.is_forwarded("127.0.0.1", {}, False))
+        self.assertTrue(lm.is_forwarded("::ffff:127.0.0.1", {}, False))
+        self.assertTrue(lm.is_forwarded("192.168.1.10", {}, False))
+        self.assertTrue(lm.is_forwarded("192.168.1.50", {"X-Forwarded-For": "1.2.3.4"}, False))
+        self.assertTrue(lm.is_forwarded("192.168.1.50", {}, True))
+
+    def test_base_path_normalisation_and_status(self):
+        adm = self.admin
+        self.assertEqual(adm._normalize_base_path(b" /sonos/ "), "sonos")
+        self.assertEqual(adm._normalize_base_path("a b<c>/d"), "abc/d")
+        self.assertEqual(adm._normalize_base_path(""), "")
+        lm = adm.LogicModule(StubFramework())
+        lm._lan_ip = "192.168.1.10"
+        lm.web_base_path = "sonos"
+        lm.web_dest_port = 8080
+        lm.listener_port = 8081
+        self.assertEqual(lm.remote_url(), "https://192.168.1.10/sonos/")
+        self.assertIn("PORT MISMATCH", lm.remote_status())
+        lm.web_base_path = ""
+        self.assertEqual(lm.remote_url(), "")
+        self.assertIn("off", lm.remote_status())
+
+    def test_remote_password_is_persisted_as_hash(self):
+        adm = self.admin
+        adm.set_remote_password("geheim123")
+        try:
+            fw = StubFramework()
+            lm = adm.LogicModule(fw)
+            lm._persist()
+            raw = fw.stores["PersistedRegistry"]
+            raw = raw.decode("iso-8859-15") if isinstance(raw, bytes) else raw
+            self.assertNotIn("geheim123", raw)
+            env = json.loads(raw)
+            self.assertTrue(env["access"]["pwHash"])
+            # Wipe, reload, and the same password still works.
+            with adm._registry_lock:
+                adm._web_access.update(pwHash="", salt="")
+
+            class _Slot:
+                def __init__(self, v): self.value = v
+            store = {k: _Slot(v) for k, v in fw.stores.items()}
+            lm._load_persisted(store)
+            self.assertEqual(adm.check_remote_password("geheim123"), "ok")
+        finally:
+            adm.set_remote_password("")
+            with adm._auth_lock:
+                adm._login_failures.clear()
 
     def test_publish_admin_url_writes_browsable_url_to_debug(self):
         """The integrator looks at the HS debug page for a clickable
