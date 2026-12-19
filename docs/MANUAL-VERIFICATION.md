@@ -294,6 +294,10 @@ LBS 22002 onto the canvas.
       and `LastError` reads `UNREACHABLE`. No crash.
 - [ ] Power the player back on. Within ~60 s `Online` returns to 1,
       `Subscribed` returns to 1.
+      The block subscribes afresh on the first successful poll after
+      the outage (a rebooted speaker forgets its subscriptions), so
+      `Notifies received` starts counting again right away instead of
+      after the next renewal (~25 min).
 - [ ] Reboot the HomeServer. After firmware comes up, the Admin
       restores the registries from retentive stores (players, presets,
       group presets, sounds, cloud creds, defaults). The Player block

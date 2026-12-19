@@ -479,6 +479,66 @@ class TestSonosPlayerLogicModule(unittest.TestCase):
         lm._write_error("PLAYER_UNREACHABLE")
         self.assertEqual(fw.outputs["LastError"], b"PLAYER_UNREACHABLE")
 
+    def _sub_harness(self, reachable=True):
+        fw = StubFramework()
+        lm = self.mod.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._host_spec = "RINCON_SUBTEST"
+        lm._host = "10.0.0.5"
+        lm._callback_auto = False
+        lm._callback_base = "http://10.0.0.2:8081"
+        lm._gate_host = lambda h: True
+        lm._fetch_zone_name = lambda: ""
+        lm._soap = lambda *a, **k: (reachable, "", "" if reachable else "UNREACHABLE")
+        upnp = []
+
+        def fake_upnp(method, path, headers):
+            upnp.append(dict(headers))
+            return 200, {"sid": "uuid:new-" + str(len(upnp)), "timeout": "Second-1800"}
+        lm._upnp = fake_upnp
+        return lm, upnp
+
+    def test_resubscribes_fresh_when_speaker_comes_back(self):
+        """A speaker that was unreachable has probably rebooted and
+        forgotten our subscriptions; don't wait for the renewal."""
+        lm, upnp = self._sub_harness(reachable=True)
+        lm._reachable = False
+        lm._sub_callback_base = lm._callback_base
+        lm._sid_av = lm._sid_rc = "uuid:old"
+        lm._sub_av_exp = lm._sub_rc_exp = time.monotonic() + 1700
+        lm._tick_work()
+        self.assertEqual(len(upnp), 2)
+        for h in upnp:
+            self.assertNotIn("SID", h)          # fresh SUBSCRIBE, not a renewal
+            self.assertIn("CALLBACK", h)
+        self.assertTrue(lm._reachable)
+
+    def test_no_subscribe_attempts_while_unreachable(self):
+        lm, upnp = self._sub_harness(reachable=False)
+        lm._tick_work()
+        self.assertEqual(upnp, [])
+        self.assertFalse(lm._reachable)
+
+    def test_changed_callback_url_forces_new_subscriptions(self):
+        lm, upnp = self._sub_harness(reachable=True)
+        lm._reachable = True
+        lm._sub_callback_base = "http://10.0.0.2:8081"
+        lm._sid_av = lm._sid_rc = "uuid:old"
+        lm._sub_av_exp = lm._sub_rc_exp = time.monotonic() + 1700
+        lm._callback_base = "http://10.0.0.2:8082"   # listener moved
+        lm._tick_work()
+        self.assertEqual(len(upnp), 2)
+        self.assertTrue(all("8082" in h.get("CALLBACK", "") for h in upnp))
+
+    def test_steady_state_does_not_resubscribe(self):
+        lm, upnp = self._sub_harness(reachable=True)
+        lm._reachable = True
+        lm._sub_callback_base = lm._callback_base
+        lm._sid_av = lm._sid_rc = "uuid:old"
+        lm._sub_av_exp = lm._sub_rc_exp = time.monotonic() + 1700
+        lm._tick_work()
+        self.assertEqual(upnp, [])
+
     def test_last_error_clears_after_healthy_poll(self):
         """One transient UNREACHABLE at night must not stay on LastError
         until the next reboot — but a fresh error must stay visible long

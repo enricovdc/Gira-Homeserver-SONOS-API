@@ -1164,6 +1164,9 @@ class LogicModule:
         self._http_timeout_s = 5
         self._vol_step = 2
         self._callback_base = ""
+        self._callback_auto = True     # derived from LAN IP + listener port
+        self._sub_callback_base = ""   # callback the current SIDs deliver to
+        self._reachable = None         # last tick's poll result (worker side)
         self._notify_port = NOTIFY_PORT_DEFAULT
 
     # ----- HSL3 entry points -----------------------------------------------
@@ -1475,6 +1478,7 @@ class LogicModule:
         self._http_timeout_s  = max(2,  int(tunables.get("httpTimeout")  or 5))
         self._max_text_length = max(0, int(tunables.get("marqueeMaxLength") or 0))
         cb = (tunables.get("callbackBase") or "").strip().rstrip("/")
+        self._callback_auto = not cb
         if not cb:
             cb = "http://{}:{}".format(_get_local_lan_ip(), self._notify_port)
         self._callback_base = cb
@@ -2297,6 +2301,14 @@ class LogicModule:
                                              logger=self.logger)
             if rebound is not None and rebound != self._notify_port:
                 self._notify_port = rebound
+            # Keep the auto callback URL current: a listener that had to
+            # rebind on another port, or a HomeServer that got a new IP,
+            # would otherwise leave every subscription delivering into
+            # the void while renewals keep "succeeding".
+            if self._callback_auto:
+                ip = _get_local_lan_ip()
+                if ip:
+                    self._callback_base = "http://{}:{}".format(ip, self._notify_port)
             # Surface counters so the integrator can see in the debug
             # page whether rebinds are happening.
             if _listener_rebinds or _listener_last_crash:
@@ -2384,7 +2396,25 @@ class LogicModule:
                 (False, None, None, None, "", "", "", "", None, "", None, ""),
             )
 
+        was_reachable = self._reachable
+        self._reachable = bool(ok)
+        if not ok:
+            # SUBSCRIBE against an unreachable speaker only burns
+            # timeouts; the next successful poll takes care of it.
+            return
+        if was_reachable is False:
+            # Back after being unreachable: it most likely rebooted
+            # and forgot our subscriptions, while our SIDs look valid
+            # for up to SubTimeout. Subscribe afresh right away instead
+            # of running on polls until the next renewal fails.
+            self._drop_subscriptions()
         self._maintain_subscriptions()
+
+    def _drop_subscriptions(self):
+        self._sid_av = ""
+        self._sid_rc = ""
+        self._sub_av_exp = 0.0
+        self._sub_rc_exp = 0.0
 
     def _maintain_subscriptions(self):
         if not self._callback_base or not self._host_spec:
@@ -2402,6 +2432,12 @@ class LogicModule:
         # timestamp. Using time.monotonic() for both the deadline and
         # the comparison makes renewal behavior immune to wall-clock
         # steps in either direction.
+        if self._callback_base != self._sub_callback_base:
+            # Renewals keep the callback a SID was created with, so a
+            # changed callback URL needs brand-new subscriptions.
+            if self._sub_callback_base:
+                self._drop_subscriptions()
+            self._sub_callback_base = self._callback_base
         now = time.monotonic()
         # URL-encode the routing key (typically a UUID; may also be a MAC
         # with colons). The NotifyHandler URL-decodes before lookup.
