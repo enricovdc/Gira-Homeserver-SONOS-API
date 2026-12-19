@@ -2,7 +2,7 @@
 
 Run through this list against real Sonos hardware when commissioning
 the HSL3 modules, after a Sonos firmware update, or after network
-changes. The 257 unit tests under `tests/test_logic_modules.py` cover
+changes. The 261 unit tests under `tests/test_logic_modules.py` cover
 the pure logic against a stubbed framework; this checklist is for
 hardware-in-the-loop validation.
 
@@ -174,6 +174,14 @@ Trigger the corresponding KNX address (or simulate the input in Experte):
 - [ ] While a player is a group member, press Pause / Next / Shuffle
       on its block → the command goes to the coordinator and the whole
       group pauses / skips (as in the Sonos app), no `LastError`.
+
+## HomeServer start page tile
+
+- [ ] With E1 = `sonos`, open `https://<HS>/` → under *Configurations*
+      the tile *Manage Sonos Favorites* appears (debug page: *HS start
+      page tile* = `port 18080`).
+- [ ] Click it → `http://<HS>:18080/playlist.html` redirects to the
+      Admin UI on its own port.
 
 ## Discovery, sounds and persistence
 

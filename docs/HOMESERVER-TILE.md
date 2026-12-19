@@ -1,13 +1,43 @@
 # Adding the Sonos Admin tile to the HomeServer landing page
 
-The Gira FacilityServer / HomeServer 4 landing page at
-`http://<homeserver-ip>/main-site/` (or `/`) is a static HTML template
-with tiles grouped under headings like *Information*, *Configurations*,
-*Diagnostics*, *System*. Each tile is one `<a class="box">` element.
-You can add a tile that opens the Sonos Admin web UI in one click.
+## Automatic: the built-in "Manage Sonos Favorites" tile (Admin ≥ 1.1.5)
 
-There are three paths, in order of integrator effort. First, though,
-the simplest option: let the HomeServer itself serve the Admin.
+The HomeServer / FacilityServer start page (`https://<HS>/`, firmware
+4.13) already contains a hidden tile *Manage Sonos Favorites* under
+*Configurations*. Its script `/main-site/hs.js` decides at every page
+load whether to show it:
+
+```js
+checkUrl('/sonos/','config_sonos',onCheckSonosModule);   // HEAD request
+function onCheckSonosModule(url,cId,r) {
+  if (r.status==501) {
+    var s=r.getResponseHeader("Server");
+    if (s && s.indexOf("Sonos")>=0)
+      onResourceReady("http://"+location.hostname+":18080/playlist.html",cId,200);
+    ...
+```
+
+So the tile appears when `HEAD /sonos/` (through the HS forwarding,
+see below) answers **501** with **"Sonos"** in the `Server` header,
+and it then always links to `http://<HS>:18080/playlist.html`. The
+Admin does both:
+
+- it answers that HEAD with `501` and `Server: SonosAdmin/…` — before
+  the password check, the answer carries no data;
+- it listens on port **18080** and redirects any request there to its
+  own page `http://<HS>:<admin port>/` (LAN, no password). If the
+  Admin itself runs on 18080 it serves `/playlist.html` as a redirect
+  to `/`.
+
+Requirements: E1 base path = `sonos` (the start page only probes
+`/sonos/`) and port 18080 free on the HS. The debug page shows the
+state under *HS start page tile* ("port 18080", "port 18080 busy").
+The tile's title and text come from the HS and can't be changed. The
+link is plain `http://` on port 18080, so it works on the LAN, not
+from the internet.
+
+There is nothing to edit on the HomeServer; the other options below
+are only needed for a visualisation or other pages.
 
 ## Via the HomeServer's own HTTPS forwarding (`https://<HS>/sonos/`)
 
@@ -99,26 +129,12 @@ visualisation page that supports an HTML widget:
 The tile mimics the Gira look (white container, dark-grey "call-up"
 text, hover state). Click it and the Admin UI opens in a new tab.
 
-## Path 2 — Paste the tile fragment into `/main-site/index.html`
+## Path 2 — (removed)
 
-The Admin block also exposes `/tile.fragment` which returns the bare
-`<a class="box">` HTML, ready to drop into the existing
-`/main-site/index.html` template.
-
-1. Visit `http://<homeserver-ip>:8080/tile.fragment` in a browser.
-   Copy the entire fragment.
-2. Use the Gira Experte's file-management feature (or any FacilityServer
-   admin tooling you have) to open `/main-site/index.html`.
-3. Find the `<div id="config_items" class="box_list">` block. Paste the
-   fragment as the last child. Remove the `box_last` class from whatever
-   was previously last so the visual border ends in the right place.
-4. Save. Reload `http://<homeserver-ip>/`. The new "Sonos Admin" tile
-   now appears in the Configurations group.
-
-> The `<img class="box_img" src=".../icon.svg">` reference points back
-> at the Admin's `/icon.svg` endpoint so no separate icon file needs to
-> live in `/main-site/`. The tile's `href` opens the Admin UI in a new
-> tab.
+Earlier versions of this guide described editing
+`/main-site/index.html` on the HomeServer. There is no supported way
+to change that file; use the automatic tile above instead. The
+`/tile.fragment` endpoint is kept for your own pages.
 
 ## Path 3 — Surface the URL via a HomeServer logic block
 
@@ -147,11 +163,10 @@ else is refused with `415` / `400`. This stops a random web page in a
 LAN browser from changing the configuration behind your back. The
 Admin UI itself always sends the right header.
 
-## Why three paths?
+## Which one?
 
-- **Path 1** needs no filesystem access — works whenever the
-  visualisation supports an HTML widget.
-- **Path 2** gives the cleanest result (a real Gira tile alongside the
-  built-in ones) but needs write access to `/main-site/index.html`.
-- **Path 3** works on the most restricted HS configurations but takes
-  the most setup.
+- **Automatic tile** — nothing to do; on the HS start page.
+- **HS forwarding** (`https://<HS>/sonos/`) — same address and
+  certificate as the HS, also from outside with a password.
+- **Path 1** — inside a visualisation page with an HTML widget.
+- **Path 3** — most restricted setups.

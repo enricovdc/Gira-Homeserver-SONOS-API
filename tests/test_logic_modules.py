@@ -3342,6 +3342,78 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
                 adm._sounds.pop("snd_rng", None)
             stop()
 
+    def test_hs_start_page_sonos_tile_probe(self):
+        """/main-site/hs.js shows its built-in Sonos tile when HEAD
+        /sonos/ answers 501 with "Sonos" in the Server header — also
+        without a password and whether or not the HS strips /sonos."""
+        import http.client
+        adm = self.admin
+        adm.set_remote_password("")
+        lm, _req, stop = self._remote_server()
+        port = lm.listener_port or lm.server.server_address[1]
+
+        def head(path):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request("HEAD", path)
+            r = c.getresponse()
+            r.read()
+            c.close()
+            return r.status, r.getheader("Server") or ""
+        try:
+            for path in ("/sonos/", "/sonos", "/"):
+                st, server = head(path)
+                self.assertEqual(st, 501, path)
+                self.assertIn("Sonos", server)
+            # Anything else is not the probe.
+            self.assertNotEqual(head("/sonos/api/info")[0], 501)
+        finally:
+            stop()
+
+    def test_hs_tile_port_redirects_to_admin(self):
+        import http.client
+        adm = self.admin
+
+        class _Inst:
+            listener_port = 8080
+        prev = adm._admin_instance_ref.get("instance")
+        adm._admin_instance_ref["instance"] = _Inst()
+        server = adm._BoundedHTTPServer(("127.0.0.1", 0), adm._TileRedirectHandler)
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+
+        def get(host):
+            c = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+            c.putrequest("GET", "/playlist.html", skip_host=True)
+            c.putheader("Host", host)
+            c.endheaders()
+            r = c.getresponse()
+            r.read()
+            c.close()
+            return r.status, r.getheader("Location")
+        try:
+            self.assertEqual(get("172.16.21.10:18080"),
+                             (302, "http://172.16.21.10:8080/"))
+            self.assertEqual(get("evil.example.com:18080")[0], 421)
+        finally:
+            server.shutdown()
+            server.server_close()
+            adm._admin_instance_ref["instance"] = prev
+
+    def test_playlist_path_on_admin_port_redirects_home(self):
+        lm, _req, stop = self._remote_server()
+        lm.is_forwarded = lambda *_a: False
+        import http.client
+        port = lm.listener_port or lm.server.server_address[1]
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request("GET", "/playlist.html")
+            r = c.getresponse()
+            r.read()
+            c.close()
+            self.assertEqual((r.status, r.getheader("Location")), (302, "/"))
+        finally:
+            stop()
+
     def test_oauth_callback_requires_issued_state(self):
         adm = self.admin
         lm, req, stop = self._remote_server()

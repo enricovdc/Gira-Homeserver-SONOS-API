@@ -43,6 +43,14 @@ import requests
 
 ADMIN_PORT_DEFAULT = 8080
 ADMIN_PORT_MAX = 8083  # Try 8080..8083 before giving up
+# The HomeServer's own start page (/main-site/hs.js) has a built-in
+# "Manage Sonos Favorites" tile. It sends HEAD /sonos/ through the HS
+# forwarding and shows the tile when the answer is 501 with "Sonos" in
+# the Server header; the tile then links to the fixed address
+# http://<HS>:18080/playlist.html. We answer that probe and redirect
+# that address to the admin UI.
+HS_TILE_PORT = 18080
+HS_TILE_PATH = "/playlist.html"
 
 # Periodic SSDP refresh + ARP-table reload cadence.
 DEFAULT_AUTO_DISCOVER_S = 300
@@ -2944,6 +2952,63 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
             pass
 
 
+def _is_tile_probe(raw_path, base):
+    """HEAD from the HS start page: /sonos/ (prefix kept by the HS) or
+    / (prefix stripped)."""
+    p = raw_path or "/"
+    if p in ("/", ""):
+        return True
+    base = (base or "").strip("/")
+    return bool(base) and p in ("/" + base, "/" + base + "/")
+
+
+def _admin_ui_location(host_header):
+    """http://<host>:<admin port>/ for a request that arrived on the
+    tile port, or None when the host name is not acceptable."""
+    if not host_allowed(host_header):
+        return None
+    name = _host_name(host_header)
+    inst = _admin_instance_ref.get("instance")
+    port = getattr(inst, "listener_port", 0) or ADMIN_PORT_DEFAULT
+    if ":" in name:                      # IPv6 literal
+        name = "[" + name + "]"
+    return "http://{}:{}/".format(name, port)
+
+
+class _TileRedirectHandler(BaseHTTPRequestHandler):
+    """Port 18080: sends the HS start page's Sonos tile to the admin."""
+    timeout = 10
+    server_version = "SonosAdmin/1.0"
+
+    def _redirect(self, with_body):
+        loc = _admin_ui_location(self.headers.get("Host"))
+        if loc is None:
+            body = b"Unknown host name - open the admin by IP address."
+            self.send_response(421)
+        else:
+            body = ('<!doctype html><a href="{0}">{0}</a>'.format(loc)).encode("utf-8")
+            self.send_response(302)
+            self.send_header("Location", loc)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if with_body:
+            self.wfile.write(body)
+
+    def do_GET(self):  # noqa: N802
+        self._redirect(True)
+
+    def do_HEAD(self):  # noqa: N802
+        self._redirect(False)
+
+    def log_message(self, format, *args):
+        return
+
+
+_tile_holder = {"server": None, "thread": None}
+
+
 class _AdminHandler(BaseHTTPRequestHandler):
     """Routes HTTP requests for the admin UI."""
 
@@ -3144,6 +3209,11 @@ class _AdminHandler(BaseHTTPRequestHandler):
                 return
             if path in ("/", "/index.html"):
                 return self._send(200, INDEX_HTML, "text/html; charset=utf-8")
+            if path == HS_TILE_PATH and not self._remote:
+                # The HS tile's fixed link, when the admin itself runs
+                # on port 18080.
+                return self._send(302, b"", "text/html; charset=utf-8",
+                                  headers=[("Location", "/")])
             if path == "/login":
                 return self._send(200, _login_page(), "text/html; charset=utf-8")
             if path == "/api/remote-access":
@@ -3388,6 +3458,15 @@ class _AdminHandler(BaseHTTPRequestHandler):
 
     def do_HEAD(self):  # noqa: N802
         try:
+            raw = urllib.parse.urlparse(self.path).path or "/"
+            if _is_tile_probe(raw, getattr(self.server.admin, "web_base_path", "")):
+                # The HS start page's Sonos tile check (see HS_TILE_PORT).
+                # Answered before the login gate: it carries no data.
+                self.send_response(501)
+                self.send_header("Content-Length", "0")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
             path = self._prepare()
             if path is None:
                 return
@@ -3500,6 +3579,7 @@ class LogicModule:
         self.debug.set("Remote access", "-")
         self.debug.set("Remote requests", 0)
         self.debug.set("Remote last request", "-")
+        self.debug.set("HS start page tile", "-")
 
         # Read configuration inputs.
         port = int(inputs["HttpPort"].value or ADMIN_PORT_DEFAULT)
@@ -3558,6 +3638,7 @@ class LogicModule:
             self.fw.set_output("ListenPort", float(bound))
             self.debug.set("Listener port", float(bound))
             self._publish_admin_url(bound)
+        self._publish_tile_state()
         self._publish_remote_status()
         self._publish_counters()
         if self._envelope_corrupt:
@@ -3588,6 +3669,7 @@ class LogicModule:
             # the UI back. set_output runs in node context (Tick fires
             # in the right place).
             self._ensure_server_alive()
+            self._publish_tile_state()
             # DHCP may have moved the HS; the forwarded-request check
             # and the Remote URL use this address.
             self._lan_ip = _get_local_lan_ip() or self._lan_ip
@@ -3862,6 +3944,38 @@ class LogicModule:
             _http_holder.update(server=server, thread=self.server_thread, port=bound)
             return bound
         return None
+
+    def _ensure_tile_redirect(self):
+        """Keep the small redirect listener on HS_TILE_PORT running
+        (see there). Module-wide like the main server, so a project
+        reload reuses it; a busy port (another Sonos module) is fine —
+        the tile then belongs to that one."""
+        if self.listener_port == HS_TILE_PORT:
+            return "served by the admin port"
+        thread = _tile_holder.get("thread")
+        if thread is not None and thread.is_alive():
+            return "port {}".format(HS_TILE_PORT)
+        try:
+            server = _BoundedHTTPServer(("0.0.0.0", HS_TILE_PORT), _TileRedirectHandler)
+        except OSError:
+            return "port {} busy".format(HS_TILE_PORT)
+        server.admin = self
+        thread = threading.Thread(target=server.serve_forever,
+                                  name="sonos-admin-tile", daemon=True)
+        thread.start()
+        _tile_holder.update(server=server, thread=thread)
+        return "port {}".format(HS_TILE_PORT)
+
+    def _publish_tile_state(self):
+        try:
+            state = self._ensure_tile_redirect()
+        except Exception as exc:  # noqa: BLE001
+            state = "error: {}".format(exc)
+        if self.debug is not None:
+            try:
+                self.debug.set("HS start page tile", state)
+            except Exception:
+                pass
 
     def _serve_until_dead(self, server):
         """Run serve_forever and capture whatever kills it so the

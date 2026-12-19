@@ -111,6 +111,10 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
   certificate as the HS). Those URLs are not behind the HS login, so
   they stay locked until you set a password in the Admin UI; LAN access
   on port 8080 is unchanged. See `docs/HOMESERVER-TILE.md`.
+- **Tile on the HomeServer start page.** The HS start page has a
+  built-in *Manage Sonos Favorites* tile that appears when `/sonos/`
+  answers its probe; the Admin does, and redirects the tile's fixed
+  link (port 18080) to its own page.
 - **Optional sound-tuning companion (LBS 22002).** Per-player,
   additive — leave it off when you don't need the extras. 16 inputs
   / 20 outputs covering Bass, Treble, Loudness, soundbar Night Mode
@@ -125,7 +129,7 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
   project-wide *Player Defaults* plus optional per-player *Advanced
   overrides* on each player card. One place to tune, no input wires
   to maintain.
-- **257 unit tests** with a stubbed `Hsl3Framework`, runnable in CI.
+- **261 unit tests** with a stubbed `Hsl3Framework`, runnable in CI.
 
 ## Repository layout
 
@@ -147,7 +151,7 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
 ├── scripts/
 │   └── build_hslz.py            packager → dist/*.hslz
 ├── tests/
-│   └── test_logic_modules.py    257 unit tests with a stubbed framework
+│   └── test_logic_modules.py    261 unit tests with a stubbed framework
 └── dist/
     ├── 22000_sonos_player.hslz  deployable archive (committed)
     ├── 22001_sonos_admin.hslz
@@ -196,7 +200,7 @@ on a machine that has the SDK.
 python3 tests/test_logic_modules.py
 ```
 
-257 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
+261 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
 URI normalisation, play-mode composition, transport-actions parsing,
 iso-8859-15 encoding), the
 `LogicModule` IO contract (string outputs are bytes, numeric outputs
