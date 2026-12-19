@@ -245,7 +245,19 @@ revisions.
   answer carries the new volume, so no `GetVolume` first. A player that
   rejects the action (older firmware) is remembered and gets the old
   GetVolume + SetVolume pair from then on.
-- Group forming verifies all speakers in parallel (see above).
+- Additive commands are merged in the block's command queue: volume
+  steps (VolUp / VolDown / VolUpDown) that arrive while an earlier
+  command is still running are added up into one `SetRelativeVolume`
+  (a held rocker sends +2 +2 +2, the speaker gets +6; +2 −2 sends
+  nothing). Mute toggles merge the same way (two cancel out). They only
+  merge with the last command in line, so a SetVolume given in between
+  keeps its place.
+- Group forming verifies all speakers in parallel and then sends the
+  join to all members at once (see above); a member that answers with a
+  SOAP fault gets one more try on its own.
+- UPnP has no way to bundle different actions into one request, so
+  sequences such as SetAVTransportURI + Play for a preset stay two
+  calls; they were already down to the minimum.
 - The admin page (about 60 KB) is sent with an `ETag` and
   `Cache-Control: no-cache`: a reload costs one small `304`. On direct
   LAN connections it is also gzipped (about a quarter of the size).

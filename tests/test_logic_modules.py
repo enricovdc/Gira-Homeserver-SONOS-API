@@ -359,6 +359,51 @@ class TestSerialRunner(unittest.TestCase):
         # Only the newest volume, and after the commands given before it.
         self.assertEqual(done, ["up", "play", "vol40"])
 
+    def test_additive_commands_merge_only_at_the_tail(self):
+        r, done, gate = self._runner()
+        r.submit(lambda: gate.wait(5))
+        time.sleep(0.05)
+
+        def step(b):
+            return lambda: done.append(("step", b[0]))
+        r.submit(None, key="volstep", merge=(2, step))
+        r.submit(None, key="volstep", merge=(2, step))
+        r.submit(None, key="volstep", merge=(-2, step))
+        r.submit(None, key="volstep", merge=(2, step))
+        self.assertEqual(r.pending(), 1)
+        # A command in between keeps its place: later steps queue anew.
+        r.submit(lambda: done.append("vol30"), key="volume")
+        r.submit(None, key="volstep", merge=(2, step))
+        r.submit(None, key="volstep", merge=(2, step))
+        gate.set()
+        self._drain(r)
+        self.assertEqual(done, [("step", 4), "vol30", ("step", 4)])
+
+    def test_quick_volume_presses_become_one_call(self):
+        fw = StubFramework()
+        lm = self.mod.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._host = "10.0.0.1"
+        gate = threading.Event()
+        calls = []
+
+        def soap(service, action, envelope, host=None):
+            calls.append((action, envelope))
+            return (True, "<NewVolume>30</NewVolume><CurrentMute>0</CurrentMute>", "")
+        lm._soap = soap
+        lm._run_control_threaded(lambda: gate.wait(5))
+        time.sleep(0.05)
+        for _ in range(3):
+            lm._run_merged("volstep", +2, lm._volume_step_job)
+        lm._run_merged("mutetoggle", 1, lm._mute_toggle_job)
+        lm._run_merged("mutetoggle", 1, lm._mute_toggle_job)
+        lm._run_merged("mutetoggle", 1, lm._mute_toggle_job)
+        gate.set()
+        self._drain(lm._serial)
+        acts = [a for a, _e in calls]
+        self.assertEqual(acts, ["SetRelativeVolume", "GetMute", "SetMute"])
+        self.assertIn("<Adjustment>6</Adjustment>", calls[0][1])
+
     def test_queue_is_bounded(self):
         dropped = []
         r, done, gate = self._runner(on_drop=lambda: dropped.append(1))
@@ -1027,7 +1072,7 @@ class TestSonosPlayerLogicModule(unittest.TestCase):
         lm.debug = fw.create_debug_section()
         deltas = []
         lm._action_adjust_volume = lambda d: deltas.append(d)
-        lm._run_control_threaded = lambda fn, key=None: fn()
+        lm._run_merged = lambda key, amount, make: make([amount])()
         lm._host = "10.0.0.1"
         # VolStep is reloaded from inputs on every on_calc, so set it
         # via the slot map rather than via the attribute.
@@ -4761,12 +4806,41 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
             time.sleep(0.3)
             return True
         lm._peer_ok = slow_ok
-        lm._soap = lambda s, a, e, host=None: (True, "", "")
+
+        def soap(s, a, e, host=None):
+            if a == "SetAVTransportURI":
+                time.sleep(0.3)
+            return (True, "", "")
+        lm._soap = soap
         t0 = time.monotonic()
         lm._action_group_form("All")
-        # master + 2 members: ~0.3 s in parallel, 0.9 s one by one.
-        self.assertLess(time.monotonic() - t0, 0.7)
+        # Checks (3) and joins (2) each ~0.3 s in parallel: ~0.6 s;
+        # one by one 1.5 s.
+        self.assertLess(time.monotonic() - t0, 1.1)
         self.assertNotIn("LastError", fw.outputs)
+        # A member whose join fails is still reported per name.
+        lm._peer_ok = lambda ip, uuid: True
+        lm._soap = lambda s, a, e, host=None: (
+            (False, "", "701") if a == "SetAVTransportURI" and host == "10.0.0.11"
+            else (True, "", ""))
+        lm._action_group_form("All")
+        err = str(fw.outputs.get("LastError"))
+        self.assertIn("GROUP_PARTIAL", err)
+        self.assertIn("(701)", err)
+        # A fault only while joining together: the retry alone works.
+        joins = []
+
+        def busy_once(s, a, e, host=None):
+            if a == "SetAVTransportURI":
+                joins.append(host)
+                if host == "10.0.0.11" and joins.count(host) == 1:
+                    return (False, "", "800")
+            return (True, "", "")
+        lm._soap = busy_once
+        fw.outputs.pop("LastError", None)
+        lm._action_group_form("All")
+        self.assertEqual(joins.count("10.0.0.11"), 2)
+        self.assertNotIn("GROUP_PARTIAL", str(fw.outputs.get("LastError")))
 
     def test_member_transport_goes_to_coordinator(self):
         """Pause on a grouped member is sent to the coordinator."""

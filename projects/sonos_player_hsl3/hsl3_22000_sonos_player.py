@@ -1063,6 +1063,11 @@ class _SerialRunner:
     - ``key``: a newer command with the same key replaces a still-
       pending one and moves to the back (a slider only sends its last
       position, and order relative to other commands is preserved).
+    - ``merge``: an (amount, make_fn) pair. When the last command in
+      line is still waiting and has the same key, the amount is added
+      to it instead of queuing another one (three VolUp telegrams while
+      the speaker answers become one +6 call). Only the last one in
+      line, so the order relative to other commands stays as given.
     - At most MAX_PENDING commands wait; beyond that the oldest is
       dropped (an offline speaker can't absorb a flood anyway).
     - The worker exits after IDLE_EXIT_S without work and is restarted
@@ -1077,20 +1082,27 @@ class _SerialRunner:
         self._name = name
         self._on_drop = on_drop
         self._cv = threading.Condition()
-        self._q = []          # [(key, fn)]
+        self._q = []          # [(key, fn, merge bucket or None)]
         self._thread = None
         self.dropped = 0
 
-    def submit(self, fn, key=None):
+    def submit(self, fn, key=None, merge=None):
         dropped = False
         with self._cv:
-            if key is not None:
+            bucket = None
+            if merge is not None:
+                if self._q and self._q[-1][0] == key and self._q[-1][2] is not None:
+                    self._q[-1][2][0] += merge[0]
+                    return
+                bucket = [merge[0]]
+                fn = merge[1](bucket)
+            elif key is not None:
                 self._q = [item for item in self._q if item[0] != key]
             if len(self._q) >= self.MAX_PENDING:
                 self._q.pop(0)
                 self.dropped += 1
                 dropped = True
-            self._q.append((key, fn))
+            self._q.append((key, fn, bucket))
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(
                     target=self._loop, name=self._name, daemon=True)
@@ -1118,7 +1130,7 @@ class _SerialRunner:
                             self._thread = None
                         return
                     self._cv.wait(remaining)
-                _key, fn = self._q.pop(0)
+                fn = self._q.pop(0)[1]
             try:
                 self._run(fn)
             except Exception:
@@ -1353,9 +1365,9 @@ class LogicModule:
                 self._run_wanted("volume", level, lambda v=level: self._action_set_volume(v))
 
         if inputs["VolUp"].changed and inputs["VolUp"].value != 0:
-            self._run_control_threaded(lambda: self._action_adjust_volume(+self._vol_step))
+            self._run_merged("volstep", +self._vol_step, self._volume_step_job)
         if inputs["VolDown"].changed and inputs["VolDown"].value != 0:
-            self._run_control_threaded(lambda: self._action_adjust_volume(-self._vol_step))
+            self._run_merged("volstep", -self._vol_step, self._volume_step_job)
         # KNX DPT 1.008 "Up/Down" rocker — wire the single group address
         # straight to VolUpDown. Each write (1 = up, 0 = down) dispatches
         # one step of size VolStep. Saves the integrator a pair of helper
@@ -1363,7 +1375,7 @@ class LogicModule:
         # VolDown.
         if inputs["VolUpDown"].changed:
             delta = +self._vol_step if inputs["VolUpDown"].value else -self._vol_step
-            self._run_control_threaded(lambda d=delta: self._action_adjust_volume(d))
+            self._run_merged("volstep", delta, self._volume_step_job)
 
         if inputs["SetMute"].changed:
             mute = inputs["SetMute"].value != 0
@@ -1373,7 +1385,7 @@ class LogicModule:
                 self._want_mute = mute
                 self._run_wanted("mute", mute, lambda m=mute: self._action_set_mute(m))
         if inputs["MuteToggle"].changed and inputs["MuteToggle"].value != 0:
-            self._run_control_threaded(self._action_toggle_mute)
+            self._run_merged("mutetoggle", 1, self._mute_toggle_job)
 
         # Shuffle / Repeat-All — two booleans the user sets independently
         # but Sonos exposes only as a combined PlayMode enum. We compose
@@ -1665,6 +1677,19 @@ class LogicModule:
         is sent."""
         self._serial.submit(fn, key)
 
+    def _run_merged(self, key, amount, make_fn):
+        """Queue an additive command (volume step, mute toggle); see
+        _SerialRunner ``merge``. make_fn(bucket) returns the command,
+        which reads bucket[0] (the summed amount) when it runs."""
+        self._serial.submit(None, key=key, merge=(amount, make_fn))
+
+    def _volume_step_job(self, bucket):
+        return lambda: self._action_adjust_volume(bucket[0])
+
+    def _mute_toggle_job(self, bucket):
+        # Two toggles that waited together cancel out.
+        return lambda: self._action_toggle_mute() if bucket[0] % 2 else None
+
     def _run_detached(self, fn):
         """Own thread, outside the command order — for work that may
         take minutes (S1 sound clip wait) or must not wait behind
@@ -1839,32 +1864,40 @@ class LogicModule:
         self._peer_cache[ip] = (uuid, now)
         return True
 
-    def _verify_peers(self, pairs):
-        """Set of the (ip, uuid) pairs that pass _peer_ok, checked in
-        parallel."""
-        todo = list({p for p in pairs if p[0] and p[1]})
-        ok = set()
+    def _parallel(self, fn, items, default=None):
+        """{item: fn(item)} with every call running at the same time
+        (one per speaker; the first on this thread). An item that has
+        not answered within the HTTP timeout, or raised, maps to
+        ``default``."""
+        items = list(dict.fromkeys(items))
+        res = {}
         lock = threading.Lock()
 
-        def check(pair):
+        def run(item):
             try:
-                good = self._peer_ok(*pair)
+                val = fn(item)
             except Exception:  # noqa: BLE001
-                good = False
-            if good:
-                with lock:
-                    ok.add(pair)
-        threads = [threading.Thread(target=check, args=(p,), daemon=True)
-                   for p in todo[1:]]
+                val = default
+            with lock:
+                res[item] = val
+        threads = [threading.Thread(target=run, args=(i,), daemon=True)
+                   for i in items[1:]]
         for t in threads:
             t.start()
-        if todo:
-            check(todo[0])
+        if items:
+            run(items[0])
         deadline = time.monotonic() + self._http_timeout_s + 2
         for t in threads:
             t.join(max(0.0, deadline - time.monotonic()))
         with lock:
-            return set(ok)
+            return {i: res.get(i, default) for i in items}
+
+    def _verify_peers(self, pairs):
+        """Set of the (ip, uuid) pairs that pass _peer_ok, checked in
+        parallel."""
+        todo = [p for p in pairs if p[0] and p[1]]
+        res = self._parallel(lambda p: self._peer_ok(*p), todo, default=False)
+        return {p for p, good in res.items() if good}
 
     def _coordinator_host(self):
         """IP of the group coordinator when this player is a group
@@ -1942,6 +1975,8 @@ class LogicModule:
 
     def _action_adjust_volume(self, delta):
         delta = int(delta)
+        if delta == 0:
+            return      # merged steps that cancelled out
         if self._relative_volume_ok:
             ok, body, err = self._soap(
                 "RenderingControl", "SetRelativeVolume",
@@ -2151,6 +2186,7 @@ class LogicModule:
         join_uri = "x-rincon:{}".format(master_uuid)
         env_join = ENV_SET_URI.replace("{uri}", _xml_escape(join_uri)).replace("{meta}", "")
         failed = []
+        joins = []
         for member_id, mrec in member_recs:
             label = (mrec or {}).get("zoneName") or (mrec or {}).get("name") or member_id
             if not mrec or not mrec.get("ip"):
@@ -2161,8 +2197,20 @@ class LogicModule:
                 # speaker: never pull a wrong room into the group.
                 failed.append("{} (not reachable)".format(label))
                 continue
-            ok, _b, err = self._soap("AVTransport", "SetAVTransportURI",
-                                     env_join, host=mrec["ip"])
+            joins.append((label, mrec["ip"]))
+        # Each member joins on its own; send them all at once so the
+        # rooms come in together instead of one after the other.
+        results = self._parallel(
+            lambda ip: self._soap("AVTransport", "SetAVTransportURI",
+                                  env_join, host=ip),
+            [ip for _l, ip in joins], default=(False, "", "TIMEOUT"))
+        for label, ip in joins:
+            ok, _b, err = results[ip]
+            if not ok and err not in ("UNREACHABLE", "HOST_IDENTITY_MISMATCH"):
+                # A SOAP fault may be the coordinator busy with the
+                # other joins: one more try on its own, as before.
+                ok, _b, err = self._soap("AVTransport", "SetAVTransportURI",
+                                         env_join, host=ip)
             if not ok:
                 failed.append("{} ({})".format(label, err or "error"))
         if failed:
