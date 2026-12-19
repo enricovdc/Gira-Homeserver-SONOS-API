@@ -65,6 +65,15 @@ ENV_SET_VOLUME = (
     "<InstanceID>0</InstanceID><Channel>Master</Channel>"
     "<DesiredVolume>{level}</DesiredVolume></u:SetVolume></s:Body></s:Envelope>"
 )
+# One round trip for VolUp / VolDown, atomic on the speaker (no read-
+# modify-write race with the Sonos app); answers with NewVolume.
+ENV_SET_RELATIVE_VOLUME = (
+    '<?xml version="1.0" encoding="utf-8"?>'
+    '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
+    '<s:Body><u:SetRelativeVolume xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1">'
+    "<InstanceID>0</InstanceID><Channel>Master</Channel>"
+    "<Adjustment>{delta}</Adjustment></u:SetRelativeVolume></s:Body></s:Envelope>"
+)
 ENV_GET_VOLUME = (
     '<?xml version="1.0" encoding="utf-8"?>'
     '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
@@ -1191,6 +1200,8 @@ class LogicModule:
         }
         self._active_station = 0
         self._active_station_name = ""
+        # Cleared on the first SOAP fault for SetRelativeVolume.
+        self._relative_volume_ok = True
         # S1 clip fallback: how long a STOPPED right after Play is taken
         # for "still buffering" rather than "clip finished".
         self._clip_start_grace_s = 8.0
@@ -1828,6 +1839,33 @@ class LogicModule:
         self._peer_cache[ip] = (uuid, now)
         return True
 
+    def _verify_peers(self, pairs):
+        """Set of the (ip, uuid) pairs that pass _peer_ok, checked in
+        parallel."""
+        todo = list({p for p in pairs if p[0] and p[1]})
+        ok = set()
+        lock = threading.Lock()
+
+        def check(pair):
+            try:
+                good = self._peer_ok(*pair)
+            except Exception:  # noqa: BLE001
+                good = False
+            if good:
+                with lock:
+                    ok.add(pair)
+        threads = [threading.Thread(target=check, args=(p,), daemon=True)
+                   for p in todo[1:]]
+        for t in threads:
+            t.start()
+        if todo:
+            check(todo[0])
+        deadline = time.monotonic() + self._http_timeout_s + 2
+        for t in threads:
+            t.join(max(0.0, deadline - time.monotonic()))
+        with lock:
+            return set(ok)
+
     def _coordinator_host(self):
         """IP of the group coordinator when this player is a group
         member, else None (= this player). Play / Pause / Next / play
@@ -1903,6 +1941,25 @@ class LogicModule:
             return None
 
     def _action_adjust_volume(self, delta):
+        delta = int(delta)
+        if self._relative_volume_ok:
+            ok, body, err = self._soap(
+                "RenderingControl", "SetRelativeVolume",
+                ENV_SET_RELATIVE_VOLUME.format(delta=delta))
+            if ok:
+                try:
+                    new = int(extract_response_field(body, "NewVolume"))
+                except (TypeError, ValueError):
+                    new = None
+                if new is not None:
+                    self.fw.run_in_context(self._mark_volume, (max(0, min(100, new)),))
+                return
+            if err in ("UNREACHABLE", "HOST_IDENTITY_MISMATCH"):
+                self.fw.run_in_context(self._write_error, (err,))
+                return
+            # SOAP fault: firmware without SetRelativeVolume. Use the
+            # two-step path from now on.
+            self._relative_volume_ok = False
         current = self._get_volume_blocking()
         if current is None:
             self.fw.run_in_context(self._write_error, ("GET_VOLUME_FAILED",))
@@ -2069,7 +2126,16 @@ class LogicModule:
             self.fw.run_in_context(self._write_error, ("GROUP_MASTER_NO_UUID",))
             return
         master_ip = master_rec.get("ip") or ""
-        if not self._peer_ok(master_ip, master_uuid):
+        member_recs = [(m, _admin_player_record(m)) for m in members]
+        # Verify master and members at the same time: each check is an
+        # HTTP round trip (up to the timeout for a speaker that is
+        # off), and done one by one they added up before the first
+        # member even joined.
+        verified = self._verify_peers(
+            [(master_ip, master_uuid)]
+            + [((r or {}).get("ip") or "", (r or {}).get("uuid", ""))
+               for _m, r in member_recs])
+        if (master_ip, master_uuid) not in verified:
             self.fw.run_in_context(self._write_error, (
                 "GROUP_MASTER_UNREACHABLE: {}".format(
                     master_rec.get("zoneName") or master_rec.get("name") or master_id),))
@@ -2085,13 +2151,12 @@ class LogicModule:
         join_uri = "x-rincon:{}".format(master_uuid)
         env_join = ENV_SET_URI.replace("{uri}", _xml_escape(join_uri)).replace("{meta}", "")
         failed = []
-        for member_id in members:
-            mrec = _admin_player_record(member_id)
+        for member_id, mrec in member_recs:
             label = (mrec or {}).get("zoneName") or (mrec or {}).get("name") or member_id
             if not mrec or not mrec.get("ip"):
                 failed.append("{} (no IP)".format(label))
                 continue
-            if not self._peer_ok(mrec["ip"], mrec.get("uuid", "")):
+            if (mrec["ip"], mrec.get("uuid", "")) not in verified:
                 # Unreachable, or the address now belongs to another
                 # speaker: never pull a wrong room into the group.
                 failed.append("{} (not reachable)".format(label))

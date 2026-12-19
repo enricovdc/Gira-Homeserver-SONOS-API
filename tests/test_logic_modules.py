@@ -975,6 +975,49 @@ class TestSonosPlayerLogicModule(unittest.TestCase):
         lm.on_calc(ins)
         self.assertEqual(actions, ["pause"])
 
+    def test_volume_step_uses_one_relative_call(self):
+        """VolUp/VolDown: one SetRelativeVolume round trip; the answer's
+        NewVolume is published. A SOAP fault switches to Get+Set for
+        good; an unreachable speaker does not."""
+        fw = StubFramework()
+        lm = self.mod.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._host = "10.0.0.1"
+        calls = []
+
+        def soap(service, action, envelope, host=None):
+            calls.append(action)
+            if action == "SetRelativeVolume":
+                self.assertIn("<Adjustment>-2</Adjustment>", envelope)
+                return (True, "<NewVolume>18</NewVolume>", "")
+            return (True, "<CurrentVolume>20</CurrentVolume>", "")
+        lm._soap = soap
+        lm._action_adjust_volume(-2)
+        self.assertEqual(calls, ["SetRelativeVolume"])
+        self.assertEqual(lm._last_volume, 18)
+        self.assertEqual(fw.outputs["Volume"], 18.0)
+
+        calls.clear()
+        lm._soap = lambda s, a, e, host=None: (calls.append(a) or (False, "", "UNREACHABLE"))
+        lm._action_adjust_volume(+2)
+        self.assertEqual(calls, ["SetRelativeVolume"])
+        self.assertTrue(lm._relative_volume_ok)
+
+        calls.clear()
+        def old_fw(service, action, envelope, host=None):
+            calls.append(action)
+            if action == "SetRelativeVolume":
+                return (False, "", "401")
+            if action == "GetVolume":
+                return (True, "<CurrentVolume>20</CurrentVolume>", "")
+            return (True, "", "")
+        lm._soap = old_fw
+        lm._action_adjust_volume(+2)
+        self.assertEqual(calls, ["SetRelativeVolume", "GetVolume", "SetVolume"])
+        calls.clear()
+        lm._action_adjust_volume(+2)
+        self.assertEqual(calls, ["GetVolume", "SetVolume"])
+
     def test_volupdown_dispatches_by_value(self):
         """VolUpDown takes a DPT 1.008 rocker straight: 1 = up by
         VolStep, 0 = down by VolStep. Avoids the two-branch helper
@@ -3439,6 +3482,57 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
         finally:
             stop()
 
+    def test_index_is_gzipped_and_revalidated_with_etag(self):
+        import gzip
+        import http.client
+        lm, _req, stop = self._remote_server()
+        lm.is_forwarded = lambda *_a: False
+        port = lm.listener_port or lm.server.server_address[1]
+
+        def get(path, **hdrs):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request("GET", path, headers=hdrs)
+            r = c.getresponse()
+            body = r.read()
+            c.close()
+            return r.status, dict((k.lower(), v) for k, v in r.getheaders()), body
+        try:
+            raw = self.admin.INDEX_HTML.encode("utf-8")
+            st, h, body = get("/")
+            self.assertEqual((st, body), (200, raw))
+            self.assertNotIn("content-encoding", h)
+            self.assertEqual(h["cache-control"], "no-cache")
+            etag = h["etag"]
+            st, h, body = get("/", **{"Accept-Encoding": "gzip, deflate, br"})
+            self.assertEqual((st, h["content-encoding"]), (200, "gzip"))
+            self.assertEqual(gzip.decompress(body), raw)
+            self.assertLess(len(body), len(raw) // 3)
+            self.assertEqual(h["etag"], etag)
+            st, h, body = get("/index.html", **{"If-None-Match": etag})
+            self.assertEqual((st, body, h["etag"]), (304, b"", etag))
+            st, _h, _b = get("/", **{"If-None-Match": '"stale"'})
+            self.assertEqual(st, 200)
+            st, h, _b = get("/", **{"Accept-Encoding": "gzip;q=0"})
+            self.assertNotIn("content-encoding", h)
+            # Large JSON is compressed too; small JSON stays plain.
+            big = {"x": "y" * 5000}
+            lm.api_list_sounds = lambda: big
+            st, h, body = get("/api/sounds", **{"Accept-Encoding": "gzip"})
+            self.assertEqual(h.get("content-encoding"), "gzip")
+            self.assertEqual(json.loads(gzip.decompress(body)), big)
+            self.assertEqual(h["cache-control"], "no-store")
+            lm.api_list_sounds = lambda: {"x": 1}
+            st, h, body = get("/api/sounds", **{"Accept-Encoding": "gzip"})
+            self.assertNotIn("content-encoding", h)
+            self.assertEqual(json.loads(body), {"x": 1})
+            # Via the HS forwarding: never gzip (unverified proxy).
+            lm.is_forwarded = lambda *_a: True
+            lm.api_list_sounds = lambda: big
+            st, h, body = get("/", **{"Accept-Encoding": "gzip"})
+            self.assertNotIn("content-encoding", h)
+        finally:
+            stop()
+
     def test_oauth_callback_requires_issued_state(self):
         adm = self.admin
         lm, req, stop = self._remote_server()
@@ -4659,6 +4753,20 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
         self.assertGreater(calls.index(("10.0.0.10", "BecomeCoordinatorOfStandaloneGroup")),
                            calls.index(("10.0.0.10", "GetMediaInfo")))
         self.assertEqual(len(joins), 2)
+
+    def test_group_form_verifies_speakers_in_parallel(self):
+        fw, lm = self._group_fixture()
+
+        def slow_ok(ip, uuid):
+            time.sleep(0.3)
+            return True
+        lm._peer_ok = slow_ok
+        lm._soap = lambda s, a, e, host=None: (True, "", "")
+        t0 = time.monotonic()
+        lm._action_group_form("All")
+        # master + 2 members: ~0.3 s in parallel, 0.9 s one by one.
+        self.assertLess(time.monotonic() - t0, 0.7)
+        self.assertNotIn("LastError", fw.outputs)
 
     def test_member_transport_goes_to_coordinator(self):
         """Pause on a grouped member is sent to the coordinator."""

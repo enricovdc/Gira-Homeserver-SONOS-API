@@ -1455,6 +1455,27 @@ def _browse_page(host, object_id, start, count, timeout):
 # HTTP server
 # ---------------------------------------------------------------------------
 
+# Text responses from this size on are gzipped when the browser accepts it
+# (below about one TCP segment compression gains nothing).
+_GZIP_MIN_BYTES = 1400
+_index_cache = []
+
+
+def _gzip_bytes(data):
+    import gzip
+    return gzip.compress(data, 6)
+
+
+def _index_payload():
+    """(raw, gzipped, etag) of the admin page, built once per process."""
+    if not _index_cache:
+        import hashlib
+        raw = INDEX_HTML.encode("utf-8")
+        etag = '"%s"' % hashlib.sha1(raw).hexdigest()[:20]
+        _index_cache.append((raw, _gzip_bytes(raw), etag))
+    return _index_cache[0]
+
+
 INDEX_HTML = r"""<!doctype html>
 <html lang="en">
 <head>
@@ -3041,20 +3062,63 @@ class _AdminHandler(BaseHTTPRequestHandler):
                           "tile.html", "tile.fragment", "icon.svg", "index.html")
     _remote = False
 
+    def _accepts_gzip(self):
+        enc = (self.headers.get("Accept-Encoding") or "").lower()
+        for part in enc.split(","):
+            bits = part.strip().split(";")
+            if bits[0].strip() in ("gzip", "x-gzip"):
+                q = [b.strip()[2:] for b in bits[1:] if b.strip().startswith("q=")]
+                try:
+                    return not q or float(q[0]) > 0
+                except ValueError:
+                    return True
+        return False
+
     def _send(self, status, body, ctype="application/json; charset=utf-8",
-              headers=None):
+              headers=None, cache="no-store", gz=None):
         if isinstance(body, (dict, list)):
             body = json.dumps(body).encode("utf-8")
         elif isinstance(body, str):
             body = body.encode("utf-8")
+        compressible = (len(body) >= _GZIP_MIN_BYTES and status == 200
+                        and (ctype.startswith("text/")
+                             or ctype.startswith("application/json")))
+        encoded = False
+        if (compressible and not getattr(self, "_remote", False)
+                and self._accepts_gzip()):
+            # Direct (LAN) connections only: whether the HS forwarding
+            # passes Content-Encoding through unchanged is unverified, and
+            # a dropped header would show the page as garbage. The CPU
+            # cost is ~1 ms for the largest page.
+            body = gz if gz is not None else _gzip_bytes(body)
+            encoded = True
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
+        if compressible:
+            self.send_header("Vary", "Accept-Encoding")
+        if encoded:
+            self.send_header("Content-Encoding", "gzip")
         for k, v in (headers or ()):
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_index(self):
+        raw, gz, etag = _index_payload()
+        inm = self.headers.get("If-None-Match") or ""
+        if etag in [t.strip() for t in inm.split(",")] or inm.strip() == "*":
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Vary", "Accept-Encoding")
+            self.end_headers()
+            return
+        # no-cache (not no-store): the browser keeps the page and
+        # revalidates it each time, so a reload costs one tiny 304.
+        return self._send(200, raw, "text/html; charset=utf-8",
+                          headers=[("ETag", etag)], cache="no-cache", gz=gz)
 
     # --- Remote-access gate -----------------------------------------------
     def _prepare(self):
@@ -3221,7 +3285,7 @@ class _AdminHandler(BaseHTTPRequestHandler):
             if path is None:
                 return
             if path in ("/", "/index.html"):
-                return self._send(200, INDEX_HTML, "text/html; charset=utf-8")
+                return self._send_index()
             if path == HS_TILE_PATH and not self._remote:
                 # The HS tile's fixed link, when the admin itself runs
                 # on port 18080.

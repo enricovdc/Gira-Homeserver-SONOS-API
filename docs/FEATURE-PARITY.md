@@ -2,8 +2,8 @@
 
 Every user-facing function the integration exposes, and where it lives
 in the HSL3 modules. Refreshed against the modules shipped in this
-repo: **LBS 22000 Sonos Player** v1.1.3 with 25 inputs / 28 outputs
-and one retentive store, **LBS 22001 Sonos Admin** v1.1.7 with 8
+repo: **LBS 22000 Sonos Player** v1.1.4 with 25 inputs / 28 outputs
+and one retentive store, **LBS 22001 Sonos Admin** v1.1.8 with 8
 inputs / 8 outputs (envelope store `PersistedRegistry` +
 `PersistedSounds`), and **LBS 22002 Sonos Sound Enhancement** v1.1.2
 (optional companion) with 16 inputs / 20 outputs and no persistent
@@ -27,8 +27,8 @@ as in the Sonos app. Volume and mute stay on this player.
 | Previous track | `Prev` (E7) | Rising edge → `_action_previous` |
 | Next / Previous track toggle | `NextPrev` (E8) | Value-driven. Writing 1 = next, writing 0 = previous. |
 | Set absolute volume | `SetVolume` (E9) | Numeric 0–100 |
-| Volume up by step | `VolUp` (E10) | Reads current, adds `VolStep` |
-| Volume down by step | `VolDown` (E11) | Reads current, subtracts `VolStep` |
+| Volume up by step | `VolUp` (E10) | One `SetRelativeVolume(+VolStep)` call; the player answers with the new volume. Older firmware that rejects it falls back to GetVolume + SetVolume |
+| Volume down by step | `VolDown` (E11) | Same, with `-VolStep` |
 | DPT 1.008 Up/Down rocker | `VolUpDown` (E12) | Value-driven. 1 = volume up by `VolStep`, 0 = volume down. |
 | Set mute (state) | `SetMute` (E13) | **Value-driven** 0/1 — pair with a KNX switch GA that carries the desired state. The Mute output mirrors the actual state. |
 | Mute toggle (button) | `MuteToggle` (E14) | **Rising-edge only** — each write of 1 reads the current mute state and flips it. For a KNX push button that always sends value 1 on press. Use `SetMute` instead for a regular switch that sends both 0 and 1. |
@@ -174,7 +174,7 @@ overrides via the same `get_player_tunables(spec)` lookup.
 | Function | Location | Notes |
 | --- | --- | --- |
 | Define group presets | Admin web UI "Group presets" section | Master + members; master auto-stripped from members list |
-| Form a group | LBS 22000 input `GroupPreset` / `GroupPresetName` | Resolves the master to a RINCON UUID and verifies master and each member by `<UDN>` before sending; a master that is itself a group member is made standalone first; then issues `SetAVTransportURI(x-rincon:<master-uuid>)` on each member |
+| Form a group | LBS 22000 input `GroupPreset` / `GroupPresetName` | Resolves the master to a RINCON UUID and verifies master and each member by `<UDN>` before sending (all speakers checked in parallel); a master that is itself a group member is made standalone first; then issues `SetAVTransportURI(x-rincon:<master-uuid>)` on each member |
 | Break out of a group | LBS 22000 input `Ungroup` | `BecomeCoordinatorOfStandaloneGroup` on this player only; other members keep playing on the master |
 | Partial-failure reporting | `_action_group_form` | `GROUP_PARTIAL: <names + reason>` on `LastError` when some members were unresolvable, unreachable, answered with another UDN or rejected the SOAP; `GROUP_MASTER_UNREACHABLE: <name>` when the master can't be verified (nothing is sent) |
 | Cross-LBS group lookup | `get_group` module-level helper in the Admin | Returns `{id, name, master, members}` by index or name |

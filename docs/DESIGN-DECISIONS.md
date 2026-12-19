@@ -196,7 +196,9 @@ a single KNX address — not a multi-block scene logic.
 
 Registry addresses can be stale after a DHCP swap, so the dispatch
 verifies the master and every member by its `<UDN>` before sending
-anything — a wrong room is never pulled into the group. A master that
+anything — a wrong room is never pulled into the group. The checks
+run in parallel, so a five-room group costs about one round trip, not
+five. A master that
 is itself a member of another group is made standalone first.
 Failures surface as `GROUP_PARTIAL: <name (reason)>, …` or
 `GROUP_MASTER_UNREACHABLE: <name>` (then nothing is sent). Once
@@ -236,3 +238,23 @@ The GiraHSL skill documents `requests`, `websockets`, `beautifulsoup4`,
 This integration only needs `requests`. Avoiding the others keeps the
 dependency footprint minimal and the module portable across firmware
 revisions.
+
+## 13. Speed — fewer round trips, no keep-alive
+
+- `VolUp` / `VolDown` / `VolUpDown` send one `SetRelativeVolume`; the
+  answer carries the new volume, so no `GetVolume` first. A player that
+  rejects the action (older firmware) is remembered and gets the old
+  GetVolume + SetVolume pair from then on.
+- Group forming verifies all speakers in parallel (see above).
+- The admin page (about 60 KB) is sent with an `ETag` and
+  `Cache-Control: no-cache`: a reload costs one small `304`. On direct
+  LAN connections it is also gzipped (about a quarter of the size).
+  Through the HS forwarding (`/sonos/`) it is sent uncompressed for
+  now, because it is not verified that the HS passes `Content-Encoding`
+  through; a dropped header would show the page as garbage.
+- HTTP keep-alive (`requests.Session`) towards the players is
+  deliberately not used. It would save about 1 ms per command, but if a
+  player writes headers and body in separate packets, Nagle plus
+  delayed ACK can add about 40 ms instead, and an idle socket the player
+  closed gives an extra failure path. Each command opens a fresh
+  connection.
