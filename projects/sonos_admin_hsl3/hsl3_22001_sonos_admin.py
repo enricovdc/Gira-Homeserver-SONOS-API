@@ -3029,10 +3029,10 @@ class _AdminHandler(BaseHTTPRequestHandler):
         wants_html = self.command == "GET" and not path.startswith("/api/")
         if not remote_password_set():
             if wants_html:
-                # 200, not 403: on a real HomeServer the forwarded 403
-                # reached the browser as a bare 404, so the hint below
-                # ("set a password on the LAN first") was never seen.
-                # The page carries no data; the API stays 403.
+                # 200, not 403: a proxy may replace an error status with
+                # its own page, and then the hint below ("set a password
+                # on the LAN first") is never seen. The page carries no
+                # data; the API stays 403.
                 self._send(200, _remote_locked_page(), "text/html; charset=utf-8")
             else:
                 self._err(403, "REMOTE_LOCKED",

@@ -67,11 +67,12 @@ on it, with the two descriptions swapped):
    the project. Check E1 = `sonos` and E2 = 8080 after updating the block (the input order changed in 1.1.3).
 2. Open `https://<homeserver-ip>/sonos/` — expect the "locked" page.
    Use `https://` — the forwarding belongs to the HomeServer's HTTPS
-   web server. 404 means the HS set up no forwarding (block not
-   updated in the project, or E1 empty) — or, with Admin 1.1.3 and
-   older, that no password was set yet: the HS turned the Admin's
-   403 "locked" page into a bare 404. Since 1.1.4 the locked page is
-   sent with status 200 so its hint is visible; 503 means it forwards to a
+   web server, and **the trailing slash is required**: the HS only
+   forwards `/sonos/…`; `https://<HS>/sonos` (no slash) is answered
+   by the HS itself with 404 and never reaches the Admin, so the
+   Admin cannot redirect it. Use `/sonos/` in links and tiles. A 404
+   on `/sonos/` means the HS set up no forwarding (block not updated
+   in the project, or E1 empty); 503 means it forwards to a
    port nobody listens on (check the debug page: *Listener port*).
 3. Debug page of the block: *Remote requests* counts up and
    *Remote last request* shows exactly what the HS sent (path with or
