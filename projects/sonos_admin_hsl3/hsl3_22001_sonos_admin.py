@@ -1815,7 +1815,7 @@ input.num { width: 64px; font-weight: bold; }
     <p class="muted">
       The HomeServer forwards <code id="ra-url">https://&lt;homeserver&gt;/sonos/</code>
       to this page, over HTTPS with the HomeServer&apos;s own address and
-      certificate (inputs E1 <em>port</em> and E8 <em>base path</em> of this
+      certificate (inputs E1 <em>base path</em> and E2 <em>port</em> of this
       block). That address is <strong>not</strong> protected by the
       HomeServer login and may be reachable from the internet, so it stays
       locked until you set a password here. Access on the local network
@@ -2145,7 +2145,7 @@ async function refreshSounds() {
 }
 async function refreshRemote() {
   const r = await api('GET', '/api/remote-access');
-  document.getElementById('ra-url').textContent = r.url || '(off: base path E8 is empty)';
+  document.getElementById('ra-url').textContent = r.url || '(off: base path E1 is empty)';
   document.getElementById('ra-status').textContent = r.status;
   const hostsEl = document.getElementById('ra-hosts');
   if (document.activeElement !== hostsEl) hostsEl.value = r.allowedHosts || '';
@@ -3499,7 +3499,7 @@ class LogicModule:
 
         # Read configuration inputs.
         port = int(inputs["HttpPort"].value or ADMIN_PORT_DEFAULT)
-        # E1 is also the HS forwarding target (type destination_port).
+        # E2 is also the HS forwarding target (type destination_port).
         self.web_dest_port = port
         self.web_base_path = self._read_base_path(inputs)
         self._lan_ip = _get_local_lan_ip() or ""
@@ -3526,7 +3526,7 @@ class LogicModule:
             if not self._envelope_corrupt:
                 self._persist_blocked = False
         # Cloud settings: a value filled in on the block's inputs wins
-        # over the stored one (otherwise changing E5..E7 in the GPA had
+        # over the stored one (otherwise changing E6..E8 in the GPA had
         # no effect once anything had been saved); empty inputs leave
         # what was set in the web UI.
         with _registry_lock:
@@ -3607,9 +3607,9 @@ class LogicModule:
     def remote_status(self):
         """One-line state for the debug page and the UI."""
         if not self.web_base_path:
-            return "off (E8 base path empty)"
+            return "off (E1 base path empty)"
         if not self.web_dest_port:
-            return "off (E1 port is 0 - HS answers 503)"
+            return "off (E2 port is 0 - HS answers 503)"
         if self.listener_port and self.listener_port != self.web_dest_port:
             return ("PORT MISMATCH: HS forwards to {} but the admin listens "
                     "on {} (port {} busy?)").format(

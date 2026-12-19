@@ -16,8 +16,15 @@ the HomeServer uses for web forwarding:
 
 | Input | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| E1 `HttpPort` | `destination_port` | 8080 | Port the HS forwards to (the Admin's own port). Never 0 — the HS then answers 503. |
-| E8 `WebBasePath` | `base_path` | `sonos` | Path on the HS: `https://<HS>/sonos/`. |
+| E1 `WebBasePath` | `base_path` | `sonos` | Path on the HS: `https://<HS>/sonos/`. |
+| E2 `HttpPort` | `destination_port` | 8080 | Port the HS forwards to (the Admin's own port). Never 0 — the HS then answers 503. |
+
+The pair must be on E1 (base path) and E2 (port). Version 1.1.0–1.1.2
+had the port on E1 and the path on E8; the HomeServer then set up no
+forwarding and `https://<HS>/sonos/` answered 404, while port 8080
+worked. Since 1.1.3 the inputs are in this order (all other inputs
+moved one place down: E3 interval, E4 trigger, E5 timeout, E6–E8
+cloud).
 
 The HomeServer then forwards `https://<HS>/sonos/…` to the Admin, with
 the HomeServer's own address and certificate — so the Admin opens on
@@ -57,9 +64,11 @@ generator and community modules; Gira's own doc only has one sentence
 on it, with the two descriptions swapped):
 
 1. Import the new `22001_sonos_admin.hslz`, update the block, transfer
-   the project. Leave E1 = 8080 and E8 = `sonos`.
+   the project. Check E1 = `sonos` and E2 = 8080 after updating the block (the input order changed in 1.1.3).
 2. Open `https://<homeserver-ip>/sonos/` — expect the "locked" page.
-   404 means the HS set up no forwarding; 503 means it forwards to a
+   Use `https://` — the forwarding belongs to the HomeServer's HTTPS
+   web server. 404 means the HS set up no forwarding (block not
+   updated in the project, or E1 empty); 503 means it forwards to a
    port nobody listens on (check the debug page: *Listener port*).
 3. Debug page of the block: *Remote requests* counts up and
    *Remote last request* shows exactly what the HS sent (path with or

@@ -3175,6 +3175,22 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
         self.assertTrue(lm.is_forwarded("192.168.1.50", {"X-Forwarded-For": "1.2.3.4"}, False))
         self.assertTrue(lm.is_forwarded("192.168.1.50", {}, True))
 
+    def test_forwarding_inputs_are_e1_and_e2(self):
+        """The HomeServer only sets up https://<HS>/<path>/ forwarding
+        with the base path on E1 and the port on E2 (port on E1 and
+        path on E8 gave 404 on a real HS)."""
+        cfg = json.loads((Path(__file__).resolve().parent.parent / "projects"
+                          / "sonos_admin_hsl3" / "config.json").read_text())
+        inputs = cfg["module"]["inputs"]
+        self.assertEqual((inputs[0]["type"], inputs[0]["identifier"]),
+                         ("base_path", "WebBasePath"))
+        self.assertEqual((inputs[1]["type"], inputs[1]["identifier"]),
+                         ("destination_port", "HttpPort"))
+        self.assertTrue(inputs[0]["init_value"])
+        self.assertNotEqual(inputs[1]["init_value"], 0)
+        for tr in cfg["module"]["translations"]:
+            self.assertEqual(len(tr["translation_inputs"]), len(inputs))
+
     def test_base_path_normalisation_and_status(self):
         adm = self.admin
         self.assertEqual(adm._normalize_base_path(b" /sonos/ "), "sonos")
