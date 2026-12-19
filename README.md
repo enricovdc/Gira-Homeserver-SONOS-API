@@ -9,7 +9,7 @@ Three LBS modules:
 
 | LBS | Name | Role |
 | --- | --- | --- |
-| **22000** | Sonos Player | One instance per Sonos player. Play / pause / stop / next / prev (both rising-edge and value-toggle inputs), volume, mute, shuffle, repeat, preset stepping through the Admin library, status outputs (discrete Is\* booleans, per-action \*Allowed flags so a Gira tile can grey out buttons the player would reject, Album, AlbumArtURI, active preset name, group info), UPnP event push. |
+| **22000** | Sonos Player | One instance per Sonos player. Play / pause / stop / next / prev (both rising-edge and value-toggle inputs), volume, mute, shuffle, repeat, preset stepping through the Admin library, status outputs (discrete Is\* booleans, per-action \*Allowed flags so a Gira tile can grey out buttons the player would reject, Album, AlbumArtURI, active preset name, group info), UPnP event push. On a group member, transport commands go to the group coordinator (as in the Sonos app). |
 | **22001** | Sonos Admin | Singleton companion. Web UI at `http://<hs-ip>:8080/` for managing players (by **UUID / MAC / IP / name**), a global preset library (radio / playlists / line-in / Bluetooth, indices 11+), up to 10 per-player preset slots on each player card (indices 1..10), group presets, project-wide Player Defaults, and Sonos Cloud OAuth. Runs periodic + KNX-triggerable SSDP discovery with a structured `DiscoveredPlayers` output. All inside HSL3, no external process. Optional but recommended. |
 | **22002** | Sonos Sound Enhancement | **Optional** per-player companion to LBS 22000. Bass, Treble, Loudness, soundbar Night Mode + Dialog Mode, Crossfade, Sleep Timer, soundbar TV input, status LED, battery (Move/Roam), group volume, surround + sub EQ, Trueplay status. Drop one in for any speaker that needs the extras; leave it off elsewhere. Soundbar / portable-only features no-op gracefully on other hardware. |
 
@@ -38,7 +38,8 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
   the global preset library — including join presets that make a
   player follow a master speaker — define group presets, set
   project-wide Player Defaults (PollInterval / SubTimeout /
-  HttpTimeout / CallbackBase), authorize Sonos Cloud OAuth.
+  HttpTimeout / CallbackBase / Marquee max length), authorize Sonos
+  Cloud OAuth.
 - **DHCP-resilient player references.** When Admin is present, LBS
   22000's `Host` input accepts UUID / MAC / name / IP. UUID is
   preferred — stable across firmware updates and DHCP renumbering.
@@ -61,13 +62,18 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
   loops) uses `time.monotonic()`, so NTP steps, DST transitions and
   manual clock changes can't silently expire subscriptions or turn a
   short wait into an hours-long hang. Admin state (players, presets,
-  group presets, cloud tokens, defaults, uploaded sounds) persists to
-  **one** retentive envelope store written in a single atomic
-  `set_store` call, so a power cut mid-persist can't leave presets
-  pointing at a vanished player. Debug fields `Notify rebinds` and
-  `Notify last crash` surface the watchdog's health at a glance.
+  group presets, cloud tokens, defaults, remote-access settings)
+  persists to **one** retentive envelope store written in a single
+  atomic `set_store` call, so a power cut mid-persist can't leave
+  presets pointing at a vanished player; uploaded sounds are kept in a
+  separate store so a large clip can never block that write. Debug
+  fields `Notify rebinds` and `Notify last crash` surface the
+  watchdog's health at a glance.
 - **Group presets.** Predefine master + members in the Admin UI;
   trigger `GroupPreset` on any Player block to form the group.
+  Every speaker is verified by its `<UDN>` before it joins; failures
+  show as `GROUP_PARTIAL: <names (reason)>` or
+  `GROUP_MASTER_UNREACHABLE: <name>` on `LastError`.
   `Ungroup` breaks the player out again.
 - **Global + per-player presets.** Slots 1..10 on each Player block
   are reserved for *per-player* presets configured under the
@@ -103,18 +109,20 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
   player ducks the music, plays the clip, and resumes automatically.
   On S1 hardware (no AudioClip service) it falls back to a snapshot /
   play / restore cycle. Library starts empty; drop in any MP3 / WAV /
-  AAC / OGG / FLAC up to 2 MB per clip, 8 MB in total (kept in the
-  HomeServer's retentive store).
+  AAC / M4A / OGG / FLAC (checked by file content) up to 2 MB per
+  clip, 8 MB in total (kept in the HomeServer's retentive store).
 - **Admin via the HomeServer's own HTTPS address.** The Admin block
   declares the HSL3 `base_path` / `destination_port` inputs, so the
   HomeServer forwards `https://<HS>/sonos/` to it (same address and
-  certificate as the HS). Those URLs are not behind the HS login, so
-  they stay locked until you set a password in the Admin UI; LAN access
-  on port 8080 is unchanged. See `docs/HOMESERVER-TILE.md`.
+  certificate as the HS; E1 `WebBasePath` = `sonos`, E2 `HttpPort` =
+  8080; the trailing slash is required). Those URLs are not behind the
+  HS login, so they stay locked until you set a password in the Admin
+  UI; LAN access on port 8080 is unchanged. See `docs/HOMESERVER-TILE.md`.
 - **Tile on the HomeServer start page.** The HS start page has a
-  built-in *Manage Sonos Favorites* tile that appears when `/sonos/`
-  answers its probe; the Admin does, and redirects the tile's fixed
-  link (port 18080) to its own page.
+  built-in *Manage Sonos Favorites* tile that appears when `HEAD /sonos/`
+  (through the HS forwarding) answers 501; the Admin answers the probe
+  that way and redirects the tile's fixed link (port 18080) to
+  `https://<HS>/sonos/` once a password is set, or else to the LAN page.
 - **Optional sound-tuning companion (LBS 22002).** Per-player,
   additive — leave it off when you don't need the extras. 16 inputs
   / 20 outputs covering Bass, Treble, Loudness, soundbar Night Mode
@@ -125,11 +133,12 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
   group volume) fails gracefully on the wrong hardware with a tagged
   LastError so the integrator can spot misconfigured wiring instantly.
 - **No tunables on the Player blocks.** `PollInterval`, `SubTimeout`,
-  `HttpTimeout`, and `CallbackBase` live entirely in the Admin web UI:
+  `HttpTimeout`, `CallbackBase` and the marquee max length (scrolling
+  of long text outputs, 0 = off) live entirely in the Admin web UI:
   project-wide *Player Defaults* plus optional per-player *Advanced
   overrides* on each player card. One place to tune, no input wires
   to maintain.
-- **261 unit tests** with a stubbed `Hsl3Framework`, runnable in CI.
+- **262 unit tests** with a stubbed `Hsl3Framework`, runnable in CI.
 
 ## Repository layout
 
@@ -141,8 +150,10 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
 ├── help/                        EN + DE help pages and SDK style.css
 │   ├── en/log22000.html         English help, F1 in Experte
 │   ├── en/log22001.html
+│   ├── en/log22002.html
 │   ├── de/log22000.html
 │   ├── de/log22001.html
+│   ├── de/log22002.html
 │   └── style.css                SDK stylesheet
 ├── projects/
 │   ├── sonos_player_hsl3/       LBS 22000 source: config.json + hsl3_22000_*.py
@@ -151,7 +162,7 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
 ├── scripts/
 │   └── build_hslz.py            packager → dist/*.hslz
 ├── tests/
-│   └── test_logic_modules.py    261 unit tests with a stubbed framework
+│   └── test_logic_modules.py    262 unit tests with a stubbed framework
 └── dist/
     ├── 22000_sonos_player.hslz  deployable archive (committed)
     ├── 22001_sonos_admin.hslz
@@ -161,8 +172,9 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
 ## Quick start
 
 1. **Import the .hslz files in Experte.** *Logikbausteine →
-   Importieren* → pick the two archives from `dist/`. The blocks
-   appear under **Multimedia → Sonos**.
+   Importieren* → pick the three archives from `dist/` (Sound
+   Enhancement 22002 is optional). The blocks appear under
+   **Multimedia → Sonos**.
 
 2. **(Recommended) Add the Admin block.** Drop a *Sonos Admin* block
    onto the canvas. Download. Browse to `http://<hs-ip>:8080/` —
@@ -174,8 +186,9 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
    card). Wire control inputs to KNX group addresses. Wire status
    outputs using the DPTs in [docs/KNX-MAPPING.md](docs/KNX-MAPPING.md).
 
-4. **Download to HomeServer.** Within one Tick interval (default 60 s)
-   the UPnP subscriptions register and status outputs populate.
+4. **Download to HomeServer.** Within about 5 s (the first Tick) the
+   UPnP subscriptions register and status outputs populate; after that
+   the status poll runs every PollInterval (default 60 s).
 
 ## Build the .hslz from source
 
@@ -200,7 +213,7 @@ on a machine that has the SDK.
 python3 tests/test_logic_modules.py
 ```
 
-261 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
+262 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
 URI normalisation, play-mode composition, transport-actions parsing,
 iso-8859-15 encoding), the
 `LogicModule` IO contract (string outputs are bytes, numeric outputs
@@ -222,7 +235,7 @@ the `StubFramework` mirrors the real `Hsl3Framework` surface.
 - [docs/HOMESERVER-TILE.md](docs/HOMESERVER-TILE.md) — how to surface
   the Admin URL on the HomeServer's start page as a tile.
 - [docs/sonos-wire-format.md](docs/sonos-wire-format.md) — UPnP NOTIFY
-  payload reference + raw SUBSCRIBE / RENEW / UNSUBSCRIBE format.
+  payload reference + raw SUBSCRIBE / RENEW format.
 
 ## SDK compliance
 

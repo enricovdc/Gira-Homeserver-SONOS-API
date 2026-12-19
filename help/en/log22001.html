@@ -29,7 +29,7 @@
 <div class="topic">
   <h2 class="t-line"><a id="auto_index_anchor_1_"></a><span class="t-chapter">1.</span><span class="t-text">Description</span></h2>
   <div class="descr">
-    Singleton companion node that starts an HTTP server inside HSL3 and serves a web administration UI for the Sonos integration. The UI lets the end user manage discovered and manually-added Sonos players (identified by IP and/or MAC), maintain a global preset library (radio, favorites, playlists, line-in sources, indices 11+) plus up to 10 per-player preset slots on each player card (indices 1..10, every player has its own independent set), define per-project Player Defaults for the PollInterval / SubTimeout / HttpTimeout / CallbackBase tunables, and configure Sonos Cloud Control API credentials with OAuth authorization without leaving the HomeServer.
+    Singleton companion node that starts an HTTP server inside HSL3 and serves a web administration UI for the Sonos integration. The UI lets the end user manage discovered and manually-added Sonos players (identified by IP and/or MAC), maintain a global preset library (radio, favorites, playlists, line-in sources, indices 11+) plus up to 10 per-player preset slots on each player card (indices 1..10, every player has its own independent set), define per-project Player Defaults (status poll interval, subscription timeout, HTTP timeout, callback base URL, max text length), and configure Sonos Cloud Control API credentials with OAuth authorization without leaving the HomeServer.
   </div>
   <div class="descr">
     The node runs both periodic and KNX-triggerable SSDP discovery. The latest scan result is emitted as a newline-separated ip;uuid;model list on DiscoveredPlayers and a numeric count on LastDiscoveryCount, suitable for direct KNX wiring or HS visualisation widgets.
@@ -40,13 +40,13 @@
   <div class="alert-box ibox-hint">
     <div class="box-title">Note</div>
     <div class="box-text"><div class="descr">
-      LBS 22000 still works standalone when this Admin node is absent. Add the Admin node when you want the web UI, KNX-triggerable discovery, the shared station library, or DHCP-resilient player references.
+      LBS 22000 still works without this Admin node, but then its Host input must be a literal IPv4 address, and presets, group presets and sounds are unavailable. Add the Admin node when you want the web UI, KNX-triggerable discovery, the shared station library, or DHCP-resilient player references.
     </div></div>
   </div>
   <div class="alert-box ibox-warn">
     <div class="box-title">Important</div>
     <div class="box-text"><div class="descr">
-      The node binds a TCP listener on port 8080 (or next free up to 8083). The web UI is unauthenticated and should not be exposed beyond the LAN.
+      The node binds TCP port 8080 (falls back to 8081-8083, then a free port the OS assigns; see ListenPort A1) and TCP port 18080 (redirect for the HomeServer start page tile). LAN access needs no password; access via https://&lt;HS&gt;/sonos/ needs the remote-access password set in the web UI. Do not forward port 8080 to the internet.
     </div></div>
   </div>
 </div>
@@ -55,8 +55,8 @@
   <h2 class="t-line"><a id="auto_index_anchor_2_"></a><span class="t-chapter">2.</span><span class="t-text">Inputs</span></h2>
   <table class="table-in">
     <tr><td class="io-nr center">E#</td><td class="io-name">Name</td><td class="io-init center">Init</td><td class="io-descr">Description</td></tr>
-    <tr><td class="io-nr input center">E1</td><td class="io-name">WebBasePath</td><td class="io-init string center">sonos</td><td class="io-descr">Base path (input type <em>base path</em>) under which the HomeServer forwards to the admin over HTTPS: https://&lt;HS&gt;/sonos/ — with the HomeServer&apos;s own address and certificate. These forwarded URLs are not protected by the HomeServer login, so the admin keeps them locked until a password is set in its web UI (section <em>Remote access</em>). Local access on port 8080 needs no password. Base path and port must stay on E1 and E2: with the pair anywhere else the HomeServer sets up no forwarding (404). With the base path <code>sonos</code> the HomeServer start page shows its built-in tile <em>Manage Sonos Favorites</em> (Configurations); it links to port 18080, which the admin redirects to https://&lt;HS&gt;/sonos/ once a remote-access password is set, otherwise to its LAN page (debug page: <em>HS start page tile</em>).</td></tr>
-    <tr><td class="io-nr input center">E2</td><td class="io-name">HttpPort</td><td class="io-init center">8080</td><td class="io-descr">Admin HTTP port (input type <em>destination port</em>). The HomeServer also forwards https://&lt;HS&gt;/&lt;E1&gt;/ to this port. Never 0 (the HS then answers 503). If the port is busy the admin falls back to 8081-8083, but the HS forwarding keeps pointing at this value: the debug page then shows PORT MISMATCH.</td></tr>
+    <tr><td class="io-nr input center">E1</td><td class="io-name">WebBasePath</td><td class="io-init string center">sonos</td><td class="io-descr">Base path (input type <em>base path</em>) under which the HomeServer forwards to the admin over HTTPS: https://&lt;HS&gt;/sonos/ &mdash; with the HomeServer&apos;s own address and certificate. These forwarded URLs are not protected by the HomeServer login, so the admin keeps them locked until a password is set in its web UI (section <em>Remote access</em>). Local access on port 8080 needs no password. Base path and port must stay on E1 and E2: with the pair anywhere else the HomeServer sets up no forwarding (404). With the base path <code>sonos</code> the HomeServer start page shows its built-in tile <em>Manage Sonos Favorites</em> (Configurations); it links to port 18080, which the admin redirects to https://&lt;HS&gt;/sonos/ once a remote-access password is set, otherwise to its LAN page (debug page: <em>HS start page tile</em>).</td></tr>
+    <tr><td class="io-nr input center">E2</td><td class="io-name">HttpPort</td><td class="io-init center">8080</td><td class="io-descr">Admin HTTP port (input type <em>destination port</em>). The HomeServer also forwards https://&lt;HS&gt;/&lt;E1&gt;/ to this port. Never 0 (the HS then answers 503). If the port is busy the admin falls back to 8081-8083, then to a free port the OS assigns, but the HS forwarding keeps pointing at this value: the debug page then shows PORT MISMATCH.</td></tr>
     <tr><td class="io-nr input center">E3</td><td class="io-name">AutoDiscoverInterval</td><td class="io-init center">300</td><td class="io-descr">Periodic SSDP rescan interval in seconds. Minimum 60.</td></tr>
     <tr><td class="io-nr input center">E4</td><td class="io-name">TriggerDiscovery</td><td class="io-init center">0</td><td class="io-descr">Rising edge starts an immediate SSDP scan. Wire to a KNX button for on-demand discovery.</td></tr>
     <tr><td class="io-nr input center">E5</td><td class="io-name">DiscoveryTimeout</td><td class="io-init center">4</td><td class="io-descr">Per-scan SSDP wait time in seconds.</td></tr>
@@ -77,7 +77,7 @@
     <tr><td class="io-nr output center">A5</td><td class="io-name">CloudAuthorized</td><td class="io-init center">0</td><td class="o-sbc center">yes</td><td class="io-descr">1 when a Sonos Cloud OAuth access token has been captured.</td></tr>
     <tr><td class="io-nr output center">A6</td><td class="io-name">DiscoveredPlayers</td><td class="io-init string center"></td><td class="o-sbc center">yes</td><td class="io-descr">Last scan result. Newline-separated ip;uuid;model rows.</td></tr>
     <tr><td class="io-nr output center">A7</td><td class="io-name">LastDiscoveryCount</td><td class="io-init center">0</td><td class="o-sbc center">yes</td><td class="io-descr">Number of players seen in the last scan.</td></tr>
-    <tr><td class="io-nr output center">A8</td><td class="io-name">LastError</td><td class="io-init string center"></td><td class="o-sbc center">yes</td><td class="io-descr">Last error message (e.g. PORT_BIND_FAILED, PERSIST_CORRUPT). Each code is cleared by the thing that fixes it: DISCOVERY: … by the next successful discovery, PORT_BIND_FAILED by a successful rebind, PERSIST_CORRUPT by the first change made in the web UI. PERSIST_CORRUPT: the saved registry could not be read; it is left untouched and the Admin starts empty until you change something in the web UI.</td></tr>
+    <tr><td class="io-nr output center">A8</td><td class="io-name">LastError</td><td class="io-init string center"></td><td class="o-sbc center">yes</td><td class="io-descr">Last error message (e.g. PORT_BIND_FAILED, PERSIST_CORRUPT). Each code is cleared by the thing that fixes it: DISCOVERY: &hellip; by the next successful discovery, PORT_BIND_FAILED by a successful rebind, PERSIST_CORRUPT by the first change made in the web UI. PERSIST_CORRUPT: the saved registry could not be read; it is left untouched and the Admin starts empty until you change something in the web UI.</td></tr>
   </table>
 </div>
 
@@ -85,13 +85,13 @@
   <h2 class="t-line"><a id="auto_index_anchor_4_"></a><span class="t-chapter">4.</span><span class="t-text">Other</span></h2>
   <table class="table-logic-info">
     <tr><td>LBS</td><td>22001</td></tr>
-    <tr><td>Version</td><td>1.1.6</td></tr>
+    <tr><td>Version</td><td>1.1.7</td></tr>
     <tr><td>Firmware</td><td>HSL3, HS 4.13 or newer</td></tr>
     <tr><td>External libraries</td><td>requests (bundled)</td></tr>
-    <tr><td>Network</td><td>TCP 8080 inbound (web UI), UDP 1900 multicast (SSDP), HTTPS outbound (OAuth)</td></tr>
+    <tr><td>Network</td><td>TCP 8080 inbound (web UI), TCP 18080 inbound (start page tile redirect), UDP 1900 multicast (SSDP), HTTPS outbound (OAuth)</td></tr>
     <tr><td>UI URL</td><td>http://&lt;homeserver-ip&gt;:8080/ (LAN) &middot; https://&lt;homeserver&gt;/sonos/ (with the trailing slash; without it the HomeServer answers 404) (via the HomeServer, password)</td></tr>
     <tr><td>OAuth callback</td><td>OAuthRedirectBase + /oauth/callback</td></tr>
-    <tr><td>History</td><td>This module replaces previously-separate LBS 22001 (Discover) and LBS 22002 (Admin); their functionality is fully preserved.</td></tr>
+    <tr><td>History</td><td>Combines the earlier separate Discover and Admin modules (since v1.0); their functionality is fully preserved. LBS 22002 is now the Sonos Sound Enhancement module.</td></tr>
   </table>
 </div>
 

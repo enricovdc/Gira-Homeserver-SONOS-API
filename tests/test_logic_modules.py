@@ -3369,6 +3369,15 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
         finally:
             stop()
 
+    def test_tile_fragment_keeps_trailing_slash(self):
+        """The HS forwards /sonos/ only; /sonos gets a 404 from the HS."""
+        frag = self.admin._tile_fragment("https://172.16.21.10/sonos")
+        self.assertIn('href="https://172.16.21.10/sonos/"', frag)
+        self.assertIn('src="https://172.16.21.10/sonos/icon.svg"', frag)
+        frag = self.admin._tile_fragment("http://172.16.21.10:8080/")
+        self.assertIn('href="http://172.16.21.10:8080/"', frag)
+        self.assertIn('src="http://172.16.21.10:8080/icon.svg"', frag)
+
     def test_hs_tile_port_redirects_to_admin(self):
         import http.client
         adm = self.admin

@@ -2849,18 +2849,20 @@ def _small_page(title, message):
 
 
 def _tile_fragment(base_url):
-    """Return the HTML <a class="box"> tile a Gira integrator drops into
-    /main-site/index.html alongside the existing tiles. Same structure as
-    the built-in 'Manage Sonos Favorites' tile so the styling is automatic."""
+    """Return an HTML <a class="box"> tile for your own pages, with the
+    same structure as the HS start page's tiles so Gira styling applies.
+    The link keeps its trailing slash: the HS forwards /sonos/ only and
+    answers /sonos itself with 404."""
+    url = base_url.rstrip("/") + "/"
     return (
         '<a id="config_sonos_admin" class="box" href="{url}" target="_blank">\n'
-        '  <img class="box_img" src="{url}/icon.svg" />\n'
+        '  <img class="box_img" src="{url}icon.svg" />\n'
         '  <div class="title">Sonos Admin</div>\n'
         '  <div class="descr">Manage Sonos players, presets, and Cloud authorization.</div>\n'
         '  <div class="url">{url}</div>\n'
         '  <div class="link">&gt; call-up</div>\n'
         '</a>\n'
-    ).format(url=base_url.rstrip("/"))
+    ).format(url=url)
 
 
 def _tile_page(base_url):

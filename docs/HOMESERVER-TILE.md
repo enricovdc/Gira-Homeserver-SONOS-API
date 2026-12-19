@@ -33,7 +33,9 @@ Admin does both:
 
 Requirements: E1 base path = `sonos` (the start page only probes
 `/sonos/`) and port 18080 free on the HS. The debug page shows the
-state under *HS start page tile* ("port 18080", "port 18080 busy").
+state under *HS start page tile* ("port 18080", "port 18080 busy" —
+then another module holds the port, "served by the admin port" when
+the Admin itself runs on 18080, or "error: …").
 The tile's title and text come from the HS and can't be changed. The
 tile's own link is plain `http://` on port 18080, so the first hop
 only works on the LAN, not from the internet.
@@ -130,34 +132,56 @@ visualisation page that supports an HTML widget:
 
 The tile mimics the Gira look (white container, dark-grey "call-up"
 text, hover state). Click it and the Admin UI opens in a new tab.
+The tile links to the address the page was requested from, always
+with a trailing slash: `http://<homeserver-ip>:8080/` on the LAN, or
+`https://<HS>/sonos/` when `/tile.html` is opened through the HS
+forwarding.
 
 ## Path 2 — (removed)
 
 Earlier versions of this guide described editing
 `/main-site/index.html` on the HomeServer. There is no supported way
 to change that file; use the automatic tile above instead. The
-`/tile.fragment` endpoint is kept for your own pages.
+`/tile.fragment` endpoint is kept for your own pages; like
+`/tile.html` its link keeps the trailing slash (`https://<HS>/sonos/`
+when fetched through the HS forwarding).
 
 ## Path 3 — Surface the URL via a HomeServer logic block
 
 If you can't modify the landing page HTML at all but can still place
 visualisation widgets, write a one-shot logic block that reads
-`http://<homeserver-ip>:8080/api/info` once at HS startup and writes the
-`adminUrl` field into a string data point bound to a visualisation
-text widget. The end user clicks the URL.
+`http://<homeserver-ip>:8080/api/remote-access` once at HS startup and
+writes its `url` field (`https://<homeserver-ip>/sonos/`, empty when E1
+is empty)
+into a string data point bound to a visualisation text widget — or
+builds `http://<homeserver-ip>:<listenPort>/` from the `listenPort`
+field of `/api/info` for LAN-only use. The end user clicks the URL.
 
 ## Quick reference of the endpoints
 
+Paths are relative to the Admin (`http://<homeserver-ip>:8080/…` on
+the LAN, `https://<HS>/sonos/…` through the HS forwarding).
+
 | Endpoint | Returns |
 | --- | --- |
-| `GET /` | Full Sonos Admin web UI (Gira-styled). |
-| `GET /api/info` | JSON with `adminUrl`, `listenPort`, registry counts. |
-| `GET /tile.fragment` | Bare `<a class="box">` HTML for `/main-site/index.html`. |
-| `GET /tile.html` | Standalone Gira-styled page containing one tile. |
+| `GET /`, `GET /index.html` | Full Sonos Admin web UI (Gira-styled). |
+| `HEAD /sonos/` (or `HEAD /`) | `501` with `Server: SonosAdmin/1.0` — the HS start page's tile probe, answered before the password check, no data. |
+| `GET /playlist.html` on port 18080 | `302` to `https://<HS>/sonos/` (base path set, password set, Admin on the E2 port) or else to the LAN page; `421` for an unknown host name. When the Admin itself runs on 18080, `/playlist.html` redirects to `/`. |
+| `GET /login` | Login page for access through the HS forwarding. |
+| `GET /api/info` | JSON with `listenPort`, `playerCount`, `stationCount`, `groupCount`, `cloudAuthorized`, `persistCorrupt`, `lastError`, `lastDiscoveryAt`. |
+| `GET /api/remote-access` | Remote-access state: `basePath`, `destinationPort`, `listenPort`, `url` (`https://<homeserver-ip>/sonos/`), `passwordSet`, `status`, request diagnostics, allowed host names. |
+| `GET /tile.fragment` | Bare `<a class="box">` HTML for your own pages; the link keeps its trailing slash (`https://<HS>/sonos/` through the HS forwarding). |
+| `GET /tile.html` | Standalone Gira-styled page containing that one tile. |
 | `GET /icon.svg` | Speaker icon used by the tile. |
-| `GET /api/players` | JSON list with `zoneName`, `name`, `ip`, `mac`, `uuid`, `model`, `source`. |
-| `GET /api/stations` | JSON list of configured radio stations. |
+| `GET /api/players` | JSON `{players: […], presetSlots, lastDiscoveryAt}`; each player has `id`, `name`, `zoneName`, `ip`, `mac`, `uuid`, `model`, `source`, `presets`. |
+| `GET /api/players/<id>/favorites`, `…/playlists`, `…/presets` | Sonos Favorites, saved playlists, and the per-player preset slots of one player. |
+| `GET /api/stations` | JSON `{stations: […]}` — the global presets; `index` is the `StartRadio` number (11+). |
+| `GET /api/groups` | Group presets (master + members). |
+| `GET /api/sounds` | Sounds library. |
+| `GET /api/player-defaults` | Project-wide Player Defaults (poll interval, timeouts, callback base, max text length). |
 | `GET /api/cloud` | OAuth state (client secret is never echoed). |
+| `GET /oauth/start`, `GET /oauth/callback` | Sonos Cloud OAuth flow. |
+| `GET` / `HEAD /sounds/<id>/<file>` | Audio of a sound clip for the speakers; `Accept-Ranges: bytes`, `206` for range requests. |
 
 Changing requests (`POST` / `PUT` / `PATCH`) must send
 `Content-Type: application/json` with a JSON object body; anything

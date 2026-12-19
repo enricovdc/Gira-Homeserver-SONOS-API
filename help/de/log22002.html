@@ -29,10 +29,10 @@
 <div class="topic">
   <h2 class="t-line"><a id="auto_index_anchor_1_"></a><span class="t-chapter">1.</span><span class="t-text">Beschreibung</span></h2>
   <div class="descr">
-    Optionaler Begleitbaustein pro Player zum LBS 22000 Sonos Player. Enthaelt die Klang-Feineinstellungen, die nicht auf jedem Sonos-Baustein noetig sind: Bass / Hoehen, Loudness, Soundbar-EQ (Nachtmodus + Sprachmodus), Crossfade und Sleep-Timer. Eine Instanz pro Player auf die Canvas legen, der diese Extras braucht.
+    Optionaler Begleitbaustein pro Player zum LBS 22000 Sonos Player. Enthaelt die Klang-Feineinstellungen, die nicht auf jedem Sonos-Baustein noetig sind: Bass / Hoehen, Loudness, Soundbar-EQ (Nachtmodus + Sprachmodus), Crossfade, Sleep-Timer, Umschaltung auf den TV-Eingang der Soundbar, Status-LED, Gruppen-Lautstaerke, Surround- und Sub-Pegel, Trueplay sowie Akkustatus (Move / Roam). Eine Instanz pro Player auf die Canvas legen, der diese Extras braucht.
   </div>
   <div class="descr">
-    Der Player-Baustein (LBS 22000) behaelt die primaere Wiedergabesteuerung. Dieser Baustein ist rein additiv — fuer Kueche / Schlafzimmer, die nur Play / Pause / Lautstaerke per KNX brauchen, weglassen.
+    Der Player-Baustein (LBS 22000) behaelt die primaere Wiedergabesteuerung. Dieser Baustein ist rein additiv &mdash; fuer Kueche / Schlafzimmer, die nur Play / Pause / Lautstaerke per KNX brauchen, weglassen.
   </div>
   <div class="alert-box ibox-hint">
     <div class="box-title">Hinweis</div>
@@ -53,10 +53,10 @@
     <tr><td class="io-nr input center">E5</td><td class="io-name">SetNightMode</td><td class="io-init center">0</td><td class="io-descr">Soundbar-Nachtmodus (Dynamikkompression fuer spaeten TV-Genuss). Funktioniert nur auf Beam / Arc / Playbar. Andere Player schreiben NIGHTMODE_UNSUPPORTED auf LastError.</td></tr>
     <tr><td class="io-nr input center">E6</td><td class="io-name">SetDialogMode</td><td class="io-init center">0</td><td class="io-descr">Soundbar-Sprachmodus / Dialog-Anhebung. Gleiche Einschraenkung wie SetNightMode; nicht-Soundbar schreibt DIALOGMODE_UNSUPPORTED.</td></tr>
     <tr><td class="io-nr input center">E7</td><td class="io-name">SetCrossfade</td><td class="io-init center">0</td><td class="io-descr">Crossfade zwischen Queue-Titeln. 0/1. Nur sinnvoll bei Queue / Playlist-Wiedergabe (Radio ignoriert es).</td></tr>
-    <tr><td class="io-nr input center">E8</td><td class="io-name">SetSleepTimer</td><td class="io-init center">0</td><td class="io-descr">Sleep-Timer in Minuten (0 bricht ab, max. 1439 = 23 h 59 min; groessere Werte werden begrenzt).</td></tr>
-    <tr><td class="io-nr input center">E9</td><td class="io-name">SetTVMode</td><td class="io-init center">0</td><td class="io-descr">Flanke schaltet die Soundbar auf den physischen TV-Eingang (Beam / Arc / Playbar / Ray). URI <code>x-sonos-htastream:&lt;UUID&gt;:spdif</code>. Nicht-Soundbar schreibt NO_HT_STREAM. Zurueck zur Musik: ein Preset auf LBS 22000 ausloesen.</td></tr>
+    <tr><td class="io-nr input center">E8</td><td class="io-name">SetSleepTimer</td><td class="io-init center">0</td><td class="io-descr">Sleep-Timer in Minuten (0 bricht ab, max. 1439 = 23 h 59 min; groessere Werte werden begrenzt). Sonos stoppt die Wiedergabe, wenn der Timer abgelaufen ist. Der Ausgang SleepTimerRemaining zeigt den Countdown.</td></tr>
+    <tr><td class="io-nr input center">E9</td><td class="io-name">SetTVMode</td><td class="io-init center">0</td><td class="io-descr">Flanke schaltet die Soundbar auf den physischen TV-Eingang (Beam / Arc / Playbar / Playbase / Ray). Die URI wird als <code>x-sonos-htastream:&lt;UUID&gt;:spdif</code> aus der RINCON-UUID des Players gebildet (ueber den Admin ermittelt). Nicht-Soundbar schreibt NO_HT_STREAM auf LastError. Zurueck zur Musik: ein Preset auf LBS 22000 ausloesen.</td></tr>
     <tr><td class="io-nr input center">E10</td><td class="io-name">SetLED</td><td class="io-init center">0</td><td class="io-descr">Status-LED 0/1. Praktisch fuer Kino-Szenen.</td></tr>
-    <tr><td class="io-nr input center">E11</td><td class="io-name">SetGroupVolume</td><td class="io-init center">0</td><td class="io-descr">Gruppen-Lautstaerke proportional setzen (0-100). Nur am Gruppen-Koordinator wirksam — Slaves schreiben GROUP_NOT_COORDINATOR.</td></tr>
+    <tr><td class="io-nr input center">E11</td><td class="io-name">SetGroupVolume</td><td class="io-init center">0</td><td class="io-descr">Gruppen-Lautstaerke proportional setzen (0-100). Nur am Gruppen-Koordinator wirksam &mdash; Slaves schreiben GROUP_NOT_COORDINATOR auf LastError. Auf den LBS 22002 des Koordinator-Lautsprechers legen.</td></tr>
     <tr><td class="io-nr input center">E12</td><td class="io-name">SetSurroundEnable</td><td class="io-init center">0</td><td class="io-descr">Surround-Kanaele ein/aus. Nicht-Soundbar: SURROUND_UNSUPPORTED.</td></tr>
     <tr><td class="io-nr input center">E13</td><td class="io-name">SetSurroundLevel</td><td class="io-init center">0</td><td class="io-descr">Surround-Pegel -15 bis +15. Wird begrenzt.</td></tr>
     <tr><td class="io-nr input center">E14</td><td class="io-name">SetSubEnable</td><td class="io-init center">0</td><td class="io-descr">Subwoofer ein/aus. Nicht-unterstuetzt: SUB_UNSUPPORTED.</td></tr>
@@ -88,7 +88,7 @@
     <tr><td class="io-nr output center">A17</td><td class="io-name">SubGain</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">Subwoofer-Pegel -15 bis +15.</td></tr>
     <tr><td class="io-nr output center">A18</td><td class="io-name">Trueplay</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">1 = Trueplay-Kalibrierung wird angewendet.</td></tr>
     <tr><td class="io-nr output center">A19</td><td class="io-name">TrueplayAvailable</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">1 = ein Trueplay-Kalibrierungsprofil existiert auf diesem Player.</td></tr>
-    <tr><td class="io-nr output center">A20</td><td class="io-name">LastError</td><td class="io-init string center"></td><td class="o-sbc center">ja</td><td class="io-descr">Letzter Fehlercode. Wird automatisch geleert, sobald der Player 30 s wieder erreichbar ist.</td></tr>
+    <tr><td class="io-nr output center">A20</td><td class="io-name">LastError</td><td class="io-init string center"></td><td class="o-sbc center">ja</td><td class="io-descr">Letzter Fehlercode (UNREACHABLE, HTTP_&lt;n&gt; oder ein UPnP-Fault-Code, NO_HOST_CONFIGURED, HOST_IDENTITY_MISMATCH, SET_BASS_FAILED / SET_TREBLE_FAILED / SET_LOUDNESS_FAILED / SET_CROSSFADE_FAILED / SET_SLEEP_FAILED / SET_LED_FAILED / SET_GROUP_VOLUME_FAILED, NIGHTMODE_UNSUPPORTED, DIALOGMODE_UNSUPPORTED, SURROUND_UNSUPPORTED, SUB_UNSUPPORTED, GROUP_NOT_COORDINATOR, TV_NO_UUID, NO_HT_STREAM, TRUEPLAY_UNAVAILABLE, EXCEPTION: &hellip;). Wird automatisch geleert (leerer String), und zwar beim ersten erfolgreichen Poll, sobald der Fehler mindestens 30 s sichtbar war.</td></tr>
   </table>
 </div>
 
@@ -100,6 +100,7 @@
     <tr><td>Firmware</td><td>HSL3, HS 4.13 oder neuer</td></tr>
     <tr><td>Externe Bibliotheken</td><td>requests (gebuendelt)</td></tr>
     <tr><td>Netzwerk</td><td>TCP 1400 ausgehend zum Player</td></tr>
+    <tr><td>Persistenz</td><td>Keine. Alle Zustaende werden live vom Player gepollt.</td></tr>
   </table>
 </div>
 

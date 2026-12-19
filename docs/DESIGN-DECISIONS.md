@@ -51,21 +51,24 @@ how `node-sonos-http-api` does it.
 
 ## 4. Metadata-free DIDL-Lite, with a fallback ladder
 
-The `SetAVTransportURI` envelope this module sends has an **empty**
-`<CurrentURIMetaData>` element. Older Sonos firmware accepted a rich
-DIDL-Lite item with a SMAPI cloud-service binding (the
+For direct-stream presets (no captured metadata) the
+`SetAVTransportURI` envelope this module sends has an **empty**
+`<CurrentURIMetaData>` element; presets imported from Sonos Favorites
+send their captured DIDL-Lite unchanged (and skip the fallback below,
+which would lose the music-service binding). Older Sonos firmware
+accepted a rich DIDL-Lite item with a SMAPI cloud-service binding (the
 `SA_RINCON65031_` TuneIn handoff used by some third-party
 integrations). Sonos firmware from 2024 onwards has tightened SMAPI
 gating; the rich form is increasingly unreliable.
 
-If even the empty form is rejected (UPnP error codes 714 / 716 / 800),
-`_action_start_radio` retries with the raw URI (no `x-rincon-mp3radio`
-rewrite). This three-layer ladder has been observed to recover on
-every Sonos firmware tested so far including the 2024 wave.
+If even the empty form is rejected (UPnP error codes 714 / 716 / 402 /
+501 / 800), `_action_start_radio` retries once with the raw URI (no
+`x-rincon-mp3radio` rewrite). This two-step ladder has been observed
+to recover on every Sonos firmware tested so far including the 2024 wave.
 
 ## 5. `x-rincon-mp3radio://` URI scheme rewriting
 
-Plain `http://` URIs are rewritten to `x-rincon-mp3radio://` before
+`http://` and `https://` URIs are rewritten to `x-rincon-mp3radio://` before
 being sent in `SetAVTransportURI`. This tells the Sonos player to treat
 the stream as a continuous radio broadcast (no end-of-file, no auto-next,
 correct `streamContent` ICY metadata handling).
@@ -96,7 +99,7 @@ HSL3.
 
 ## 7. Volatile state in instance attributes; retentive stores only for what truly persists
 
-The two modules split state differently:
+The three modules split state differently:
 
 - **Player (LBS 22000)** keeps subscription SIDs, last-known
   outputs, edge-detection history, and the snapshot taken before a
@@ -104,19 +107,27 @@ The two modules split state differently:
   `self._last_state`, `self._active_station`, …). These survive
   between block runs (the LogicModule is instantiated once and
   reused) but reset when the Experte downloads the project. The
-  Player has no retentive stores. Anything worth persisting lives in
-  the Admin.
+  Player keeps only one small retentive store,
+  `PersistedActivePreset` (last ActiveStation index + name, so the
+  visualisation still shows it after a reboot). Everything else worth
+  persisting lives in the Admin.
 
-- **Admin (LBS 22001)** has six retentive stores:
-  `PersistedPlayers` (discovered + manual players),
-  `PersistedStations` (preset library, including DIDL-Lite metadata
-  for cloud-service favorites), `PersistedGroups` (group presets),
-  `PersistedCloud` (OAuth credentials + tokens),
-  `PersistedPlayerDefaults` (project-wide tunable defaults), and
-  `PersistedSounds` (uploaded notification clips, audio bytes
-  base64-encoded inside the JSON blob). On `on_init` they reload;
-  every mutation writes back via `_persist` (marshalled into node
-  context so HTTP-thread mutations don't trip `Hsl3ContextError`).
+- **Admin (LBS 22001)** writes players (incl. per-player presets),
+  the global preset library (incl. DIDL-Lite metadata for
+  cloud-service favorites), group presets, cloud credentials + tokens,
+  project-wide Player Defaults and the remote-access settings into
+  **one** envelope store, `PersistedRegistry`, with a single atomic
+  `set_store` — a power cut can't leave presets pointing at a player
+  that the store no longer holds. Uploaded sounds (audio bytes
+  base64-encoded) live in a separate `PersistedSounds` store so a
+  large clip can never block that write. The older per-registry
+  stores are read once for migration, then cleared. On `on_init` the
+  stores reload; every mutation writes back via `_persist`
+  (marshalled into node context so HTTP-thread mutations don't trip
+  `Hsl3ContextError`).
+
+- **Sound Enhancement (LBS 22002)** keeps everything in instance
+  attributes; it has no retentive stores.
 
 Subscription SIDs deliberately are NOT stored — they re-bootstrap
 within one Tick of any restart, and a stale SID after a player
@@ -134,7 +145,8 @@ timer also issues a SOAP status poll. Reasons:
 - Initial population: between block start and the first NOTIFY there
   may be a gap; the poll fills outputs immediately.
 
-The cost is low (3 SOAP calls every `PollInterval` per player) and
+The cost is low (6 SOAP calls — plus a device-description fetch when
+no Admin supplies the zone name — every `PollInterval` per player) and
 the operational gain is substantial.
 
 ## 9. Admin-managed preset library, not per-player URI inputs
@@ -163,8 +175,8 @@ without preset capability).
 
 For radio-stream presets the metadata-fallback ladder still applies
 (`x-rincon-mp3radio://` rewrite + retry on UPnP error codes 714 /
-716 / 800), so the preset library doesn't lose direct-stream
-robustness.
+716 / 402 / 501 / 800), so the preset library doesn't lose
+direct-stream robustness.
 
 ## 10. Group presets — pre-define, don't ad-hoc
 
@@ -181,6 +193,16 @@ breaks this player out via `BecomeCoordinatorOfStandaloneGroup`.
 This puts the multi-room control surface in the same place as the
 multi-room *definition*, and a "kitchen + bathroom" group becomes
 a single KNX address — not a multi-block scene logic.
+
+Registry addresses can be stale after a DHCP swap, so the dispatch
+verifies the master and every member by its `<UDN>` before sending
+anything — a wrong room is never pulled into the group. A master that
+is itself a member of another group is made standalone first.
+Failures surface as `GROUP_PARTIAL: <name (reason)>, …` or
+`GROUP_MASTER_UNREACHABLE: <name>` (then nothing is sent). Once
+grouped, transport and play-mode commands (Play / Pause / Stop / Next
+/ Previous, shuffle / repeat) on a member are sent to the coordinator,
+as in the Sonos app; volume and mute stay on the member.
 
 Member status surfaces back via the `IsCoordinator` + `GroupInfo`
 outputs (derived from `CurrentTrackURI` starting with `x-rincon:`),
@@ -207,7 +229,7 @@ but functional on every Sonos generation.
 The sound bytes are served by the Admin's HTTP listener at
 `/sounds/<id>/<filename>`. No external file hosting needed.
 
-## 11. No external dependencies beyond `requests`
+## 12. No external dependencies beyond `requests`
 
 The GiraHSL skill documents `requests`, `websockets`, `beautifulsoup4`,
 `pytz`, `python-dateutil`, and `pymodbus` as bundled on the HomeServer.

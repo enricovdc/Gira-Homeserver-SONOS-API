@@ -2,17 +2,21 @@
 
 Run through this list against real Sonos hardware when commissioning
 the HSL3 modules, after a Sonos firmware update, or after network
-changes. The 261 unit tests under `tests/test_logic_modules.py` cover
+changes. The 262 unit tests under `tests/test_logic_modules.py` cover
 the pure logic against a stubbed framework; this checklist is for
 hardware-in-the-loop validation.
 
 ## Pre-flight
 
 - [ ] HomeServer firmware ≥ 4.13 (HSL3 / Python 3.9 supported).
-- [ ] Both `.hslz` archives imported into Experte via
+- [ ] All three `.hslz` archives (`22000_sonos_player`,
+      `22001_sonos_admin`, `22002_sonos_sound`) imported into Experte via
       *Logikbausteine → Importieren*.
-- [ ] One *Sonos Admin* block (LBS 22001) on the logic canvas.
+- [ ] One *Sonos Admin* block (LBS 22001) on the logic canvas, with
+      E1 `WebBasePath` = `sonos` and E2 `HttpPort` = 8080.
 - [ ] One *Sonos Player* block per Sonos speaker (LBS 22000).
+- [ ] Optional: one *Sonos Sound Enhancement* block (LBS 22002) per
+      speaker that needs the sound extras.
 - [ ] Each Player block's `Host` input set to the player's UUID
       (`RINCON_xxx`, preferred), MAC, name, or IPv4. Copy the UUID
       from the Admin web UI by clicking the UUID on the player card.
@@ -31,7 +35,7 @@ hardware-in-the-loop validation.
 
 ## Basic connectivity (per Player block)
 
-- [ ] Open the Player block's debug page in Experte. `Listener port`
+- [ ] Open the Player block's debug page in Experte. `Notify port`
       shows a numeric value (default 8081). `disabled` means the
       listener couldn't bind — polling-only mode is active.
 - [ ] Within ~60 s of download, `Online` is 1 and `ZoneName` matches
@@ -163,7 +167,7 @@ Trigger the corresponding KNX address (or simulate the input in Experte):
 - [ ] Write 1 to `Ungroup` on a slave → slave drops out of the group.
       The master keeps playing.
 - [ ] Form a group with an unknown player id (edit the Admin record
-      out-of-band, then trigger the preset) → `LastError = GROUP_PARTIAL: <name> (no IP)`.
+      out-of-band, then trigger the preset) → `LastError = GROUP_PARTIAL: <member-id> (no IP)`.
 - [ ] Unplug one member, then trigger the group preset → the other
       members join; `LastError = GROUP_PARTIAL: <name> (not reachable)`.
       With the master unplugged nothing is sent and
@@ -177,7 +181,8 @@ Trigger the corresponding KNX address (or simulate the input in Experte):
 
 ## HomeServer start page tile
 
-- [ ] With E1 = `sonos`, open `https://<HS>/` → under *Configurations*
+- [ ] With E1 = `sonos` and the Admin listening on the E2 port (no
+      PORT MISMATCH on its debug page), open `https://<HS>/` → under *Configurations*
       the tile *Manage Sonos Favorites* appears (debug page: *HS start
       page tile* = `port 18080`).
 - [ ] Click it → `http://<HS>:18080/playlist.html` redirects to
@@ -194,8 +199,9 @@ Trigger the corresponding KNX address (or simulate the input in Experte):
       from the content, not the file name.
 - [ ] `curl -I http://<HS>:8080/sounds/<id>/<file>` → 200 with
       `Accept-Ranges: bytes`; `curl -r 0-99 …` → 206 with 100 bytes.
-- [ ] Reboot the HomeServer without changing anything → the debug
-      page shows no PersistedRegistry rewrite on the first save.
+- [ ] Reboot the HomeServer without changing anything → all players,
+      presets, group presets and sounds are still there (the first save
+      after a reboot does not rewrite unchanged stores).
 - [ ] Corrupt envelope (only reproducible with a hand-edited store):
       the Admin page shows a red banner and LastError
       `PERSIST_CORRUPT` until a change is made in the UI.
@@ -295,7 +301,7 @@ LBS 22002 onto the canvas.
       music resumes from where it was paused. Slightly less smooth
       than S2.
 - [ ] Write an out-of-range PlaySound index → `LastError =
-      SOUND_NOT_FOUND`. No SOAP traffic.
+      SOUND_NOT_FOUND: <n>`. No SOAP traffic.
 
 ## Status (NOTIFY-driven)
 
@@ -320,7 +326,8 @@ LBS 22002 onto the canvas.
 
 - [ ] Block the listener port temporarily (firewall the HomeServer:
       8081). `Subscribed` should drop to 0. The state outputs still
-      update every `PollInterval` seconds via the Tick poll. This
+      update every status-poll interval (Admin → *Player Defaults*,
+      default 60 s) via the Tick poll. This
       proves the graceful-degradation path.
 
 ## Resilience
@@ -409,7 +416,7 @@ If running multiple LBS 22000 instances:
 
 - [ ] All instances reach `Online = 1`.
 - [ ] Only one NOTIFY listener thread is started (the first
-      instance's `Listener port` shows the bound port; subsequent
+      instance's `Notify port` shows the bound port; subsequent
       instances' debug pages show the same port).
 - [ ] State changes on player A do not influence player B's outputs.
 

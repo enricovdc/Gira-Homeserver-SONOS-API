@@ -1,12 +1,21 @@
 # Feature parity audit
 
 Every user-facing function the integration exposes, and where it lives
-in the HSL3 modules. Refreshed against the v1.0.0 module shipped in
-this repo: **LBS 22000 Sonos Player** with 25 inputs / 28 outputs and
-**LBS 22002 Sonos Sound Enhancement** (optional companion) with 16 inputs / 20 outputs and no persistent state. **LBS 22001 Sonos Admin** with 7 inputs / 8 outputs + 6 retentive
-stores.
+in the HSL3 modules. Refreshed against the modules shipped in this
+repo: **LBS 22000 Sonos Player** v1.1.3 with 25 inputs / 28 outputs
+and one retentive store, **LBS 22001 Sonos Admin** v1.1.7 with 8
+inputs / 8 outputs (envelope store `PersistedRegistry` +
+`PersistedSounds`), and **LBS 22002 Sonos Sound Enhancement** v1.1.2
+(optional companion) with 16 inputs / 20 outputs and no persistent
+state.
 
 ## Sonos control surface (LBS 22000 inputs)
+
+When this player is a member of a group, the transport and play-mode
+commands (Play / Pause / Stop / Next / Prev and their toggles,
+SetShuffle / SetRepeat) are sent to the group coordinator once its
+`<UDN>` is verified — pressing Pause in the kitchen pauses the group,
+as in the Sonos app. Volume and mute stay on this player.
 
 | Function | Input | Notes |
 | --- | --- | --- |
@@ -64,7 +73,7 @@ stores.
 | Is coordinator | `IsCoordinator` (A24) | 1 when this player is the group coordinator or standalone, 0 when slave. Derived from `CurrentTrackURI` starting with `x-rincon:` |
 | Active preset index | `ActiveStation` (A25) | 0 = none. 1..10 = the per-player slot last started; 11+ = the global preset's offset index. Stable across name / index / `PresetNextPrev` triggers. |
 | Active preset name | `ActiveStationName` (A26) | Preset's display name (per-player or global, whichever matched). Prefixed with `Loading: ` the moment a preset trigger fires — visible during the SOAP dispatch (matters for group-join and queue playback that take a few seconds). Prefix clears on success. |
-| Last error code | `LastError` (A27) | UPnP code, `UNREACHABLE`, `HTTP_<n>`, `PRESET_NOT_FOUND`, `NO_PRESETS`, `GROUP_NOT_FOUND`, `GROUP_PARTIAL`, `GROUP_MASTER_UNREACHABLE`, `SET_PLAY_MODE_FAILED`, `EXCEPTION: …` |
+| Last error code | `LastError` (A27) | UPnP code, `UNREACHABLE`, `HTTP_<n>`, `NO_HOST_CONFIGURED`, `HOST_IDENTITY_MISMATCH`, `PRESET_NOT_FOUND: <spec>`, `NO_PRESETS`, `RADIO_START_FAILED`, `JOIN_FAILED`, `GROUP_NOT_FOUND: <spec>`, `GROUP_MASTER_UNKNOWN: <id>`, `GROUP_MASTER_NO_UUID`, `GROUP_MASTER_UNREACHABLE: <name>`, `GROUP_PARTIAL: <name (reason)>, …`, `SOUND_NOT_FOUND: <spec>`, `GET_VOLUME_FAILED`, `SET_PLAY_MODE_FAILED`, `SUBSCRIBE_FAILED`, `EXCEPTION: …` |
 | UPnP subscription health | `Subscribed` (A28) | 1 = both AVTransport + RenderingControl subscriptions alive |
 
 ## Player configuration (LBS 22000 tunable inputs)
@@ -90,10 +99,11 @@ Two registries cooperate to drive `StartRadio` / `StartRadioName` /
 `PresetNextPrev`:
 
 * **Global presets** live in the Admin's `_stations` registry and are
-  shared by every Sonos Player block. They occupy indices
-  **11..(10 + globalCount)** so a given global index points at the
-  same preset on every player — wire `StartRadio = 14` once, every
-  speaker plays "the third global preset".
+  shared by every Sonos Player block. Each has a stable number from
+  **11** up (shown and editable as `#` in the Admin UI; numbers may
+  have gaps and never shift when presets are added or renamed), so a
+  given global index points at the same preset on every player — wire
+  `StartRadio = 14` once, every speaker plays preset #14.
 * **Per-player presets** live on each player record (`_players[pid]
   ["presets"]`) and occupy fixed slots **1..10**. Each player has
   its own independent set; slot 1 on the kitchen speaker is
@@ -104,7 +114,7 @@ Two registries cooperate to drive `StartRadio` / `StartRadioName` /
 | Function | Location | Notes |
 | --- | --- | --- |
 | Maintain the global preset library | LBS 22001 Admin web UI ("Global presets" section) | One source of truth across every player. Captures URI + DIDL-Lite metadata + type tag (radio / playlist / source / track). |
-| Maintain per-player presets | LBS 22001 Admin web UI, "Per-player presets" pane on each player card | Up to 10 slots per player. Slots survive across HomeServer restarts via `PersistedPlayers`. |
+| Maintain per-player presets | LBS 22001 Admin web UI, "Per-player presets" pane on each player card | Up to 10 slots per player. Slots survive across HomeServer restarts via the `PersistedRegistry` envelope. |
 | Import a player's Favorites | Admin UI "Favorites" button on a player card | Browses FV:2 (Sonos Favorites), AI: (audio inputs — Line-In on Connect:Amp / Bluetooth on Era 100 / TV on Beam …), and SQ: (saved Sonos playlists). Adds the picked item to the **global** library. |
 | Start preset by index | LBS 22000 input `StartRadio` | 1..10 → this player's slot; 11+ → global preset with number `idx` |
 | Start preset by name | LBS 22000 input `StartRadioName` | Case-insensitive. Per-player names win over a global of the same name. |
@@ -118,11 +128,11 @@ Two registries cooperate to drive `StartRadio` / `StartRadioName` /
 
 | Function | Location | Notes |
 | --- | --- | --- |
-| Upload an audio file | Admin web UI "Sounds" section, `POST /api/sounds` | Accepts MP3 / WAV / AAC / OGG / FLAC up to `MAX_SOUND_BYTES` (2 MB) per clip and `MAX_SOUNDS_TOTAL_BYTES` (8 MB) in total. Body is base64-encoded so the upload survives the existing JSON HTTP API. |
+| Upload an audio file | Admin web UI "Sounds" section, `POST /api/sounds` | Accepts MP3 / WAV / AAC / M4A / OGG / FLAC, checked by file content (the MIME type the browser claims is ignored; anything else is rejected), up to `MAX_SOUND_BYTES` (2 MB) per clip and `MAX_SOUNDS_TOTAL_BYTES` (8 MB) in total. Body is base64-encoded so the upload survives the existing JSON HTTP API. |
 | List sounds | `GET /api/sounds` | Returns `[{id, name, filename, size, mime, index}]` — `data_b64` is never echoed back to keep listing payloads small. |
 | Rename / delete | `PATCH` / `DELETE /api/sounds/{id}` | Standard CRUD. |
-| Serve audio to Sonos | `GET /sounds/{id}/{filename}` | Public route the Sonos player fetches when LBS 22000 plays the clip. Sets the right `Content-Type` from the upload's MIME so decoders pick the right codec. |
-| Trigger from KNX / Player block | LBS 22000 input `PlaySound` (E24) | Writes the sound's number (`#`) → `_action_play_sound` → tries native `AudioClip.LoadAudioClip` first → falls back to snapshot/play/restore on failure. |
+| Serve audio to Sonos | `GET` / `HEAD /sounds/{id}/{filename}` | Public route (on the LAN) the Sonos player fetches when LBS 22000 plays the clip. `Content-Type` comes from the content-checked audio type so decoders pick the right codec; supports `HEAD` and single byte ranges (`206` / `416`). |
+| Trigger from KNX / Player block | LBS 22000 input `PlaySound` (E23) | Writes the sound's number (`#`) → `_action_play_sound` → tries native `AudioClip.LoadAudioClip` first → falls back to snapshot/play/restore on failure. |
 | Native announcement (S2) | `AudioClip.LoadAudioClip` SOAP at `/AudioClip/Control` | Service `urn:schemas-sonos-com:service:AudioClip:1`. `ClipType=CUSTOM` + `StreamUrl` makes Sonos fetch the audio and play it on top of the current source — ducking + auto-resume handled by the player firmware. The same service Home Assistant's `announce: true` uses on modern hardware. |
 | Cross-LBS URL resolution | `get_sound_url` module-level helper | Returns `http://<hs-ip>:<admin-port>/sounds/<id>/<filename>` using the Admin's bound port. |
 | Fallback for S1 / older firmware | `_snapshot_transport` + `_wait_until_stopped` + `_restore_transport` | Captures CurrentURI + metadata, RelTime, TransportState, Volume, Mute. After the clip ends restores via SetAVTransportURI → Seek(REL_TIME) → SetVolume → SetMute → Play (only if the snapshot was PLAYING). Radio-stream Seek rejection (UPnP 711) is ignored — radio resumes "from now" rather than the original timestamp. |
@@ -164,7 +174,7 @@ overrides via the same `get_player_tunables(spec)` lookup.
 | Function | Location | Notes |
 | --- | --- | --- |
 | Define group presets | Admin web UI "Group presets" section | Master + members; master auto-stripped from members list |
-| Form a group | LBS 22000 input `GroupPreset` / `GroupPresetName` | Resolves the master to a RINCON UUID, then issues `SetAVTransportURI(x-rincon:<master-uuid>)` on each member |
+| Form a group | LBS 22000 input `GroupPreset` / `GroupPresetName` | Resolves the master to a RINCON UUID and verifies master and each member by `<UDN>` before sending; a master that is itself a group member is made standalone first; then issues `SetAVTransportURI(x-rincon:<master-uuid>)` on each member |
 | Break out of a group | LBS 22000 input `Ungroup` | `BecomeCoordinatorOfStandaloneGroup` on this player only; other members keep playing on the master |
 | Partial-failure reporting | `_action_group_form` | `GROUP_PARTIAL: <names + reason>` on `LastError` when some members were unresolvable, unreachable, answered with another UDN or rejected the SOAP; `GROUP_MASTER_UNREACHABLE: <name>` when the master can't be verified (nothing is sent) |
 | Cross-LBS group lookup | `get_group` module-level helper in the Admin | Returns `{id, name, master, members}` by index or name |
@@ -177,9 +187,9 @@ overrides via the same `get_player_tunables(spec)` lookup.
 | On-demand SSDP scan | `TriggerDiscovery` input or web UI "Scan now" button | Rising edge / POST `/api/players/discover` |
 | Multi-target SSDP (2024+ firmware safe) | `_ssdp_scan` in `hsl3_22001_sonos_admin.py` | ZonePlayer + SpeakerGroup + `ssdp:all`, filtered by `SERVER` / `USN` |
 | ARP-based MAC ↔ IP resolution | `_resolve_mac_for_ip`, `_resolve_ip_for_mac` | Reads `/proc/net/arp`. Used so a manually-added MAC keeps tracking the current DHCP IP. |
-| Result list | `DiscoveredPlayers` output | Newline-separated `ip;uuid;model` |
+| Result list | `DiscoveredPlayers` output | Newline-separated `ip;uuid;model`. Raw scan — still lists Subs / satellites that are not added as players |
 | Result count | `LastDiscoveryCount` output | |
-| Registry merge | `scan_and_merge` | Discovery only adds / refreshes records; never overwrites manual entries or user-edited zone names |
+| Registry merge | `scan_and_merge` | Matches records by UUID / MAC only (never by IP); refreshes IP / MAC / model / zone name (Sonos room name), never the custom `name`; skips hidden devices (Sub, surrounds, second speaker of a stereo pair, Boost / Bridge — read via `ZoneGroupTopology`); clears a stale record's IP when another speaker now holds it |
 | Persistence across HS restart | Retentive stores (see below) | The first discovery after a restart merges on top of the restored registry instead of starting blank |
 
 ## UPnP event push (no polling)
@@ -188,29 +198,31 @@ overrides via the same `get_player_tunables(spec)` lookup.
 | --- | --- | --- |
 | Initial SUBSCRIBE | `_subscribe_or_renew` called from `_maintain_subscriptions` | First Tick after `on_init` issues subscriptions for AVTransport + RenderingControl |
 | Auto-renew before timeout | Same | Renews when `(exp - now) < renew_threshold_s` (= `SubTimeout / 6`, min 30 s) |
-| Re-bootstrap on HTTP 412 (SID expired after player reboot) | Same | Discards SID, falls through to initial SUBSCRIBE |
-| NOTIFY listener | Shared class-level HTTP server, default port 8081 | `_ensure_listener_started`; falls back to next free port up to 8083, then disables event push and continues polling-only |
+| Re-bootstrap on a failed renew (412 after player reboot, other ≥400, no answer) | Same | Discards SID, falls through to initial SUBSCRIBE. Subscriptions are also redone when a player becomes reachable again |
+| NOTIFY listener | Shared class-level HTTP server, default port 8081 | `_ensure_listener_started`; falls back to 8082, 8083, then an OS-assigned port; only if all fail it disables event push and continues polling-only |
 | NOTIFY routing by player | `_instances_by_host` registry keyed on the raw Host spec (typically a UUID) | DHCP renumbering doesn't break routing — the spec stays stable |
 | Parse `LastChange` envelope | `parse_notify` | Doubly-XML-decoded; extracts state, play mode, volume, mute, title, artist, album, album-art, stream content, track URI |
 | Group-membership derivation | `extract_group_master_uuid` | Reads `CurrentTrackURI`; `x-rincon:RINCON_xxx` = slave (UUID = master) |
 | Status poll fallback | `_tick_work` runs every `PollInterval` seconds | Bridges over missed NOTIFYs and detects offline players. Also runs `GetTransportSettings` to refresh `ShuffleState` / `RepeatState`. |
 
-## Persistence (LBS 22001 retentive stores)
+## Persistence (retentive stores)
 
 | Store | Holds | Survives HS restart |
 | --- | --- | --- |
-| `PersistedPlayers` | Discovered + manually-added players | yes |
-| `PersistedStations` | Preset library entries (incl. DIDL-Lite metadata + type tag) | yes |
-| `PersistedGroups` | Group presets (master + members) | yes |
-| `PersistedCloud` | Sonos Cloud OAuth credentials + tokens | yes |
-| `PersistedPlayerDefaults` | Project-wide Player tunable defaults | yes |
-| `PersistedSounds` | Uploaded notification clips (incl. base64-encoded audio bytes) | yes |
+| `PersistedRegistry` (LBS 22001) | One JSON envelope, written in a single atomic `set_store`: players (incl. per-player presets), global preset library (incl. DIDL-Lite metadata + type tag), group presets, Sonos Cloud credentials + tokens, Player Defaults, remote-access password hash + extra host names | yes |
+| `PersistedSounds` (LBS 22001) | Uploaded notification clips (incl. base64-encoded audio bytes) — separate so a large clip can never block the envelope write | yes |
+| `PersistedActivePreset` (LBS 22000) | Last ActiveStation index + name, republished at start-up | yes |
+
+The older per-registry stores (`PersistedPlayers`, `PersistedStations`,
+`PersistedGroups`, `PersistedCloud`, `PersistedPlayerDefaults`) are
+read once for migration, then cleared.
 
 Writes go through `_persist()` after every mutation, marshalled into
 node context via `run_in_context` so the HTTP-handler thread doesn't
-trigger `Hsl3ContextError`. Garbage in any store is tolerated —
-`_load_persisted` swallows malformed JSON and falls back to empty
-registries.
+trigger `Hsl3ContextError`. Malformed legacy stores are tolerated
+(empty registries). A corrupt `PersistedRegistry` is not loaded and
+not overwritten: `LastError` shows `PERSIST_CORRUPT` until the first
+change in the UI saves again.
 
 ## Error handling
 
@@ -252,18 +264,24 @@ primitives.
 | Set player defaults | `PUT /api/player-defaults` | `api_set_player_defaults`. Lower-bound clamping mirrors the Player module's. |
 | List notification sounds | `GET /api/sounds` | `api_list_sounds` |
 | Upload / rename / delete a sound | `POST` / `PATCH` / `DELETE /api/sounds[/{id}]` | `api_add_sound` / `api_update_sound` / `api_remove_sound`. Audio payload as base64 in the request body. |
-| Public sound delivery | `GET /sounds/{id}/{filename}` | Streams the raw bytes with the upload's MIME type so Sonos picks the right decoder. |
+| Public sound delivery | `GET` / `HEAD /sounds/{id}/{filename}` | Streams the raw bytes with the content-checked audio type so Sonos picks the right decoder; byte ranges supported. |
 | Sonos Cloud credentials | `GET` / `PUT /api/cloud` | `api_get_cloud` / `api_set_cloud`. `clientSecret` never echoed back to UI. |
 | OAuth authorize flow | `GET /oauth/start` | 302 to Sonos with the configured `client_id` + redirect URI |
 | OAuth callback + token exchange | `GET /oauth/callback` | POSTs to the Sonos token endpoint, stores access + refresh tokens |
-| HomeServer start-page tile | `GET /tile.html` | Inline SVG icon + a link to the Admin URL; see [docs/HOMESERVER-TILE.md](HOMESERVER-TILE.md) |
+| HS start-page tile probe | `HEAD /sonos/` (or `/`) | Answers `501` with `Server: SonosAdmin/…` before the login gate, which makes the HS start page's built-in *Manage Sonos Favorites* tile appear; see [docs/HOMESERVER-TILE.md](HOMESERVER-TILE.md) |
+| HS start-page tile link | Redirect listener on port 18080 | `302` to `https://<HS>/<base path>/` when a base path and password are set and E2 equals the listen port, else to the LAN page `http://<HS>:<port>/` |
+| Standalone tile page for manual embedding | `GET /tile.html`, `/tile.fragment`, `/icon.svg` | Inline SVG icon + a link to the Admin URL |
+| Remote-access login | `POST /login` / `POST /logout` | Password + session cookie for requests through the HS forwarding |
+| Remote-access settings | `GET` / `PUT /api/remote-access` | Set / clear the password, extra host names; shows forwarding status |
 | Cross-LBS host resolution | n/a (module-level) | `resolve_host(spec)`; LBS 22000 calls it via `sys.modules` lookup. Accepts IP / MAC / UUID / name. |
 
 ## What is intentionally NOT in HSL3 (and why)
 
-- **Bearer-token auth on the web UI** — the Admin runs LAN-only by
-  default. If you need an external surface, put a reverse proxy with
-  auth in front rather than re-implementing auth inside HSL3.
+- **Auth on the LAN web UI** — LAN access on port 8080 has no login
+  (it only answers local host names, as a DNS-rebinding guard). Remote
+  access goes through the HomeServer's own HTTPS forwarding (E1
+  `WebBasePath`, E2 `HttpPort`) and needs the Admin password; it stays
+  locked until one is set.
 - **Server-Sent Events stream** — superseded by KNX outputs (the
   consumer the HomeServer is built for) and the Admin web UI's
   periodic polling.
@@ -271,4 +289,4 @@ primitives.
   module *is* the HomeServer; it writes outputs directly.
 
 If any of these becomes useful again, they can be added without
-changing the LBS 22000 / 22001 pair.
+changing LBS 22000 / 22001 / 22002.

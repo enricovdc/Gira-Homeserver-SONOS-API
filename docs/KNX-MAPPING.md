@@ -94,7 +94,7 @@ sends to the wired KNX group address with the configured DPT.
 | 5/0/100 | 16.001 | `ZoneName`  | The Sonos Zone Name from the Sonos app ("Living Room"). Updated on every Tick — picks up app-side renames within one poll interval. |
 | 5/0/101 | 1.002  | `Online`    | 1 = player responded recently |
 | 5/0/102 | 1.002  | `Subscribed`| 1 = both AVTransport + RenderingControl UPnP subscriptions alive |
-| 5/0/103 | 16.001 | `LastError` | Last error code (`UNREACHABLE`, UPnP fault code, `PRESET_NOT_FOUND`, `NO_PRESETS`, `GROUP_PARTIAL`, `GROUP_MASTER_UNREACHABLE`, `SOUND_NOT_FOUND`, `HOST_IDENTITY_MISMATCH`, `EXCEPTION: …`). Empty when healthy. |
+| 5/0/103 | 16.001 | `LastError` | Last error code (`UNREACHABLE`, UPnP fault code, `PRESET_NOT_FOUND: <n>`, `NO_PRESETS`, `GROUP_NOT_FOUND: <n>`, `GROUP_MASTER_UNKNOWN: <id>`, `GROUP_MASTER_UNREACHABLE: <room>`, `GROUP_PARTIAL: <room (reason)>, …`, `SOUND_NOT_FOUND: <n>`, `HOST_IDENTITY_MISMATCH`, `EXCEPTION: …`). Cleared by the first successful poll once the error has been visible for at least 30 s. |
 
 ### Playback state
 
@@ -169,7 +169,7 @@ the canvas. The Host input takes the same value as the matching LBS
 | 5/0/303 | 1.001 | `SetNightMode`  | 0/1 (soundbar only) |
 | 5/0/304 | 1.001 | `SetDialogMode` | 0/1 (soundbar only) |
 | 5/0/305 | 1.001 | `SetCrossfade`     | 0/1 |
-| 5/0/306 | 7.007 | `SetSleepTimer`    | minutes (2-byte unsigned). 0 cancels. |
+| 5/0/306 | 7.006 | `SetSleepTimer`    | minutes (2-byte unsigned). 0 cancels; max 1439 (23 h 59 min), larger values are clamped. |
 | 5/0/307 | 1.001 | `SetTVMode`        | Rising edge engages the soundbar's TV input |
 | 5/0/308 | 1.001 | `SetLED`           | 0/1 — status LED |
 | 5/0/320 | 5.001 | `SetGroupVolume`   | 0–100 % whole-group volume (coordinator only) |
@@ -205,8 +205,9 @@ the canvas. The Host input takes the same value as the matching LBS
 | 5/0/341 | 16.001 | `LastError`          | Error tag (`NIGHTMODE_UNSUPPORTED`, `GROUP_NOT_COORDINATOR`, `TV_NO_UUID`, …) |
 
 DPT 6.010 "Counter pulses (signed)" carries the -10..+10 range
-natively. DPT 7.007 "Time (16-bit unsigned)" gives plenty of room
-for sleep timer minutes (max ~18 hours).
+natively. DPT 7.006 "Time period (minutes, 16-bit unsigned)" carries
+the sleep timer minutes; the module clamps to 1439 min (23 h 59 min),
+the longest timer Sonos accepts.
 
 ## DPT cheat sheet
 
@@ -214,8 +215,9 @@ for sleep timer minutes (max ~18 hours).
   different in ETS but identical on the wire. Use 1.001 for commands
   the user triggers, 1.002 for status feedback (this is the convention
   used above).
-- **DPT 1.008** "Up/Down": split into two branches in the Experte —
-  Up → `VolUp` input, Down → `VolDown` input.
+- **DPT 1.008** "Up/Down": wire the single GA straight to `VolUpDown`
+  (1 = up, 0 = down, step `VolStep`). No splitting into `VolUp` /
+  `VolDown` needed.
 - **DPT 5.001** "Scaling" represents 0–100 % as 0–255 on the wire. Experte
   handles the conversion in both directions; the LBS sees 0–100.
 - **DPT 5.010** "Counter pulses (1 byte)" — standard 0–255 mapping. Plenty
@@ -255,7 +257,7 @@ Gira visualisation dropdown or slider:
 ```
 
 Wire `5/0/40` directly to `StartRadio`. Writing 0 is ignored. Writing
-an out-of-range index emits `LastError = PRESET_NOT_FOUND`.
+an out-of-range index emits `LastError = PRESET_NOT_FOUND: <n>`.
 
 For string-based selection (visualisation text input or dropdown that
 emits the preset name), wire to `StartRadioName` (DPT 16.001) instead.
@@ -369,7 +371,7 @@ After downloading the project to the HomeServer:
 
 1. Open the *Sonos Player* node's debug page in Experte (F2 in some
    versions). You should see counters for "Notifies received", "Status
-   polls", "Subscribe attempts", and the listener port.
+   polls", "Subscribe attempts", and the "Notify port".
 2. Press a Play button on KNX — within ~1 s the `IsPlaying` output
    should flip to 1.
 3. Change the volume on the Sonos app on a phone — within ~1 s the
@@ -377,4 +379,5 @@ After downloading the project to the HomeServer:
    NOTIFY, not a poll).
 4. If NOTIFYs aren't arriving (e.g. firewall blocks the listener port,
    `Subscribed` stays at 0), the `Tick` poll fallback still updates
-   outputs every `PollInterval` seconds — slower but functional.
+   outputs every status-poll interval (Admin web UI → *Player
+   Defaults*, default 60 s) — slower but functional.
