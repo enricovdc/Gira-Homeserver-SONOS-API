@@ -14,6 +14,7 @@ avoids a second NOTIFY listener on top of the one LBS 22000 already
 runs.
 """
 
+import random
 import re
 import sys
 import threading
@@ -514,6 +515,14 @@ class LogicModule:
         # member (from GetMediaInfo), else "".
         self._group_master = ""
         self._peer_cache = {}     # ip -> (uuid, monotonic time verified)
+        # Things this speaker does not have, so the poll stops asking
+        # every tick (a plain speaker refused 6 soundbar/sub EQ reads
+        # and the battery request on every poll — a third of the
+        # traffic with 100+ Sound blocks). EQ types are retried now and
+        # then: a Sub can be added later.
+        self._no_battery = None     # poll number of the last 404
+        self._eq_unsupported = {}   # EQType -> poll number when refused
+        self._poll_no = 0
         # IP whose UDN was last confirmed to be this block's speaker.
         self._last_verified_host = ""
         # Input name -> value requested but not yet confirmed. Echo
@@ -528,8 +537,11 @@ class LogicModule:
         self.debug.set("Polls", 0)
         self.debug.set("Last error", "-")
         self._reload_config(inputs)
-        # First tick shortly after startup so outputs populate quickly.
-        self.fw.set_timer("Tick", 5)
+        # First tick shortly after startup so outputs populate quickly,
+        # spread at random: with many Sound blocks a fixed delay made
+        # all of them poll in the same second at boot and — with equal
+        # intervals — every interval after that.
+        self.fw.set_timer("Tick", 5 + random.randint(0, min(60, self._poll_interval_s)))
 
     def on_calc(self, inputs):
         old_spec = self._host_spec
@@ -696,6 +708,8 @@ class LogicModule:
         self._uuid = ""
         self._last_verified_host = ""
         self._group_master = ""
+        self._no_battery = None
+        self._eq_unsupported = {}
         self._pending.clear()
         # Commands still waiting were meant for the old room.
         self._serial.clear()
@@ -1032,6 +1046,7 @@ class LogicModule:
             return
 
         any_ok = False
+        self._poll_no += 1
         # Bass / Treble — RenderingControl scalar getters.
         ok, body, err = self._soap("RenderingControl", "GetBass", ENV_GET_BASS)
         if not ok and err in ("UNREACHABLE", "HOST_IDENTITY_MISMATCH"):
@@ -1069,13 +1084,11 @@ class LogicModule:
         # non-soundbar models with a SOAP fault). No LastError on poll
         # failures since the integrator already knows from the
         # NIGHTMODE_UNSUPPORTED tag on the explicit Set call.
-        ok, body, _err = self._soap("RenderingControl", "GetEQ",
-                                    ENV_GET_EQ.format(eq="NightMode"))
+        ok, body, _err = self._get_eq("NightMode")
         if ok:
             v = 1 if (extract_response_field(body, "CurrentValue") == "1") else 0
             self.fw.run_in_context(self._poll_mark, ("SetNightMode", self._mark_night, v))
-        ok, body, _err = self._soap("RenderingControl", "GetEQ",
-                                    ENV_GET_EQ.format(eq="DialogLevel"))
+        ok, body, _err = self._get_eq("DialogLevel")
         if ok:
             v = 1 if (extract_response_field(body, "CurrentValue") == "1") else 0
             self.fw.run_in_context(self._poll_mark, ("SetDialogMode", self._mark_dialog, v))
@@ -1153,8 +1166,7 @@ class LogicModule:
             ("SubEnable",      self._mark_sub_enable),
             ("SubGain",        self._mark_sub_gain),
         ):
-            ok, body, _err = self._soap("RenderingControl", "GetEQ",
-                                        ENV_GET_EQ.format(eq=eq_type))
+            ok, body, _err = self._get_eq(eq_type)
             if ok:
                 try:
                     v = int(extract_response_field(body, "CurrentValue") or 0)
@@ -1229,11 +1241,31 @@ class LogicModule:
             self._last_crossfade = v
             self.fw.set_output("Crossfade", v)
 
+    EQ_RETRY_POLLS = 30
+
+    def _get_eq(self, eq_type):
+        """GetEQ, skipped for a type this speaker refused (SOAP fault)
+        until EQ_RETRY_POLLS polls have passed."""
+        since = self._eq_unsupported.get(eq_type)
+        if since is not None and self._poll_no - since < self.EQ_RETRY_POLLS:
+            return False, "", "UNSUPPORTED"
+        ok, body, err = self._soap("RenderingControl", "GetEQ",
+                                   ENV_GET_EQ.format(eq=eq_type))
+        if ok:
+            self._eq_unsupported.pop(eq_type, None)
+        elif (err or "").isdigit():
+            self._eq_unsupported[eq_type] = self._poll_no
+        return ok, body, err
+
     def _fetch_battery_status(self):
         """Sonos exposes battery info at a plain HTTP endpoint, not
         SOAP. Returns (percent, charging_bool) or (None, None) for
-        non-portable hardware (which returns 404)."""
+        non-portable hardware (which returns 404 — remembered, so it
+        is asked again only every EQ_RETRY_POLLS polls)."""
         if not self._host:
+            return None, None
+        if self._no_battery is not None \
+                and self._poll_no - self._no_battery < self.EQ_RETRY_POLLS:
             return None, None
         try:
             resp = requests.get(
@@ -1242,8 +1274,12 @@ class LogicModule:
             )
         except requests.exceptions.RequestException:
             return None, None
+        if resp.status_code == 404:
+            self._no_battery = self._poll_no
+            return None, None
         if resp.status_code != 200:
             return None, None
+        self._no_battery = None
         # The response is XML with <Data name="Level">85</Data> and
         # <Data name="PowerSource">BATTERY|CHARGING|...</Data>.
         body = resp.text or ""

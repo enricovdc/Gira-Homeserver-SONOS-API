@@ -62,8 +62,14 @@ SSDP_PORT = 1900
 SSDP_TARGETS = [
     "urn:schemas-upnp-org:device:ZonePlayer:1",
     "urn:smartspeaker-audio:service:SpeakerGroup:1",
-    "ssdp:all",
 ]
+# Asked only when the targets above got no answer: every speaker
+# replies about 20 times to ssdp:all, which with 100+ speakers floods
+# the receive buffer and loses replies.
+SSDP_FALLBACK_TARGET = "ssdp:all"
+SSDP_MAX_FOUND = 512          # replies kept per scan (spoofed floods)
+DESCRIPTION_MAX_BYTES = 256 * 1024
+DISCOVERY_WORKERS = 16
 
 # Sonos Cloud Control API OAuth endpoints. The LBS only collects + stores
 # tokens; actual cloud API calls are out of scope for this module and
@@ -965,31 +971,80 @@ def get_sound_url(index_or_name, lan_ip, port):
 # Python imports which the SDK does not guarantee).
 # ---------------------------------------------------------------------------
 
-def _ssdp_scan(timeout_sec=4):
+def _ssdp_send(sock, target):
+    msg = (
+        "M-SEARCH * HTTP/1.1\r\n"
+        "HOST: {}:{}\r\n"
+        'MAN: "ssdp:discover"\r\n'
+        "MX: 2\r\n"
+        "ST: {}\r\n\r\n"
+    ).format(SSDP_HOST, SSDP_PORT, target).encode("utf-8")
+    try:
+        sock.sendto(msg, (SSDP_HOST, SSDP_PORT))
+    except OSError:
+        pass
+
+
+def _parallel_map(fn, items, deadline_s):
+    """{item: fn(item)} on at most DISCOVERY_WORKERS threads; items not
+    done by the deadline are left out."""
+    items = list(items)
+    res = {}
+    lock = threading.Lock()
+
+    def worker():
+        while True:
+            with lock:
+                if not items:
+                    return
+                item = items.pop(0)
+            try:
+                val = fn(item)
+            except Exception:  # noqa: BLE001
+                continue
+            with lock:
+                res[item] = val
+    threads = [threading.Thread(target=worker, daemon=True)
+               for _ in range(min(DISCOVERY_WORKERS, len(items)))]
+    for t in threads:
+        t.start()
+    end = time.monotonic() + deadline_s
+    for t in threads:
+        t.join(max(0.0, end - time.monotonic()))
+    with lock:
+        items[:] = []
+        return dict(res)
+
+
+def _ssdp_scan(timeout_sec=4, known=None):
+    """``known``: {uuid: ip} already in the registry. Their device
+    description is only fetched again when the address changed (room
+    names come from the topology read) — at 200 speakers re-reading
+    every description on every scan was 200 requests per interval."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+    try:
+        # Room for the replies of a few hundred speakers arriving at once.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+    except OSError:
+        pass
     sock.settimeout(0.5)
+    fallback_sent = False
     try:
         for target in SSDP_TARGETS:
-            msg = (
-                "M-SEARCH * HTTP/1.1\r\n"
-                "HOST: {}:{}\r\n"
-                'MAN: "ssdp:discover"\r\n'
-                "MX: 2\r\n"
-                "ST: {}\r\n\r\n"
-            ).format(SSDP_HOST, SSDP_PORT, target).encode("utf-8")
-            try:
-                sock.sendto(msg, (SSDP_HOST, SSDP_PORT))
-            except OSError:
-                pass
+            _ssdp_send(sock, target)
 
         # Monotonic: a wall-clock step (NTP sync, DST, user setting
         # the time) during an SSDP scan must not turn a 4-second scan
         # into either an instant return or an hours-long hang.
-        deadline = time.monotonic() + timeout_sec
+        start = time.monotonic()
+        deadline = start + timeout_sec
         found = {}
         while time.monotonic() < deadline:
+            if not found and not fallback_sent and time.monotonic() - start > timeout_sec / 2:
+                fallback_sent = True
+                _ssdp_send(sock, SSDP_FALLBACK_TARGET)
             try:
                 data, addr = sock.recvfrom(4096)
             except socket.timeout:
@@ -1012,29 +1067,27 @@ def _ssdp_scan(timeout_sec=4):
             # Only collect here: fetching descriptions inside this loop
             # let a few slow speakers eat the deadline so the replies
             # of others were never read.
+            if prev is None and len(found) >= SSDP_MAX_FOUND:
+                continue
             if prev is None or (uuid and not prev["uuid"]):
-                found[ip] = {"ip": ip, "uuid": uuid,
-                             "location": headers.get("LOCATION", "")}
+                # LOCATION is not used: the description is always read
+                # from the replying address on the Sonos port, so a
+                # forged reply cannot make the HomeServer fetch any URL.
+                found[ip] = {"ip": ip, "uuid": uuid}
     finally:
         try:
             sock.close()
         except Exception:
             pass
-    # Device descriptions in parallel, after the replies are in. The
-    # description's UDN is authoritative for the speaker's identity.
-    results = {}
-
-    def _describe(entry):
-        loc = entry["location"] or "http://{}:1400/xml/device_description.xml".format(entry["ip"])
-        results[entry["ip"]] = _fetch_device_info(loc)
-
-    threads = [threading.Thread(target=_describe, args=(e,), daemon=True)
-               for e in found.values()]
-    for t in threads:
-        t.start()
-    end = time.monotonic() + 3.0
-    for t in threads:
-        t.join(max(0.0, end - time.monotonic()))
+    # Device descriptions in parallel (bounded), after the replies are
+    # in. The description's UDN is authoritative for the identity.
+    known = known or {}
+    need = [ip for ip, e in found.items()
+            if not e["uuid"] or known.get(e["uuid"]) != ip]
+    results = _parallel_map(
+        lambda ip: _fetch_device_info(
+            "http://{}:1400/xml/device_description.xml".format(ip)),
+        need, 3.0 + 2.0 * (len(need) // DISCOVERY_WORKERS))
     out = []
     for ip, e in found.items():
         info = results.get(ip) or {}
@@ -1065,8 +1118,14 @@ def _fetch_device_info(location):
     <roomName>...</roomName> in /xml/device_description.xml. Returns an
     empty dict on failure so discovery still works for offline players."""
     try:
-        resp = requests.get(location, timeout=2)
-        text = resp.text
+        resp = requests.get(location, timeout=2, stream=True)
+        try:
+            raw = resp.raw.read(DESCRIPTION_MAX_BYTES + 1, decode_content=True) or b""
+        finally:
+            resp.close()
+        if len(raw) > DESCRIPTION_MAX_BYTES:
+            return {"model": "", "zoneName": "", "uuid": ""}
+        text = raw.decode("utf-8", "replace")
     except Exception:
         return {"model": "", "zoneName": "", "uuid": ""}
     model_m = re.search(r"<modelName>([^<]+)</modelName>", text)
@@ -1095,6 +1154,18 @@ def _fetch_hidden_uuids(ip, timeout=3):
     Invisible="1") and Boost / Bridge (IsZoneBridge="1"). They answer
     SSDP like any ZonePlayer, but commands sent to them fail. Returns
     None when the topology could not be read."""
+    topo = _fetch_topology(ip, timeout)
+    if topo is None:
+        return None
+    return {u for u, t in topo.items() if t["hidden"]}
+
+
+def _fetch_topology(ip, timeout=3):
+    """The household as one speaker sees it (GetZoneGroupState):
+    {uuid: {"ip", "zoneName", "hidden"}} for every member, or None.
+    One call covers every speaker of that Sonos household, including
+    those in other subnets/VLANs where SSDP does not reach — which is
+    how their new address is found after a DHCP change."""
     try:
         resp = requests.post(
             "http://{}:1400/ZoneGroupTopology/Control".format(ip),
@@ -1108,20 +1179,57 @@ def _fetch_hidden_uuids(ip, timeout=3):
     if not (200 <= resp.status_code < 300):
         return None
     state = _unescape_xml(resp.text or "")
-    hidden = set()
+    out = {}
     for m in re.finditer(r"<(?:ZoneGroupMember|Satellite)\s([^>]*)>", state):
+        if len(out) >= SSDP_MAX_FOUND:
+            break
         attrs = dict(re.findall(r'(\w+)="([^"]*)"', m.group(1)))
-        if attrs.get("Invisible") == "1" or attrs.get("IsZoneBridge") == "1":
-            if attrs.get("UUID"):
-                hidden.add(attrs["UUID"])
-    return hidden
+        uuid = attrs.get("UUID") or ""
+        if not uuid:
+            continue
+        loc = re.match(r"https?://([0-9.]+):1400/", attrs.get("Location") or "")
+        out[uuid] = {
+            "ip": loc.group(1) if loc else "",
+            "zoneName": _unescape_xml(attrs.get("ZoneName") or ""),
+            "hidden": attrs.get("Invisible") == "1" or attrs.get("IsZoneBridge") == "1",
+        }
+    return out
+
+
+def _read_topologies(candidate_ips, wanted_uuids, max_attempts=12, budget_s=15.0):
+    """Merge the topology of every household reachable through
+    ``candidate_ips`` (tried in order) until every uuid in
+    ``wanted_uuids`` is covered. A site with 100+ speakers is several
+    Sonos households; reading only the first one missed the
+    satellites / Subs of the others and their address changes.
+    Bounded in attempts and time: a registry entry of a speaker that
+    no longer exists is never covered and must not stretch the scan."""
+    topo = {}
+    attempts = 0
+    end = time.monotonic() + budget_s
+    for ip in candidate_ips:
+        if not ip or attempts >= max_attempts or time.monotonic() > end:
+            break
+        if topo and all(u in topo for u in wanted_uuids):
+            break
+        # Skip speakers already covered by a household read before.
+        if any(t["ip"] == ip for t in topo.values()):
+            continue
+        attempts += 1
+        t = _fetch_topology(ip)
+        if t:
+            topo.update(t)
+    return topo
 
 
 def scan_and_merge(timeout_sec=4):
     """Run an SSDP scan; merge results into the registry. Manually-added
     players keep their `source = "manual"` flag and are not overwritten.
     Returns the raw scan list."""
-    discovered = _ssdp_scan(timeout_sec)
+    with _registry_lock:
+        known = {p.get("uuid"): p.get("ip") for p in _players.values()
+                 if p.get("uuid") and p.get("ip")}
+    discovered = _ssdp_scan(timeout_sec, known)
     arp = _read_arp_table()
     # Pre-resolve every MAC OUTSIDE the registry lock. _resolve_mac_for_ip
     # falls back to a ~0.3s TCP connect when the ARP cache is cold, and
@@ -1134,14 +1242,22 @@ def scan_and_merge(timeout_sec=4):
     mac_lookup = {}
     for d in discovered:
         mac_lookup[d["ip"]] = arp.get(d["ip"], "") or _resolve_mac_for_ip(d["ip"])
-    # One topology read covers the whole household.
-    hidden = None
-    for d in discovered[:3]:
-        hidden = _fetch_hidden_uuids(d["ip"])
-        if hidden is not None:
-            break
+    # One topology read per household, through the speakers found now
+    # and those already known (other VLANs answer no SSDP).
+    wanted = {d["uuid"] for d in discovered if d["uuid"]} | set(known)
+    cand = [d["ip"] for d in discovered] + [ip for ip in known.values()]
+    topo = _read_topologies(list(dict.fromkeys(cand)), wanted)
+    hidden = {u for u, t in topo.items() if t["hidden"]} if topo else None
     now = time.time()
     with _registry_lock:
+        # Known speakers were not described again: room name from the
+        # topology (tracks renames), model from the registry.
+        by_uuid = {p.get("uuid"): p for p in _players.values() if p.get("uuid")}
+        for d in discovered:
+            if d["uuid"] and not d["model"] and d["uuid"] in by_uuid:
+                d["model"] = by_uuid[d["uuid"]].get("model") or ""
+            if d["uuid"] and not d["zoneName"]:
+                d["zoneName"] = (topo.get(d["uuid"]) or {}).get("zoneName") or ""
         for d in discovered:
             mac = mac_lookup.get(d["ip"], "")
             rec = {
@@ -1201,7 +1317,10 @@ def scan_and_merge(timeout_sec=4):
                 continue
             if existing:
                 rec_existing = _players[existing]
-                if hidden is not None:
+                # Only speakers whose household topology was read: with
+                # several households one that could not be read must
+                # not clear the flag of its satellites.
+                if hidden is not None and d["uuid"] in topo:
                     if is_hidden:
                         rec_existing["hidden"] = True
                     else:
@@ -1237,7 +1356,67 @@ def scan_and_merge(timeout_sec=4):
                 if pid != owner and p.get("ip") == d["ip"] and d["uuid"] \
                         and p.get("uuid") and p.get("uuid") != d["uuid"]:
                     p["ip"] = ""
+    if topo:
+        _merge_topology(topo, {d["uuid"] for d in discovered if d["uuid"]}, now)
     return discovered
+
+
+def _merge_topology(topo, seen_by_ssdp, now):
+    """Bring the registry in line with the topology for speakers the
+    SSDP scan did not see (typically in another VLAN): a new address
+    after a DHCP change, a renamed room, and speakers not in the
+    registry yet (add one speaker of a household by IP, the rest
+    follows). A new or changed address is only taken after the
+    speaker there names itself with the same UDN."""
+    with _registry_lock:
+        by_uuid = {p.get("uuid"): pid for pid, p in _players.items() if p.get("uuid")}
+        todo = []
+        for uuid, t in topo.items():
+            if uuid in seen_by_ssdp or not t["ip"]:
+                continue
+            pid = by_uuid.get(uuid)
+            if pid is None:
+                if not t["hidden"]:
+                    todo.append((uuid, t))
+                continue
+            rec = _players[pid]
+            if t["hidden"]:
+                rec["hidden"] = True
+            else:
+                rec.pop("hidden", None)
+            if t["zoneName"] and rec.get("zoneName") != t["zoneName"]:
+                rec["zoneName"] = t["zoneName"]
+            if rec.get("ip") != t["ip"]:
+                todo.append((uuid, t))
+    if not todo:
+        return
+    infos = _parallel_map(
+        lambda ip: _fetch_device_info(
+            "http://{}:1400/xml/device_description.xml".format(ip)),
+        [t["ip"] for _u, t in todo], 3.0 + 2.0 * (len(todo) // DISCOVERY_WORKERS))
+    with _registry_lock:
+        by_uuid = {p.get("uuid"): pid for pid, p in _players.items() if p.get("uuid")}
+        for uuid, t in todo:
+            info = infos.get(t["ip"]) or {}
+            if info.get("uuid") != uuid:
+                continue        # address not confirmed: leave as is
+            pid = by_uuid.get(uuid)
+            if pid is None:
+                _players[uuid] = {
+                    "id": uuid, "name": "", "zoneName": t["zoneName"] or info.get("zoneName", ""),
+                    "ip": t["ip"], "mac": "", "uuid": uuid,
+                    "model": info.get("model", ""), "source": "ssdp", "lastSeen": now,
+                }
+                pid = uuid
+            else:
+                _players[pid]["ip"] = t["ip"]
+                _players[pid]["lastSeen"] = now
+                if info.get("model"):
+                    _players[pid]["model"] = info["model"]
+            for other, p in _players.items():
+                if other != pid and p.get("ip") == t["ip"] \
+                        and p.get("uuid") and p.get("uuid") != uuid:
+                    p["ip"] = ""
 
 
 def discover_and_merge(timeout_sec=4):
@@ -1703,6 +1882,7 @@ input.num { width: 64px; font-weight: bold; }
        prefer the <strong>UUID</strong> (stable across firmware updates and
        DHCP renumbering). <strong>Click the UUID</strong> below to copy it
        to the clipboard.</p>
+    <input id="players-filter" type="search" placeholder="Filter players (room, name, IP, model)" style="max-width: 320px">
     <div id="players" class="player-list"></div>
     <div class="row">
       <input id="np-name" placeholder="name (e.g. livingroom)" style="max-width: 180px">
@@ -2004,6 +2184,14 @@ function renderPlayerPresets(p) {
   );
 }
 
+// With 100+ speakers: show only the cards that match the filter box.
+function applyPlayerFilter() {
+  const q = (document.getElementById('players-filter').value || '').trim().toLowerCase();
+  for (const card of document.querySelectorAll('#players .player-card')) {
+    card.style.display = (!q || (card.dataset.search || '').includes(q)) ? '' : 'none';
+  }
+}
+document.getElementById('players-filter').addEventListener('input', applyPlayerFilter);
 async function refreshPlayers() {
   const r = await api('GET', '/api/players');
   if (r.presetSlots) _presetSlots = r.presetSlots;
@@ -2015,6 +2203,7 @@ async function refreshPlayers() {
     const uuid = p.uuid || '';
     const card = document.createElement('div');
     card.className = 'player-card';
+    card.dataset.search = [zone, p.name, p.ip, p.model, uuid].join(' ').toLowerCase();
     // The UUID itself is the "Use as Host" affordance: click to copy
     // into the clipboard for pasting into the Sonos Player block's
     // Host input. Hover state + a small "click to copy" tooltip make
@@ -2110,6 +2299,7 @@ async function refreshPlayers() {
       'No players yet. Click <strong>Scan now (SSDP)</strong> or add one manually below.' +
       '</div>';
   }
+  applyPlayerFilter();
   document.getElementById('players-state').textContent =
     r.players.length + ' player(s); last scan ' + (r.lastDiscoveryAt || 'never') + '.';
 }
@@ -2964,7 +3154,13 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
     runs out of memory. Above the cap the accept loop waits briefly,
     then drops the connection."""
     daemon_threads = True
-    MAX_HANDLERS = 24
+    # A school bell to every speaker: each speaker fetches the clip from
+    # /sounds/ itself, 100+ at the same moment. Enough handlers to serve
+    # them side by side, a backlog for the rest (default 5 dropped
+    # most), and a longer wait for a free handler before giving up.
+    MAX_HANDLERS = 64
+    request_queue_size = 128
+    SLOT_WAIT_S = 10.0
 
     def __init__(self, *a, **kw):
         self._slots = threading.BoundedSemaphore(self.MAX_HANDLERS)
@@ -2972,7 +3168,7 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
         super().__init__(*a, **kw)
 
     def process_request(self, request, client_address):
-        if not self._slots.acquire(timeout=2.0):
+        if not self._slots.acquire(timeout=self.SLOT_WAIT_S):
             self.dropped += 1
             self.shutdown_request(request)
             return
@@ -4610,7 +4806,12 @@ class LogicModule:
             players = []
             for rec in _players.values():
                 copy = dict(rec)
-                copy["presets"] = _player_preset_list(rec)
+                # Without the music-service metadata (often 0.5 KB per
+                # preset; ~1 MB per refresh with 200 players). The UI
+                # does not need it: an edit keeps the stored metadata
+                # while the URI stays the same.
+                copy["presets"] = [dict(p, metadata="", hasMeta=bool(p["metadata"]))
+                                   for p in _player_preset_list(rec)]
                 players.append(copy)
         return {
             "ok": True,

@@ -2,7 +2,7 @@
 
 Run through this list against real Sonos hardware when commissioning
 the HSL3 modules, after a Sonos firmware update, or after network
-changes. The 277 unit tests under `tests/test_logic_modules.py` cover
+changes. The 293 unit tests under `tests/test_logic_modules.py` cover
 the pure logic against a stubbed framework; this checklist is for
 hardware-in-the-loop validation.
 
@@ -419,6 +419,42 @@ If running multiple LBS 22000 instances:
       instance's `Notify port` shows the bound port; subsequent
       instances' debug pages show the same port).
 - [ ] State changes on player A do not influence player B's outputs.
+
+## Large sites
+
+Schools, offices, 100+ speakers, several VLANs (background in
+DESIGN-DECISIONS section 15).
+
+Network, before commissioning:
+
+- [ ] DHCP reservations for every speaker (not required — the
+      registry follows address changes — but it keeps addresses
+      predictable for firewall rules and troubleshooting).
+- [ ] Speakers in a segment that pupils / guests cannot reach: Sonos
+      port 1400 has no authentication.
+- [ ] HomeServer → speakers: TCP 1400 allowed.
+- [ ] Speakers → HomeServer: TCP 8081 (NOTIFY, see *Notify port* on a
+      Player debug page) and TCP 8080 (sounds, see ListenPort A1)
+      allowed from every speaker VLAN.
+- [ ] Multicast (SSDP, UDP 1900) only needs to work in the
+      HomeServer's own subnet.
+
+Checks:
+
+- [ ] Speakers in another VLAN: add one of them by IP in the Admin
+      UI, press *Scan now*: the other speakers of that household appear
+      (source `ssdp`).
+- [ ] Change the address of a speaker in another VLAN (new DHCP
+      lease), press *Scan now*: its card shows the new IP; a Player
+      block addressed by its UUID / name keeps working.
+- [ ] Two Sonos households: the Subs / satellites of both are marked
+      "not playable on its own".
+- [ ] Player debug pages after a HomeServer restart: the *Status
+      polls* counters do not all start in the same second.
+- [ ] School bell to all speakers at once: every speaker plays the
+      clip (none silent because the sound download was refused).
+- [ ] The filter box above the player cards finds a room by name, IP
+      or model.
 
 ## Sonos Cloud (optional)
 

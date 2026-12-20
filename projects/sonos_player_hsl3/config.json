@@ -4,7 +4,7 @@
     "context": "sonos.bridge",
     "category": "Multimedia\\Sonos",
     "name": "Sonos Player",
-    "version": "1.1.6",
+    "version": "1.1.7",
     "hsl_filename": "22000_sonos_player.hsl",
     "inputs": [
       { "type": "string", "identifier": "Host",          "init_value": "",  "label": "Player Host UUID MAC name or IP" },

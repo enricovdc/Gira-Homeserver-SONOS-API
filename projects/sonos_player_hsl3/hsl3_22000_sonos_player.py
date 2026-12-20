@@ -12,6 +12,7 @@ Inputs / outputs / store / timer keys must match config.json.
 """
 
 import json
+import random
 import re
 import socket
 import sys
@@ -852,7 +853,51 @@ _listener_last_crash = ""
 # the IP can change underneath without the listener's mapping going stale.
 _instances_by_host = {}
 _UNSET = object()
-NOTIFY_MAX_BODY = 1024 * 1024
+# Real AVTransport / RenderingControl events are a few KB (long
+# metadata ~100 KB at most). Python reserves the whole Content-Length
+# as soon as the read starts, so this cap times the handler cap below
+# bounds the listener's memory.
+NOTIFY_MAX_BODY = 256 * 1024
+
+
+class _BoundedNotifyServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with a cap on concurrent handler threads.
+    The listener is shared by every Player block in the HomeServer's
+    Python process: a device that opens connections and trickles them
+    (or a burst far beyond what 200 speakers send) must not be able to
+    spawn threads until that process runs out of memory. Above the cap
+    the accept loop waits briefly, then drops the connection; the
+    speaker retries or the next poll catches up."""
+    daemon_threads = True
+    MAX_HANDLERS = 64
+    # A group of 100 speakers changing track sends 100 NOTIFYs at
+    # once; the default listen backlog (5) drops most of them.
+    request_queue_size = 128
+
+    def __init__(self, *a, **kw):
+        self._slots = threading.BoundedSemaphore(self.MAX_HANDLERS)
+        self.dropped = 0
+        super().__init__(*a, **kw)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(timeout=2.0):
+            self.dropped += 1
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+    def handle_error(self, request, client_address):
+        return  # speakers hang up all the time; nothing worth printing
 
 
 class _NotifyHandler(BaseHTTPRequestHandler):
@@ -887,8 +932,9 @@ class _NotifyHandler(BaseHTTPRequestHandler):
                 service = parts[2]
                 instance = _instances_by_host.get(host)
                 if instance is not None:
+                    src = self.client_address[0] if self.client_address else ""
                     instance._dispatch_notify(service, body,
-                                              self.headers.get("SID", ""))
+                                              self.headers.get("SID", ""), src)
             self.send_response(200)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -991,10 +1037,7 @@ def _ensure_listener_started(preferred_port, logger=None):
                 # for THAT speaker while the thread is still "alive",
                 # so the watchdog doesn't catch it. Threading makes
                 # each callback independent.
-                server = ThreadingHTTPServer(("0.0.0.0", port), _NotifyHandler)
-                # daemon_threads so a slow handler can't hold the
-                # process open past shutdown.
-                server.daemon_threads = True
+                server = _BoundedNotifyServer(("0.0.0.0", port), _NotifyHandler)
             except OSError:
                 continue
             actual_port = server.server_address[1]
@@ -1207,6 +1250,7 @@ class LogicModule:
         # at the marquee level). Zero max length means "no scrolling,
         # emit the full text" — see _publish_text.
         self._max_text_length = 0
+        self._marquee_armed = False
         self._marquee_state = {
             key: {"text": "", "pos": 0, "last_view": None}
             for key in (
@@ -1302,12 +1346,16 @@ class LogicModule:
             self._last_zone_name = rec["zoneName"]
             self._publish_text("ZoneName", self._last_zone_name)
 
-        # First tick after a short delay so HS finishes initialising.
-        self.fw.set_timer("Tick", 5)
-        # Marquee tick fires every second; the callback only does
-        # work when at least one text output exceeds the configured
-        # max length, so it's cheap when scrolling is disabled.
-        self.fw.set_timer("Marquee", 1)
+        # First tick after a short delay so HS finishes initialising,
+        # spread at random over up to a minute: with 100+ Player blocks
+        # all starting at boot, a fixed delay made every block poll and
+        # subscribe in the same second — and, with equal intervals,
+        # again every interval from then on.
+        self.fw.set_timer("Tick", 5 + random.randint(0, min(60, self._poll_interval_s)))
+        # Marquee timer: armed only while some text actually scrolls
+        # (_ensure_marquee), not 1/s per block for nothing.
+        self._marquee_armed = False
+        self._ensure_marquee()
 
     def on_calc(self, inputs):
         prev_spec = self._host_spec
@@ -1539,26 +1587,34 @@ class LogicModule:
                 pass
             if self._poll_interval_s != armed:
                 self.fw.set_timer("Tick", self._poll_interval_s)
+            self._ensure_marquee()      # marquee length may have changed
             self._run_detached(self._tick_guarded)
         if timer["Marquee"].changed:
             # 1 Hz scroll for any text output that exceeds the
-            # configured max length. Cheap when nothing's scrolling.
-            # Runs in node context — no run_in_context needed.
-            self.fw.set_timer("Marquee", 1)
+            # configured max length. Runs in node context.
+            self._marquee_armed = False
             self._marquee_tick()
+            self._ensure_marquee()
 
     # ----- Public API used by the shared NOTIFY listener -------------------
 
-    def _dispatch_notify(self, service, body, sid=""):
+    def _dispatch_notify(self, service, body, sid="", src_ip=None):
         """Called from the listener thread when a NOTIFY arrives for this host."""
-        # Events from a subscription we no longer hold (made with a
-        # speaker that has since lost this IP, or replaced by a
-        # resubscribe) would show another room's state until it
-        # expires. While a SUBSCRIBE is in flight there is no SID yet;
-        # its initial event may arrive before the response is read, so
-        # an empty own SID accepts.
+        # Only events of the subscription we hold. Others — made with a
+        # speaker that has since lost this IP, replaced by a
+        # resubscribe, or not from a speaker at all (anything on the
+        # network can POST to the listener; the routing key is no
+        # secret) — would put another room's or made-up state on the
+        # outputs. While a SUBSCRIBE is in flight there is no SID yet;
+        # its initial event may arrive before the response is read:
+        # then only the speaker's own address is accepted.
         own = {"av": self._sid_av, "rc": self._sid_rc}.get(service, "")
-        if sid and own and sid.strip() != own:
+        sid = (sid or "").strip()
+        if own:
+            ok = sid == own
+        else:
+            ok = src_ip is None or (bool(src_ip) and src_ip == self._host)
+        if not ok:
             if self.debug is not None:
                 self.fw.run_in_context(self._note_foreign_notify, ())
             return
@@ -1878,37 +1934,51 @@ class LogicModule:
         if not m or m.group(1) != uuid:
             self._peer_cache.pop(ip, None)
             return False
-        if len(self._peer_cache) > 64:
-            self._peer_cache.clear()
+        if len(self._peer_cache) >= 256:
+            # Drop the oldest entry (a full clear made a big group
+            # re-check every speaker on the next press).
+            del self._peer_cache[min(self._peer_cache,
+                                     key=lambda k: self._peer_cache[k][1])]
         self._peer_cache[ip] = (uuid, now)
         return True
 
+    PARALLEL_MAX = 16
+
     def _parallel(self, fn, items, default=None):
-        """{item: fn(item)} with every call running at the same time
-        (one per speaker; the first on this thread). An item that has
-        not answered within the HTTP timeout, or raised, maps to
-        ``default``."""
+        """{item: fn(item)}, calls running side by side on at most
+        PARALLEL_MAX threads (this one included) — a "whole school"
+        group of 150 rooms must not start 150 threads at once. An item
+        that raised, or had not finished when the deadline passed,
+        maps to ``default``."""
         items = list(dict.fromkeys(items))
         res = {}
         lock = threading.Lock()
+        todo = list(items)
 
-        def run(item):
-            try:
-                val = fn(item)
-            except Exception:  # noqa: BLE001
-                val = default
-            with lock:
-                res[item] = val
-        threads = [threading.Thread(target=run, args=(i,), daemon=True)
-                   for i in items[1:]]
+        def worker():
+            while True:
+                with lock:
+                    if not todo:
+                        return
+                    item = todo.pop(0)
+                try:
+                    val = fn(item)
+                except Exception:  # noqa: BLE001
+                    val = default
+                with lock:
+                    res[item] = val
+        n = min(self.PARALLEL_MAX, len(items))
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(n - 1)]
         for t in threads:
             t.start()
-        if items:
-            run(items[0])
-        deadline = time.monotonic() + self._http_timeout_s + 2
+        if n:
+            worker()
+        rounds = -(-len(items) // max(1, n))
+        deadline = time.monotonic() + rounds * (self._http_timeout_s + 1) + 2
         for t in threads:
             t.join(max(0.0, deadline - time.monotonic()))
         with lock:
+            todo[:] = []        # stragglers past the deadline take no more
             return {i: res.get(i, default) for i in items}
 
     def _verify_peers(self, pairs):
@@ -2227,13 +2297,18 @@ class LogicModule:
             lambda ip: self._soap("AVTransport", "SetAVTransportURI",
                                   env_join, host=ip),
             [ip for _l, ip in joins], default=(False, "", "TIMEOUT"))
+        # A SOAP fault may be the coordinator busy with the other
+        # joins: one more try for those (side by side again).
+        retry = [ip for _l, ip in joins
+                 if not results[ip][0]
+                 and results[ip][2] not in ("UNREACHABLE", "HOST_IDENTITY_MISMATCH")]
+        if retry:
+            results.update(self._parallel(
+                lambda ip: self._soap("AVTransport", "SetAVTransportURI",
+                                      env_join, host=ip),
+                retry, default=(False, "", "TIMEOUT")))
         for label, ip in joins:
             ok, _b, err = results[ip]
-            if not ok and err not in ("UNREACHABLE", "HOST_IDENTITY_MISMATCH"):
-                # A SOAP fault may be the coordinator busy with the
-                # other joins: one more try on its own, as before.
-                ok, _b, err = self._soap("AVTransport", "SetAVTransportURI",
-                                         env_join, host=ip)
             if not ok:
                 failed.append("{} ({})".format(label, err or "error"))
         if failed:
@@ -3084,6 +3159,7 @@ class LogicModule:
             # so the visualisation always reads from the beginning.
             state["text"] = full_text
             state["pos"] = 0
+            self._ensure_marquee()
         view = self._compute_marquee_view(
             full_text, state["pos"], self._max_text_length
         )
@@ -3091,6 +3167,26 @@ class LogicModule:
             return  # SBC at the view level.
         state["last_view"] = view
         self._set_out(key, to_iso_bytes(view))
+
+    def _marquee_needed(self):
+        max_len = self._max_text_length
+        if max_len <= 0:
+            return False
+        return any(len(st.get("text") or "") > max_len
+                   for st in self._marquee_state.values())
+
+    def _ensure_marquee(self):
+        """Arm the 1 s scroll timer when a text needs scrolling and it
+        is not armed yet. Node context only. Also re-arms a timer that
+        should have fired long ago, so a lost timer cannot stop the
+        scrolling for good."""
+        now = time.monotonic()
+        stale = now - getattr(self, "_marquee_armed_at", 0.0) > 30
+        if (not getattr(self, "_marquee_armed", False) or stale) \
+                and self._marquee_needed():
+            self._marquee_armed = True
+            self._marquee_armed_at = now
+            self.fw.set_timer("Marquee", 1)
 
     def _marquee_tick(self):
         """Advance the scroll position one character for every text

@@ -35,6 +35,9 @@
     Der Baustein fuehrt sowohl periodische als auch KNX-ausloesbare SSDP-Suchen aus. Das letzte Suchergebnis wird als zeilenweise Liste ip;uuid;model am Ausgang DiscoveredPlayers und als Anzahl am Ausgang LastDiscoveryCount bereitgestellt.
   </div>
   <div class="descr">
+    Grosse Anlagen (Schulen, Bueros, mehrere VLANs): SSDP erreicht nur das eigene Subnetz des HomeServers. Nach jeder Suche liest der Baustein zusaetzlich die Topologie jedes erreichbaren Sonos-Haushalts und uebernimmt daraus neue Lautsprecher und geaenderte Adressen (eine neue Adresse erst, nachdem der Lautsprecher dort seine Identitaet bestaetigt hat). In einem VLAN ohne Multicast genuegt es, einen Lautsprecher per IP hinzuzufuegen; der Rest seines Haushalts folgt bei der naechsten Suche. TCP 8080 und 8081 von den Lautsprecher-VLANs zum HomeServer und TCP 1400 in Gegenrichtung freigeben. Das Filterfeld ueber den Player-Karten findet einen Raum unter vielen.
+  </div>
+  <div class="descr">
     Der Baustein fuehrt ein klassenweites Player-Register, das LBS 22000 Sonos Player nutzt, wenn dessen Host-Eingang ein Name oder eine MAC-Adresse statt einer IP ist. Damit bleiben konfigurierte Player-Referenzen auch bei DHCP-Adresswechsel stabil.
   </div>
   <div class="alert-box ibox-hint">
@@ -85,7 +88,7 @@
   <h2 class="t-line"><a id="auto_index_anchor_4_"></a><span class="t-chapter">4.</span><span class="t-text">Sonstiges</span></h2>
   <table class="table-logic-info">
     <tr><td>LBS</td><td>22001</td></tr>
-    <tr><td>Version</td><td>1.1.9</td></tr>
+    <tr><td>Version</td><td>1.1.10</td></tr>
     <tr><td>Firmware</td><td>HSL3, HS 4.13 oder neuer</td></tr>
     <tr><td>Externe Bibliotheken</td><td>requests (gebuendelt)</td></tr>
     <tr><td>Netzwerk</td><td>TCP 8080 eingehend (Web-UI), TCP 18080 eingehend (Umleitung fuer die Startseiten-Kachel), UDP 1900 Multicast (SSDP), HTTPS ausgehend (OAuth)</td></tr>

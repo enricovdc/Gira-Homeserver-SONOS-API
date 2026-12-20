@@ -287,3 +287,68 @@ event (or, without events, for the next poll):
   speaker was unreachable the subscriptions are renewed, not replaced:
   a rebooted speaker answers 412 and gets a fresh SUBSCRIBE, after a
   short dropout the same SID stays (no orphaned second pair).
+
+## 15. Large sites — schools, offices, 100+ speakers
+
+The modules are built to run for months without a restart on a site
+with a few hundred speakers, several VLANs and more than one Sonos
+household. What that changes:
+
+**Bounded threads and memory.** The NOTIFY listener (shared by all
+Player blocks) serves at most 64 connections at a time with a backlog
+of 128 and a 256 KB body limit; above that a connection waits 2 s and
+is then dropped (the speaker retries, the next poll catches up). The
+Admin web server (which also serves `/sounds/` to every speaker of a
+school bell at once) has 64 handlers, a backlog of 128 and lets a
+request wait 10 s for a free handler. Group forming, member checks and
+SSDP device reads run on at most 16 threads, however large the group.
+
+**Polls spread over time.** Player and Sound blocks start their first
+poll 5–65 s after startup at random, so 200 blocks do not poll (and
+renew their subscriptions) in the same second at boot and every
+interval after. The 1 Hz marquee timer only runs while a text really
+scrolls. Sound blocks stop asking a speaker for EQ types and battery
+data it refused (asked again every 30 polls: a Sub can be added later).
+
+**Discovery across VLANs and households.** SSDP (multicast) does not
+leave the subnet. After the scan, the Admin reads the topology
+(GetZoneGroupState) of every Sonos household it can reach through the
+speakers found now and those already in the registry. One answer lists
+every speaker of that household with its current address, room name
+and whether it is playable on its own. Speakers the scan did not see
+get their new address from there — but only after the speaker at that
+address names itself with the same UDN — and new speakers of a
+household are added the same way. So in a VLAN without multicast,
+adding one speaker by IP is enough; the rest of its household follows
+at the next scan. Satellites/Subs are flagged per household; a
+household that could not be read does not clear its flags.
+
+**Fewer requests per scan.** `ssdp:all` (about 20 replies per
+speaker) is only sent when the specific Sonos search got no answer.
+A speaker that answers at the address the registry already has is not
+described again (room names come from the topology). At most 512
+replies are kept per scan.
+
+**Events and replies that cannot be forged cheaply.** A NOTIFY is
+only taken when it carries the SID of the block's own subscription;
+while a SUBSCRIBE is still in flight, only from the speaker's own
+address. The `LOCATION` header of an SSDP reply is ignored: the
+description is always read from `http://<replying address>:1400/`, with
+a 256 KB size limit.
+
+**Web UI.** The player list carries no music-service metadata (it is
+kept server side; renaming a preset keeps it), and a filter box finds a
+room among hundreds of cards.
+
+What the integrator still has to do on such a site — see
+[MANUAL-VERIFICATION.md](MANUAL-VERIFICATION.md) section "Large sites":
+DHCP reservations for the speakers, the NOTIFY port (8081) and the
+Admin port (8080) open from the speakers' VLANs to the HomeServer,
+TCP 1400 from the HomeServer to the speakers, and the speakers in a
+network segment that pupils / guests cannot reach (Sonos port 1400
+has no authentication).
+
+Not done, on purpose: no lock / conflict detection when two people edit
+the Admin UI at the same moment (last save wins, as before), no login
+on the LAN (the HomeServer is expected in a protected segment;
+remote access via `/sonos/` does need the password).

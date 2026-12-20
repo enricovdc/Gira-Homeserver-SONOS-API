@@ -2,10 +2,10 @@
 
 Every user-facing function the integration exposes, and where it lives
 in the HSL3 modules. Refreshed against the modules shipped in this
-repo: **LBS 22000 Sonos Player** v1.1.6 with 25 inputs / 28 outputs
-and one retentive store, **LBS 22001 Sonos Admin** v1.1.9 with 8
+repo: **LBS 22000 Sonos Player** v1.1.7 with 25 inputs / 28 outputs
+and one retentive store, **LBS 22001 Sonos Admin** v1.1.10 with 8
 inputs / 8 outputs (envelope store `PersistedRegistry` +
-`PersistedSounds`), and **LBS 22002 Sonos Sound Enhancement** v1.1.3
+`PersistedSounds`), and **LBS 22002 Sonos Sound Enhancement** v1.1.4
 (optional companion) with 16 inputs / 20 outputs and no persistent
 state.
 
@@ -185,7 +185,7 @@ overrides via the same `get_player_tunables(spec)` lookup.
 | --- | --- | --- |
 | Periodic SSDP scan | `_run_discovery` via `on_timer` | Tunable via `AutoDiscoverInterval` input (default 300 s, floor 60 s) |
 | On-demand SSDP scan | `TriggerDiscovery` input or web UI "Scan now" button | Rising edge / POST `/api/players/discover` |
-| Multi-target SSDP (2024+ firmware safe) | `_ssdp_scan` in `hsl3_22001_sonos_admin.py` | ZonePlayer + SpeakerGroup + `ssdp:all`, filtered by `SERVER` / `USN` |
+| Multi-target SSDP (2024+ firmware safe) | `_ssdp_scan` in `hsl3_22001_sonos_admin.py` | ZonePlayer + SpeakerGroup (`ssdp:all` only when they get no answer), filtered by `SERVER` / `USN`; plus a topology read per Sonos household for speakers in other VLANs |
 | ARP-based MAC ↔ IP resolution | `_resolve_mac_for_ip`, `_resolve_ip_for_mac` | Reads `/proc/net/arp`. Used so a manually-added MAC keeps tracking the current DHCP IP. |
 | Result list | `DiscoveredPlayers` output | Newline-separated `ip;uuid;model`. Raw scan — still lists Subs / satellites that are not added as players |
 | Result count | `LastDiscoveryCount` output | |

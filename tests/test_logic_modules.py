@@ -1593,7 +1593,7 @@ class TestSonosAdmin(unittest.TestCase):
         orig_scan = self.mod._ssdp_scan
         orig_arp = self.mod._read_arp_table
         orig_mac = self.mod._resolve_mac_for_ip
-        self.mod._ssdp_scan = lambda timeout_sec=4: [fake_hit]
+        self.mod._ssdp_scan = lambda timeout_sec=4, known=None: [fake_hit]
         self.mod._read_arp_table = lambda: {}
         self.mod._resolve_mac_for_ip = lambda ip: ""
         try:
@@ -1712,21 +1712,34 @@ class TestSonosAdmin(unittest.TestCase):
         hits = [{"ip": "10.0.1.150", "uuid": "RINCON_SUB", "zoneName": "Woonkamer", "model": "Sub"},
                 {"ip": "10.0.1.98", "uuid": "RINCON_B", "zoneName": "", "model": ""}]
         orig = (self.mod._ssdp_scan, self.mod._read_arp_table,
-                self.mod._resolve_mac_for_ip, self.mod._fetch_hidden_uuids)
-        self.mod._ssdp_scan = lambda timeout_sec=4: hits
+                self.mod._resolve_mac_for_ip, self.mod._fetch_topology,
+                self.mod._fetch_device_info)
+        self.mod._ssdp_scan = lambda timeout_sec=4, known=None: hits
+
+        def topo(hidden):
+            return lambda ip, timeout=3: {
+                "RINCON_SUB": {"ip": "10.0.1.150", "zoneName": "Woonkamer", "hidden": True},
+                "RINCON_B": {"ip": "10.0.1.98", "zoneName": "", "hidden": hidden}}
         self.mod._read_arp_table = lambda: {}
         self.mod._resolve_mac_for_ip = lambda ip: ""
-        self.mod._fetch_hidden_uuids = lambda ip, timeout=3: {"RINCON_SUB", "RINCON_B"}
+        self.mod._fetch_topology = topo(True)
         try:
             self.mod.scan_and_merge(timeout_sec=0)
             self.assertNotIn("RINCON_SUB", self.mod._players)
             self.assertTrue(self.mod._players["b"].get("hidden"))
-            self.mod._fetch_hidden_uuids = lambda ip, timeout=3: set()
+            # A household that could not be read keeps the flag.
+            self.mod._fetch_device_info = lambda loc: {}
+            self.mod._fetch_topology = lambda ip, timeout=3: {
+                "RINCON_X": {"ip": "10.0.9.1", "zoneName": "", "hidden": False}}
+            self.mod.scan_and_merge(timeout_sec=0)
+            self.assertTrue(self.mod._players["b"].get("hidden"))
+            self.mod._fetch_topology = topo(False)
             self.mod.scan_and_merge(timeout_sec=0)
             self.assertNotIn("hidden", self.mod._players["b"])
         finally:
             (self.mod._ssdp_scan, self.mod._read_arp_table,
-             self.mod._resolve_mac_for_ip, self.mod._fetch_hidden_uuids) = orig
+             self.mod._resolve_mac_for_ip, self.mod._fetch_topology,
+             self.mod._fetch_device_info) = orig
             with self.mod._registry_lock:
                 self.mod._players.clear()
 
@@ -1859,7 +1872,7 @@ class TestSonosAdmin(unittest.TestCase):
         with self.mod._registry_lock:
             self.mod._players["a"]["mac"] = "00:0e:58:00:00:0a"
         orig = (self.mod._ssdp_scan, self.mod._read_arp_table, self.mod._resolve_mac_for_ip)
-        self.mod._ssdp_scan = lambda timeout_sec=4: [
+        self.mod._ssdp_scan = lambda timeout_sec=4, known=None: [
             {"ip": "10.0.1.200", "uuid": "RINCON_B", "zoneName": "", "model": ""}]
         self.mod._read_arp_table = lambda: {"10.0.1.200": "00:0e:58:00:00:0a"}
         self.mod._resolve_mac_for_ip = lambda ip: ""
@@ -1893,7 +1906,7 @@ class TestSonosAdmin(unittest.TestCase):
         orig_scan = self.mod._ssdp_scan
         orig_arp = self.mod._read_arp_table
         orig_mac = self.mod._resolve_mac_for_ip
-        self.mod._ssdp_scan = lambda timeout_sec=4: [fake_hit]
+        self.mod._ssdp_scan = lambda timeout_sec=4, known=None: [fake_hit]
         self.mod._read_arp_table = lambda: {"10.0.0.77": "00:0e:58:aa:bb:cc"}
         self.mod._resolve_mac_for_ip = lambda ip: ""
         try:
@@ -2188,11 +2201,18 @@ class TestSonosAdmin(unittest.TestCase):
         Admin UI can show 'Living Room' instead of just an IP."""
         # Stub requests.get to return a synthetic XML.
         original = self.mod.requests.get
+        class _Raw:
+            def read(self, n, decode_content=False):
+                return ("<?xml version='1.0'?><root>"
+                        "<device><modelName>PLAY:5</modelName>"
+                        "<roomName>Living Room</roomName>"
+                        "<UDN>uuid:RINCON_AA</UDN></device></root>").encode()[:n]
+
         class _Resp:
-            text = ("<?xml version='1.0'?><root>"
-                    "<device><modelName>PLAY:5</modelName>"
-                    "<roomName>Living Room</roomName>"
-                    "<UDN>uuid:RINCON_AA</UDN></device></root>")
+            raw = _Raw()
+
+            def close(self):
+                pass
         try:
             self.mod.requests.get = lambda *a, **kw: _Resp()
             info = self.mod._fetch_device_info("http://10.0.0.1:1400/xml/device_description.xml")
@@ -6253,6 +6273,427 @@ class TestSonosSoundLogicModule(unittest.TestCase):
         # No SOAP because no host
         self.assertEqual(calls, [])
         self.assertEqual(fw.outputs["LastError"], b"NO_HOST_CONFIGURED")
+
+
+
+class TestScaleAndRobustness(unittest.TestCase):
+    """Large sites (schools, 100+ speakers, several VLANs / households):
+    bounded threads, spread polling, no spoofed events, topology-based
+    address refresh."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.modules.setdefault("requests", _make_requests_stub())
+        cls.player = load_module(PLAYER_PY, "sonos_player_22000_scale")
+        cls.admin = load_module(ADMIN_PY, "sonos_admin_22001_scale")
+        cls.sound = load_module(SOUND_PY, "sonos_sound_22002_scale")
+
+    def _player(self):
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        return fw, lm
+
+    # ----- Player: NOTIFY -------------------------------------------------
+
+    def test_notify_needs_own_sid_or_speaker_address(self):
+        fw, lm = self._player()
+        lm._host = "10.0.0.7"
+        applied = []
+        lm._apply_notify_parsed = lambda parsed: applied.append(parsed)
+        body = ("<e:propertyset xmlns:e=\"urn:schemas-upnp-org:event-1-0\"><e:property>"
+                "<LastChange>&lt;Event&gt;&lt;InstanceID val=&quot;0&quot;&gt;"
+                "&lt;TransportState val=&quot;PLAYING&quot;/&gt;"
+                "&lt;/InstanceID&gt;&lt;/Event&gt;</LastChange></e:property></e:propertyset>")
+        lm._sid_av = "uuid:MINE"
+        lm._dispatch_notify("av", body, "", "10.0.0.7")         # no SID
+        lm._dispatch_notify("av", body, "uuid:OTHER", "10.0.0.7")
+        self.assertEqual(applied, [])
+        lm._dispatch_notify("av", body, " uuid:MINE ", "10.0.0.99")
+        self.assertEqual(len(applied), 1)
+        # SUBSCRIBE still in flight (no SID yet): only from the speaker.
+        lm._sid_av = ""
+        lm._dispatch_notify("av", body, "uuid:X", "10.0.0.99")
+        lm._dispatch_notify("av", body, "uuid:X", "")
+        self.assertEqual(len(applied), 1)
+        lm._dispatch_notify("av", body, "uuid:X", "10.0.0.7")
+        self.assertEqual(len(applied), 2)
+
+    def test_notify_server_is_bounded(self):
+        srv = self.player._BoundedNotifyServer
+        self.assertLessEqual(srv.MAX_HANDLERS, 64)
+        self.assertGreaterEqual(srv.request_queue_size, 128)
+        self.assertTrue(srv.daemon_threads)
+        self.assertLessEqual(self.player.NOTIFY_MAX_BODY, 256 * 1024)
+
+    # ----- Player: bounded parallel work and peer cache -------------------
+
+    def test_parallel_runs_at_most_sixteen_at_once(self):
+        fw, lm = self._player()
+        lm._http_timeout_s = 2
+        lock = threading.Lock()
+        state = {"now": 0, "max": 0}
+
+        def work(i):
+            with lock:
+                state["now"] += 1
+                state["max"] = max(state["max"], state["now"])
+            time.sleep(0.02)
+            with lock:
+                state["now"] -= 1
+            if i == 7:
+                raise RuntimeError("boom")
+            return i * 2
+        items = list(range(150)) + [3, 3]
+        res = lm._parallel(work, items, default=-1)
+        self.assertLessEqual(state["max"], lm.PARALLEL_MAX)
+        self.assertGreater(state["max"], 1)
+        self.assertEqual(len(res), 150)
+        self.assertEqual(res[7], -1)
+        self.assertEqual(res[149], 298)
+        self.assertEqual(lm._parallel(work, [], default=-1), {})
+
+    def test_peer_cache_evicts_oldest_instead_of_clearing(self):
+        fw, lm = self._player()
+        now = time.monotonic()
+        for i in range(256):
+            lm._peer_cache["10.1.{}.{}".format(i // 200, i % 200)] = ("U%d" % i, now - 256 + i)
+        lm._fetch_device_xml = lambda ip: "<UDN>uuid:RINCON_NEW</UDN>"
+        self.assertTrue(lm._peer_ok("10.9.9.9", "RINCON_NEW"))
+        self.assertEqual(len(lm._peer_cache), 256)
+        self.assertNotIn("10.1.0.0", lm._peer_cache)     # the oldest
+        self.assertIn("10.1.0.1", lm._peer_cache)
+        self.assertIn("10.9.9.9", lm._peer_cache)
+
+    # ----- Player: timers ---------------------------------------------------
+
+    def test_first_tick_is_spread_and_marquee_only_when_needed(self):
+        ticks = set()
+        for _ in range(40):
+            fw, lm = self._player()
+            lm.on_init(make_player_inputs(host="10.0.0.1"), {})
+            self.assertTrue(5 <= fw.timers["Tick"] <= 65, fw.timers["Tick"])
+            ticks.add(fw.timers["Tick"])
+            self.assertNotIn("Marquee", fw.timers)
+        self.assertGreater(len(ticks), 1)
+        lm._max_text_length = 10
+        lm._publish_text("Title", "short")
+        self.assertNotIn("Marquee", fw.timers)
+        lm._publish_text("Title", "a title that is far too long")
+        self.assertEqual(fw.timers.get("Marquee"), 1)
+        # The timer runs, re-arms while the text still scrolls ...
+        fw.timers.clear()
+        lm.on_timer(StubSlots({"Tick": StubSlot(0), "Marquee": StubSlot(1, changed=True)}))
+        self.assertEqual(fw.timers.get("Marquee"), 1)
+        # ... and stops once nothing is too long any more.
+        lm._publish_text("Title", "short")
+        fw.timers.clear()
+        lm.on_timer(StubSlots({"Tick": StubSlot(0), "Marquee": StubSlot(1, changed=True)}))
+        self.assertNotIn("Marquee", fw.timers)
+        # Not armed twice while already pending.
+        lm._publish_text("Title", "a title that is far too long")
+        fw.timers.clear()
+        lm._publish_text("Title", "another title that is far too long")
+        self.assertNotIn("Marquee", fw.timers)
+
+    # ----- Sound ----------------------------------------------------------
+
+    def _sound(self):
+        fw = StubFramework()
+        lm = self.sound.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._host = "10.0.0.5"
+        return fw, lm
+
+    def test_sound_first_tick_is_spread(self):
+        ticks = set()
+        for _ in range(40):
+            fw, lm = self._sound()
+            lm.on_init(make_sound_inputs(host="10.0.0.5"), {})
+            self.assertTrue(5 <= fw.timers["Tick"] <= 65)
+            ticks.add(fw.timers["Tick"])
+        self.assertGreater(len(ticks), 1)
+
+    def test_sound_unsupported_eq_is_asked_again_only_now_and_then(self):
+        fw, lm = self._sound()
+        calls = []
+
+        def soap(svc, action, env, *a, **kw):
+            calls.append(env)
+            if "NightMode" in env:
+                return False, "", "402"
+            return True, "<CurrentValue>1</CurrentValue>", ""
+        lm._soap = soap
+        lm._poll_no = 1
+        self.assertEqual(lm._get_eq("NightMode")[2], "402")
+        self.assertTrue(lm._get_eq("DialogLevel")[0])
+        for n in range(2, 2 + lm.EQ_RETRY_POLLS - 1):
+            lm._poll_no = n
+            self.assertEqual(lm._get_eq("NightMode"), (False, "", "UNSUPPORTED"))
+        self.assertEqual(sum("NightMode" in c for c in calls), 1)
+        lm._poll_no = 1 + lm.EQ_RETRY_POLLS
+        lm._get_eq("NightMode")
+        self.assertEqual(sum("NightMode" in c for c in calls), 2)
+        # A network error is not "unsupported".
+        lm._eq_unsupported.clear()
+        lm._soap = lambda *a, **kw: (False, "", "UNREACHABLE")
+        lm._get_eq("NightMode")
+        self.assertEqual(lm._eq_unsupported, {})
+
+    def test_sound_battery_404_is_remembered(self):
+        fw, lm = self._sound()
+        gets = []
+
+        class _R:
+            status_code = 404
+            text = ""
+        req = self.sound.requests
+        orig = req.get
+        req.get = lambda *a, **k: gets.append(a) or _R()
+        try:
+            lm._poll_no = 1
+            self.assertEqual(lm._fetch_battery_status(), (None, None))
+            lm._poll_no = 5
+            self.assertEqual(lm._fetch_battery_status(), (None, None))
+            self.assertEqual(len(gets), 1)
+            lm._poll_no = 1 + lm.EQ_RETRY_POLLS
+            lm._fetch_battery_status()
+            self.assertEqual(len(gets), 2)
+            # A new speaker starts without the mark.
+            lm._forget_speaker()
+            lm._poll_no += 1
+            lm._fetch_battery_status()
+            self.assertEqual(len(gets), 3)
+        finally:
+            req.get = orig
+
+    # ----- Admin ----------------------------------------------------------
+
+    def setUp(self):
+        with self.admin._registry_lock:
+            self.admin._players.clear()
+
+    def test_admin_http_server_takes_a_school_bell(self):
+        srv = self.admin._BoundedHTTPServer
+        self.assertGreaterEqual(srv.MAX_HANDLERS, 64)
+        self.assertGreaterEqual(srv.request_queue_size, 128)
+        self.assertGreaterEqual(srv.SLOT_WAIT_S, 10)
+
+    def _fake_ssdp(self, replies):
+        mod = self
+
+        class _Sock:
+            sent = []
+
+            def __init__(s, *a):
+                pass
+
+            def setsockopt(s, *a):
+                pass
+
+            def settimeout(s, *a):
+                pass
+
+            def sendto(s, msg, addr):
+                _Sock.sent.append(msg)
+
+            def close(s):
+                pass
+
+            def recvfrom(s, n):
+                if replies:
+                    return replies.pop(0)
+                raise mod.admin.socket.timeout()
+        return _Sock
+
+    @staticmethod
+    def _reply(ip, uuid, location="http://10.6.6.6:80/evil.xml"):
+        return (("HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:device:ZonePlayer:1\r\n"
+                 "USN: uuid:{}::urn:schemas-upnp-org:device:ZonePlayer:1\r\n"
+                 "LOCATION: {}\r\n\r\n").format(uuid, location).encode(), (ip, 1900))
+
+    def test_ssdp_ignores_location_and_skips_known_speakers(self):
+        adm = self.admin
+        replies = [self._reply("10.0.0.5", "RINCON_000E58AABBCC01400"),
+                   self._reply("10.0.0.6", "RINCON_000E58AABBCC01401")]
+        sock = self._fake_ssdp(replies)
+        fetched = []
+        orig = adm.socket.socket, adm._fetch_device_info
+        adm.socket.socket = sock
+        adm._fetch_device_info = lambda loc: fetched.append(loc) or {
+            "model": "One", "zoneName": "Lokaal 1", "uuid": "RINCON_000E58AABBCC01401"}
+        try:
+            out = adm._ssdp_scan(timeout_sec=0.3,
+                                 known={"RINCON_000E58AABBCC01400": "10.0.0.5"})
+        finally:
+            adm.socket.socket, adm._fetch_device_info = orig
+        self.assertEqual(fetched, ["http://10.0.0.6:1400/xml/device_description.xml"])
+        self.assertEqual(sorted(d["ip"] for d in out), ["10.0.0.5", "10.0.0.6"])
+        # ssdp:all only as a fallback: answers came, so it was not sent.
+        self.assertFalse(any(b"ssdp:all" in m for m in sock.sent))
+
+    def test_ssdp_all_is_the_fallback_and_found_is_capped(self):
+        adm = self.admin
+        sock = self._fake_ssdp([])
+        orig = adm.socket.socket
+        adm.socket.socket = sock
+        try:
+            self.assertEqual(adm._ssdp_scan(timeout_sec=1.2), [])
+        finally:
+            adm.socket.socket = orig
+        self.assertTrue(any(b"ssdp:all" in m for m in sock.sent))
+        replies = [self._reply("10.1.{}.{}".format(i // 250, i % 250 + 1),
+                               "RINCON_{:012X}01400".format(i)) for i in range(600)]
+        sock = self._fake_ssdp(replies)
+        orig = adm.socket.socket, adm._fetch_device_info
+        adm.socket.socket = sock
+        adm._fetch_device_info = lambda loc: {}
+        try:
+            out = adm._ssdp_scan(timeout_sec=1.0)
+        finally:
+            adm.socket.socket, adm._fetch_device_info = orig
+        self.assertEqual(len(out), adm.SSDP_MAX_FOUND)
+
+    def test_device_description_size_is_capped(self):
+        adm = self.admin
+
+        class _Raw:
+            def read(self, n, decode_content=False):
+                return b"<UDN>uuid:RINCON_AA</UDN>" + b" " * n
+
+        class _Resp:
+            raw = _Raw()
+
+            def close(self):
+                pass
+        orig = adm.requests.get
+        adm.requests.get = lambda *a, **k: _Resp()
+        try:
+            info = adm._fetch_device_info("http://10.0.0.1:1400/xml/device_description.xml")
+        finally:
+            adm.requests.get = orig
+        self.assertEqual(info["uuid"], "")
+
+    def test_topology_parses_addresses_names_and_hidden(self):
+        adm = self.admin
+        state = ('<ZoneGroupState><ZoneGroups><ZoneGroup Coordinator="RINCON_A">'
+                 '<ZoneGroupMember UUID="RINCON_A" Location="http://10.2.0.5:1400/xml/device_description.xml" '
+                 'ZoneName="Aula &amp; Hal"><Satellite UUID="RINCON_SUB" '
+                 'Location="http://10.2.0.6:1400/xml/device_description.xml" ZoneName="Aula" Invisible="1"/>'
+                 '</ZoneGroupMember></ZoneGroup></ZoneGroups></ZoneGroupState>')
+        esc = state.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+        class _Resp:
+            status_code = 200
+            text = "<s:Envelope><ZoneGroupState>" + esc + "</ZoneGroupState></s:Envelope>"
+        orig = adm.requests.post
+        adm.requests.post = lambda *a, **k: _Resp()
+        try:
+            topo = adm._fetch_topology("10.2.0.5")
+            hidden = adm._fetch_hidden_uuids("10.2.0.5")
+        finally:
+            adm.requests.post = orig
+        self.assertEqual(topo["RINCON_A"], {"ip": "10.2.0.5", "zoneName": "Aula & Hal", "hidden": False})
+        self.assertEqual(topo["RINCON_SUB"]["ip"], "10.2.0.6")
+        self.assertTrue(topo["RINCON_SUB"]["hidden"])
+        self.assertEqual(hidden, {"RINCON_SUB"})
+
+    def test_topologies_of_several_households_are_merged(self):
+        adm = self.admin
+        households = {
+            "10.0.0.1": {"RINCON_A": {"ip": "10.0.0.1", "zoneName": "A", "hidden": False},
+                         "RINCON_A2": {"ip": "10.0.0.2", "zoneName": "A2", "hidden": False}},
+            "10.0.0.2": {"RINCON_A": {"ip": "10.0.0.1", "zoneName": "A", "hidden": False}},
+            "10.5.0.1": {"RINCON_B": {"ip": "10.5.0.1", "zoneName": "B", "hidden": False},
+                         "RINCON_BSUB": {"ip": "10.5.0.9", "zoneName": "B", "hidden": True}},
+        }
+        asked = []
+        orig = adm._fetch_topology
+        adm._fetch_topology = lambda ip, timeout=3: asked.append(ip) or households.get(ip)
+        try:
+            topo = adm._read_topologies(["10.0.0.1", "10.0.0.2", "10.9.9.9", "10.5.0.1"],
+                                        {"RINCON_A", "RINCON_A2", "RINCON_B"})
+            self.assertEqual(set(topo), {"RINCON_A", "RINCON_A2", "RINCON_B", "RINCON_BSUB"})
+            # 10.0.0.2 is covered by the first household: not asked.
+            self.assertEqual(asked, ["10.0.0.1", "10.9.9.9", "10.5.0.1"])
+            asked[:] = []
+            adm._read_topologies(["10.9.9.%d" % i for i in range(40)], {"RINCON_GONE"})
+            self.assertEqual(len(asked), 12)
+        finally:
+            adm._fetch_topology = orig
+
+    def test_speaker_in_other_vlan_gets_new_address_from_topology(self):
+        """DHCP gave a speaker in another VLAN (no SSDP there) a new
+        address: the topology read through a reachable speaker finds
+        it; it is taken only after the speaker at the new address names
+        itself with the same UDN. New speakers of the household are
+        added the same way."""
+        adm = self.admin
+        with adm._registry_lock:
+            adm._players.update({
+                "RINCON_A": {"id": "RINCON_A", "name": "", "uuid": "RINCON_A", "ip": "10.0.0.1",
+                             "mac": "", "zoneName": "Aula", "source": "ssdp"},
+                "RINCON_V": {"id": "RINCON_V", "name": "Lokaal 12", "uuid": "RINCON_V",
+                             "ip": "10.20.0.50", "mac": "", "zoneName": "L12", "source": "manual"},
+                "RINCON_W": {"id": "RINCON_W", "name": "", "uuid": "RINCON_W",
+                             "ip": "10.20.0.60", "mac": "", "zoneName": "L13", "source": "ssdp"},
+            })
+        topo = {"RINCON_A": {"ip": "10.0.0.1", "zoneName": "Aula", "hidden": False},
+                "RINCON_V": {"ip": "10.20.0.77", "zoneName": "Lokaal 12 (nieuw)", "hidden": False},
+                "RINCON_W": {"ip": "10.20.0.88", "zoneName": "L13", "hidden": False},
+                "RINCON_N": {"ip": "10.20.0.99", "zoneName": "Gym", "hidden": False},
+                "RINCON_S": {"ip": "10.20.0.98", "zoneName": "Gym", "hidden": True}}
+        udn = {"10.20.0.77": "RINCON_V", "10.20.0.88": "RINCON_SOMEONE_ELSE",
+               "10.20.0.99": "RINCON_N", "10.20.0.98": "RINCON_S"}
+        orig = (adm._ssdp_scan, adm._read_arp_table, adm._resolve_mac_for_ip,
+                adm._fetch_topology, adm._fetch_device_info)
+        adm._ssdp_scan = lambda timeout_sec=4, known=None: [
+            {"ip": "10.0.0.1", "uuid": "RINCON_A", "model": "", "zoneName": ""}]
+        adm._read_arp_table = lambda: {}
+        adm._resolve_mac_for_ip = lambda ip: ""
+        adm._fetch_topology = lambda ip, timeout=3: topo if ip == "10.0.0.1" else None
+        adm._fetch_device_info = lambda loc: {
+            "uuid": udn.get(loc.split("//")[1].split(":")[0], ""), "model": "Era 100", "zoneName": ""}
+        try:
+            out = adm.scan_and_merge(timeout_sec=0)
+        finally:
+            (adm._ssdp_scan, adm._read_arp_table, adm._resolve_mac_for_ip,
+             adm._fetch_topology, adm._fetch_device_info) = orig
+        with adm._registry_lock:
+            p = dict(adm._players)
+        self.assertEqual(out[0]["zoneName"], "Aula")          # filled from topology
+        self.assertEqual(p["RINCON_V"]["ip"], "10.20.0.77")
+        self.assertEqual(p["RINCON_V"]["zoneName"], "Lokaal 12 (nieuw)")
+        self.assertEqual(p["RINCON_V"]["source"], "manual")
+        self.assertEqual(p["RINCON_V"]["name"], "Lokaal 12")
+        self.assertEqual(p["RINCON_W"]["ip"], "10.20.0.60")    # UDN did not match
+        self.assertEqual(p["RINCON_N"]["ip"], "10.20.0.99")
+        self.assertEqual(p["RINCON_N"]["zoneName"], "Gym")
+        self.assertNotIn("RINCON_S", p)                         # hidden: not added
+
+    def test_players_list_leaves_out_preset_metadata(self):
+        adm = self.admin
+        with adm._registry_lock:
+            adm._players["RINCON_A"] = {
+                "id": "RINCON_A", "name": "", "uuid": "RINCON_A", "ip": "10.0.0.1",
+                "presets": [{"slot": 1, "name": "Spotify", "uri": "x-sonos-spotify:abc",
+                             "metadata": "<DIDL-Lite>" + "x" * 500 + "</DIDL-Lite>"},
+                            {"slot": 2, "name": "Radio", "uri": "x-rincon-mp3radio://r"}]}
+        lm = adm.LogicModule(StubFramework())
+        r = lm.api_list_players()
+        pr = {p["slot"]: p for p in r["players"][0]["presets"]}
+        self.assertEqual(pr[1]["metadata"], "")
+        self.assertTrue(pr[1]["hasMeta"])
+        self.assertFalse(pr[2]["hasMeta"])
+        with adm._registry_lock:
+            self.assertTrue(adm._players["RINCON_A"]["presets"][0]["metadata"])
+        # Renaming in the UI (name + uri only) keeps the stored metadata.
+        lm._sync_async = lambda: None
+        lm.api_set_player_preset("RINCON_A", 1, {"name": "Spotify 2", "uri": "x-sonos-spotify:abc"})
+        with adm._registry_lock:
+            kept = [p for p in adm._players["RINCON_A"]["presets"] if p["slot"] == 1][0]
+        self.assertTrue(kept["metadata"].startswith("<DIDL-Lite>"))
+        self.assertEqual(kept["name"], "Spotify 2")
 
 
 if __name__ == "__main__":
