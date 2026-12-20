@@ -282,6 +282,22 @@ event (or, without events, for the next poll):
   right after goes to this speaker and not to the group it just left.
 - On a Host change, commands still queued for the old speaker are
   dropped (Player and Sound), together with everything learned about it.
+  In the Sound block a poll or command still running for the old room
+  stops at its next request and its results are discarded (host
+  generation), and the quick re-poll for the new room is retried when
+  that old poll was still busy.
+- Sleep timer and crossfade (Sound) read the group membership right
+  before they are sent: "ungroup the bedroom + sleep timer" in one
+  scene must not stop the group the bedroom just left.
+- A setting the speaker refuses (night mode on a One, no Sub, no
+  battery) shows 0 instead of the value of the speaker the Host named
+  before. A group volume read without a fresh snapshot (rooms at 0) is
+  neither shown nor used as echo reference.
+- The UUID for queue / TV-input URIs is taken from the Admin record each
+  time: a speaker replaced under the same name has a new one there.
+- Percentages from a DPT 5.001 group address (32.94 for 33) are rounded,
+  not truncated — the echo of the block's own Volume output no longer
+  comes back as a command one step lower.
 - Event subscriptions are renewed one poll tick early and live at least
   two ticks, whatever PollInterval and SubTimeout are set to. After a
   speaker was unreachable the subscriptions are renewed, not replaced:
@@ -322,6 +338,22 @@ household are added the same way. So in a VLAN without multicast,
 adding one speaker by IP is enough; the rest of its household follows
 at the next scan. Satellites/Subs are flagged per household; a
 household that could not be read does not clear its flags.
+
+The topology is read from the speakers that answered last time first,
+then those that answered SSDP just now, then the rest of the registry in
+random order, with a short connect timeout — speakers switched off for
+the holidays cannot use up the 15 s budget on every scan. Each read is
+capped in size (4 MB) and in total time, not only per network read.
+A record added by IP while its speaker was off (no UUID yet) is
+completed from the topology instead of getting a twin.
+
+**Removed stays removed.** A player removed in the web UI is remembered
+(by UUID, persisted, at most 512) and not added again by SSDP or the
+topology; adding it by IP brings it back.
+
+**Ports.** When 8080 is taken the Admin falls back to 8090–8092, not
+8081–8083: those belong to the Player blocks' NOTIFY listener, and an
+Admin on 8081 pushed the listener to a port the firewall may not open.
 
 **Fewer requests per scan.** `ssdp:all` (about 20 replies per
 speaker) is only sent when the specific Sonos search got no answer.

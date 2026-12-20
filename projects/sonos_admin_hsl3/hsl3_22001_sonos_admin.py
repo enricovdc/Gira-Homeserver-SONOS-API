@@ -31,6 +31,7 @@ input is the new ``DiscoveryTimeout``.
 """
 
 import json
+import random
 import re
 import socket
 import threading
@@ -42,7 +43,11 @@ import requests
 
 
 ADMIN_PORT_DEFAULT = 8080
-ADMIN_PORT_MAX = 8083  # Try 8080..8083 before giving up
+# Fallbacks when E2 / 8080 is taken. Not 8081-8083: those are the
+# Player blocks' NOTIFY listener ports, and an Admin sitting on 8081
+# pushed the listener to 8082 — closed on sites that open only 8081
+# from the speaker VLANs.
+ADMIN_PORT_FALLBACKS = (8090, 8091, 8092)
 # The HomeServer's own start page (/main-site/hs.js) has a built-in
 # "Manage Sonos Favorites" tile. It sends HEAD /sonos/ through the HS
 # forwarding and shows the tile when the answer is 501 with "Sonos" in
@@ -69,7 +74,9 @@ SSDP_TARGETS = [
 SSDP_FALLBACK_TARGET = "ssdp:all"
 SSDP_MAX_FOUND = 512          # replies kept per scan (spoofed floods)
 DESCRIPTION_MAX_BYTES = 256 * 1024
+TOPOLOGY_MAX_BYTES = 4 * 1024 * 1024   # a 300-speaker household is ~1 MB
 DISCOVERY_WORKERS = 16
+IGNORED_MAX = 512
 
 # Sonos Cloud Control API OAuth endpoints. The LBS only collects + stores
 # tokens; actual cloud API calls are out of scope for this module and
@@ -156,6 +163,7 @@ _FORWARD_HEADERS = ("X-Forwarded-For", "X-Forwarded-Host",
                     "X-Forwarded-Proto", "Forwarded", "X-Real-IP")
 
 _web_access = {"pwHash": "", "salt": "", "hosts": ""}   # persisted in the envelope
+_ignored = {}     # uuid -> removed at (epoch): not re-added by scans
 # Host names a LAN browser may use for the admin page without being
 # listed explicitly (DNS-rebinding guard, see host_allowed()).
 _LOCAL_HOST_SUFFIXES = (".local", ".lan", ".home", ".home.arpa", ".fritz.box",
@@ -1016,6 +1024,36 @@ def _parallel_map(fn, items, deadline_s):
         return dict(res)
 
 
+def _read_capped(resp, limit, deadline_s):
+    """Body of a streamed requests response, or None when it is larger
+    than ``limit`` or takes longer than ``deadline_s`` in total.
+    requests' timeout applies per read: a device sending a byte every
+    second would otherwise hold the (single) scan thread for hours."""
+    timer = threading.Timer(deadline_s, resp.close)
+    timer.daemon = True
+    timer.start()
+    end = time.monotonic() + deadline_s
+    chunks, total = [], 0
+    try:
+        while True:
+            chunk = resp.raw.read(65536, decode_content=True)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit or time.monotonic() > end:
+                return None
+            chunks.append(chunk)
+    except Exception:
+        return None
+    finally:
+        timer.cancel()
+        try:
+            resp.close()
+        except Exception:
+            pass
+    return b"".join(chunks)
+
+
 def _ssdp_scan(timeout_sec=4, known=None):
     """``known``: {uuid: ip} already in the registry. Their device
     description is only fetched again when the address changed (room
@@ -1118,12 +1156,9 @@ def _fetch_device_info(location):
     <roomName>...</roomName> in /xml/device_description.xml. Returns an
     empty dict on failure so discovery still works for offline players."""
     try:
-        resp = requests.get(location, timeout=2, stream=True)
-        try:
-            raw = resp.raw.read(DESCRIPTION_MAX_BYTES + 1, decode_content=True) or b""
-        finally:
-            resp.close()
-        if len(raw) > DESCRIPTION_MAX_BYTES:
+        resp = requests.get(location, timeout=(1.5, 2), stream=True)
+        raw = _read_capped(resp, DESCRIPTION_MAX_BYTES, 4.0)
+        if raw is None:
             return {"model": "", "zoneName": "", "uuid": ""}
         text = raw.decode("utf-8", "replace")
     except Exception:
@@ -1160,25 +1195,36 @@ def _fetch_hidden_uuids(ip, timeout=3):
     return {u for u, t in topo.items() if t["hidden"]}
 
 
-def _fetch_topology(ip, timeout=3):
+def _fetch_topology(ip, timeout=3, deadline_s=8.0):
     """The household as one speaker sees it (GetZoneGroupState):
     {uuid: {"ip", "zoneName", "hidden"}} for every member, or None.
     One call covers every speaker of that Sonos household, including
     those in other subnets/VLANs where SSDP does not reach — which is
-    how their new address is found after a DHCP change."""
+    how their new address is found after a DHCP change. Size and
+    total time are capped (see _read_capped)."""
     try:
         resp = requests.post(
             "http://{}:1400/ZoneGroupTopology/Control".format(ip),
             data=_ZGT_ENV.encode("utf-8"),
             headers={"Content-Type": 'text/xml; charset="utf-8"',
                      "SOAPACTION": '"urn:schemas-upnp-org:service:ZoneGroupTopology:1#GetZoneGroupState"'},
-            timeout=timeout,
+            # Short connect timeout: a switched-off speaker (holidays,
+            # nights) must not eat the scan's time budget.
+            timeout=(1.5, timeout),
+            stream=True,
         )
     except Exception:
         return None
     if not (200 <= resp.status_code < 300):
+        try:
+            resp.close()
+        except Exception:
+            pass
         return None
-    state = _unescape_xml(resp.text or "")
+    raw = _read_capped(resp, TOPOLOGY_MAX_BYTES, max(1.0, deadline_s))
+    if raw is None:
+        return None
+    state = _unescape_xml(raw.decode("utf-8", "replace"))
     out = {}
     for m in re.finditer(r"<(?:ZoneGroupMember|Satellite)\s([^>]*)>", state):
         if len(out) >= SSDP_MAX_FOUND:
@@ -1204,11 +1250,14 @@ def _read_topologies(candidate_ips, wanted_uuids, max_attempts=12, budget_s=15.0
     satellites / Subs of the others and their address changes.
     Bounded in attempts and time: a registry entry of a speaker that
     no longer exists is never covered and must not stretch the scan."""
+    global _topology_sources
     topo = {}
+    sources = []
     attempts = 0
     end = time.monotonic() + budget_s
     for ip in candidate_ips:
-        if not ip or attempts >= max_attempts or time.monotonic() > end:
+        left = end - time.monotonic()
+        if not ip or attempts >= max_attempts or left <= 0:
             break
         if topo and all(u in topo for u in wanted_uuids):
             break
@@ -1216,10 +1265,39 @@ def _read_topologies(candidate_ips, wanted_uuids, max_attempts=12, budget_s=15.0
         if any(t["ip"] == ip for t in topo.values()):
             continue
         attempts += 1
-        t = _fetch_topology(ip)
+        t = _fetch_topology(ip, deadline_s=min(8.0, left))
         if t:
             topo.update(t)
+            sources.append(ip)
+    if sources:
+        _topology_sources = sources
     return topo
+
+
+def _topology_candidates(fresh_ips, known_ips):
+    """Order in which speakers are asked for their household: those
+    that answered last scan, then those that answered SSDP just now,
+    then the rest of the registry in random order — so speakers that
+    are switched off cannot use up the time budget on every scan in
+    the same fixed order."""
+    rest = [ip for ip in known_ips if ip]
+    random.shuffle(rest)
+    pool = set(fresh_ips) | set(rest)
+    first = [ip for ip in _topology_sources if ip in pool]
+    return list(dict.fromkeys(first + list(fresh_ips) + rest))
+
+
+_topology_sources = []     # IPs whose topology read worked last scan
+
+
+def _ignore_uuid(uuid):
+    """Remember a player the user removed: scans do not add it again
+    (it can be added back by hand). Caller holds _registry_lock."""
+    if not uuid:
+        return
+    _ignored[uuid] = time.time()
+    while len(_ignored) > IGNORED_MAX:
+        del _ignored[min(_ignored, key=_ignored.get)]
 
 
 def scan_and_merge(timeout_sec=4):
@@ -1229,6 +1307,10 @@ def scan_and_merge(timeout_sec=4):
     with _registry_lock:
         known = {p.get("uuid"): p.get("ip") for p in _players.values()
                  if p.get("uuid") and p.get("ip")}
+        # Records added by IP while the speaker did not answer have no
+        # UUID yet: their address is still worth asking.
+        no_uuid_ips = [p.get("ip") for p in _players.values()
+                       if not p.get("uuid") and p.get("ip")]
     discovered = _ssdp_scan(timeout_sec, known)
     arp = _read_arp_table()
     # Pre-resolve every MAC OUTSIDE the registry lock. _resolve_mac_for_ip
@@ -1245,8 +1327,9 @@ def scan_and_merge(timeout_sec=4):
     # One topology read per household, through the speakers found now
     # and those already known (other VLANs answer no SSDP).
     wanted = {d["uuid"] for d in discovered if d["uuid"]} | set(known)
-    cand = [d["ip"] for d in discovered] + [ip for ip in known.values()]
-    topo = _read_topologies(list(dict.fromkeys(cand)), wanted)
+    cand = _topology_candidates([d["ip"] for d in discovered],
+                                list(known.values()) + no_uuid_ips)
+    topo = _read_topologies(cand, wanted)
     hidden = {u for u, t in topo.items() if t["hidden"]} if topo else None
     now = time.time()
     with _registry_lock:
@@ -1311,6 +1394,10 @@ def scan_and_merge(timeout_sec=4):
             # device is reclaimed by its own match. A later pass picks
             # up the real speaker's new IP via its own UUID.
             is_hidden = bool(hidden) and d["uuid"] in hidden
+            if existing is None and d["uuid"] in _ignored:
+                continue        # removed by the user
+            if existing is not None:
+                _ignored.pop(d["uuid"], None)   # added back by hand
             if existing is None and is_hidden:
                 # Don't add satellites / Subs / Boosts as players. They
                 # still count in the raw scan list (DiscoveredPlayers).
@@ -1376,7 +1463,9 @@ def _merge_topology(topo, seen_by_ssdp, now):
                 continue
             pid = by_uuid.get(uuid)
             if pid is None:
-                if not t["hidden"]:
+                bare = any(not p.get("uuid") and not p.get("mac")
+                           and p.get("ip") == t["ip"] for p in _players.values())
+                if not t["hidden"] and (uuid not in _ignored or bare):
                     todo.append((uuid, t))
                 continue
             rec = _players[pid]
@@ -1401,6 +1490,20 @@ def _merge_topology(topo, seen_by_ssdp, now):
             if info.get("uuid") != uuid:
                 continue        # address not confirmed: leave as is
             pid = by_uuid.get(uuid)
+            if pid is None:
+                # A record added by IP that never learned its UUID (the
+                # speaker was off then): it is this speaker — keep its
+                # name and presets instead of adding a second record.
+                pid = next((k for k, p in _players.items()
+                            if not p.get("uuid") and not p.get("mac")
+                            and p.get("ip") == t["ip"]), None)
+                if pid is not None:
+                    _players[pid]["uuid"] = uuid
+                    _ignored.pop(uuid, None)    # added back by hand
+                    if not _players[pid].get("zoneName"):
+                        _players[pid]["zoneName"] = t["zoneName"] or info.get("zoneName", "")
+            if pid is None and uuid in _ignored:
+                continue
             if pid is None:
                 _players[uuid] = {
                     "id": uuid, "name": "", "zoneName": t["zoneName"] or info.get("zoneName", ""),
@@ -2197,12 +2300,24 @@ async function refreshPlayers() {
   if (r.presetSlots) _presetSlots = r.presetSlots;
   const presetSlots = _presetSlots;
   const list = document.getElementById('players');
+  // Keep what the user had open (advanced overrides, presets, a
+  // Favorites browse): adding a favourite or a slot refreshes the list.
+  const prevOpen = {};
+  for (const c of list.querySelectorAll('.player-card[data-pid]')) {
+    const tun = c.querySelector('details.pc-tunables');
+    const pre = c.querySelector('details.pc-presets');
+    prevOpen[c.dataset.pid] = {
+      tun: !!(tun && tun.open), pre: !!(pre && pre.open),
+      favs: c.querySelector('.pc-favs'),
+    };
+  }
   list.innerHTML = '';
   for (const p of r.players) {
     const zone = p.zoneName || '';
     const uuid = p.uuid || '';
     const card = document.createElement('div');
     card.className = 'player-card';
+    card.dataset.pid = p.id;
     card.dataset.search = [zone, p.name, p.ip, p.model, uuid].join(' ').toLowerCase();
     // The UUID itself is the "Use as Host" affordance: click to copy
     // into the clipboard for pasting into the Sonos Player block's
@@ -2292,6 +2407,14 @@ async function refreshPlayers() {
         renderPlayerPresets(p) +
       '</details>' +
       '<div class="pc-favs" id="favs-' + esc(p.id) + '"></div>';
+    const prev = prevOpen[p.id];
+    if (prev) {
+      if (prev.tun) card.querySelector('details.pc-tunables').open = true;
+      if (prev.pre) card.querySelector('details.pc-presets').open = true;
+      if (prev.favs && prev.favs.childNodes.length) {
+        card.querySelector('.pc-favs').replaceWith(prev.favs);
+      }
+    }
     list.appendChild(card);
   }
   if (r.players.length === 0) {
@@ -2707,7 +2830,7 @@ document.addEventListener('click', async (ev) => {
   const t = ev.target;
   try {
     if (t.dataset.delPlayer) {
-      if (!confirm('Remove player?')) return;
+      if (!confirm('Remove player? Scans will not add it again; to bring it back, add it by IP.')) return;
       await api('DELETE', '/api/players/' + encodeURIComponent(t.dataset.delPlayer));
       refreshAll();
     }
@@ -3415,15 +3538,16 @@ class _AdminHandler(BaseHTTPRequestHandler):
         return None
 
     def _session_token(self):
+        # Parsed by hand: SimpleCookie stops at the first cookie it
+        # cannot parse (JSON, spaces, quotes — other apps on the
+        # HomeServer's origin set such cookies), which hid the session
+        # cookie and looped back to the login page.
         raw = self.headers.get("Cookie") or ""
-        try:
-            from http.cookies import SimpleCookie
-            c = SimpleCookie()
-            c.load(raw)
-            m = c.get(SESSION_COOKIE)
-            return m.value if m is not None else ""
-        except Exception:
-            return ""
+        for part in raw.split(";"):
+            name, sep, value = part.strip().partition("=")
+            if sep and name.strip() == SESSION_COOKIE:
+                return value.strip().strip('"')
+        return ""
 
     def _cookie_header(self, value, max_age):
         parts = ["{}={}".format(SESSION_COOKIE, value), "Path=/",
@@ -4218,7 +4342,7 @@ class LogicModule:
         candidates = []
         if preferred_port:
             candidates.append(preferred_port)
-        for p in range(ADMIN_PORT_DEFAULT, ADMIN_PORT_MAX + 1):
+        for p in (ADMIN_PORT_DEFAULT,) + ADMIN_PORT_FALLBACKS:
             if p != preferred_port:
                 candidates.append(p)
         candidates.append(0)  # ephemeral
@@ -4260,7 +4384,7 @@ class LogicModule:
     def _reclaim_dest_port(self):
         """Move back to E2's port once it is free. At startup right
         after a project upload the previous instance can still hold it
-        for a moment, and the server falls back to 8081.. — without
+        for a moment, and the server falls back to 8090.. — without
         this it stayed there until the next restart, while the HS
         forwarding (/sonos/) and the start page tile point at E2."""
         want = int(self.web_dest_port or 0)
@@ -4505,7 +4629,7 @@ class LogicModule:
                                   "not loading and not overwriting it")
             except Exception:
                 pass
-            players_data = stations_data = groups_data = []
+            players_data = stations_data = groups_data = ignored_data = []
             cloud_data = defaults_data = access_data = {}
             sounds_data = _safe_json(_read_str("PersistedSounds"), [])
         elif isinstance(envelope, dict):
@@ -4515,6 +4639,7 @@ class LogicModule:
             cloud_data    = envelope.get("cloud", {})
             defaults_data = envelope.get("defaults", {})
             access_data   = envelope.get("access", {})
+            ignored_data  = envelope.get("ignored", [])
             # Sounds live in their own store; an envelope written by the
             # short-lived build that bundled them is still honoured.
             self._loaded_core_raw = raw_envelope
@@ -4536,6 +4661,7 @@ class LogicModule:
             defaults_data = _safe_json(_read_str("PersistedPlayerDefaults"), {})
             sounds_data   = _safe_json(_read_str("PersistedSounds"), [])
             access_data   = {}
+            ignored_data  = []
             # Once the envelope is written the legacy stores are dead
             # data; clear them so a later envelope problem can never
             # bring this old state back.
@@ -4543,6 +4669,11 @@ class LogicModule:
                 _read_str(k).strip() for k in _LEGACY_STORES)
 
         with _registry_lock:
+            if isinstance(ignored_data, list):
+                now = time.time()
+                for u in ignored_data[:IGNORED_MAX]:
+                    if isinstance(u, str) and u:
+                        _ignored[u] = now
             if isinstance(players_data, list):
                 for rec in players_data:
                     if isinstance(rec, dict) and rec.get("id"):
@@ -4637,6 +4768,7 @@ class LogicModule:
                 "cloud":    dict(_cloud),
                 "defaults": dict(_player_defaults),
                 "access":   dict(_web_access),
+                "ignored":  sorted(_ignored),
             }
             # Uploaded sounds go to their own store: they can be megabytes
             # of base64, and keeping them out of the envelope means a
@@ -4865,6 +4997,8 @@ class LogicModule:
                 pass
         new_id = uuid or mac or ip
         with _registry_lock:
+            # Added by hand: scans may find it again.
+            _ignored.pop(uuid, None)
             # Re-adding a speaker that's already known (by id, UUID or
             # MAC) must update it in place: replacing the record would
             # silently wipe its per-player presets, custom name and
@@ -4908,6 +5042,9 @@ class LogicModule:
         with _registry_lock:
             removed = _players.pop(pid, None)
             if removed is not None:
+                # Otherwise the next scan (SSDP, or the household
+                # topology for other VLANs) adds it straight back.
+                _ignore_uuid(removed.get("uuid") or "")
                 # Group presets must not keep pointing at it: forming
                 # such a group would fail or (master) do nothing at all.
                 for gid in list(_groups):

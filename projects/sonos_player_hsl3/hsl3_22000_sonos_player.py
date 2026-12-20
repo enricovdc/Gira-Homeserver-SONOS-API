@@ -1274,6 +1274,7 @@ class LogicModule:
         self._vol_step = 2
         self._out_cache = {}
         self._peer_cache = {}      # other speaker ip -> (uuid, verified at)
+        self._peer_lock = threading.Lock()
         # Requested-but-unconfirmed values (echo suppression must compare
         # against what we asked for, not what the speaker last reported).
         self._want_volume = None
@@ -1388,7 +1389,8 @@ class LogicModule:
             self._last_album_art = ""
             self._last_group_master = ""
             self._relative_volume_ok = True
-            self._peer_cache.clear()
+            with self._peer_lock:
+                self._peer_cache.clear()
             # Commands still waiting were meant for the old speaker.
             self._serial.clear()
 
@@ -1418,7 +1420,9 @@ class LogicModule:
         # the SBC guard on the output side this fully breaks the
         # feedback loop.
         if inputs["SetVolume"].changed:
-            level = max(0, min(100, int(inputs["SetVolume"].value or 0)))
+            # Rounded: DPT 5.001 delivers 32.94 for the 33 this block
+            # sent out; truncated it came back as a command for 32.
+            level = max(0, min(100, int(round(float(inputs["SetVolume"].value or 0)))))
             ref = self._want_volume if self._want_volume is not None else self._last_volume
             if level != ref:
                 self._want_volume = level
@@ -1926,20 +1930,24 @@ class LogicModule:
         if not ip or not uuid:
             return False
         now = time.monotonic()
-        hit = self._peer_cache.get(ip)
+        with self._peer_lock:
+            hit = self._peer_cache.get(ip)
         if hit and hit[0] == uuid and now - hit[1] < 300:
             return True
         xml = self._fetch_device_xml(ip)
         m = re.search(r"<UDN>uuid:([A-Za-z0-9_-]+)</UDN>", xml or "")
-        if not m or m.group(1) != uuid:
-            self._peer_cache.pop(ip, None)
-            return False
-        if len(self._peer_cache) >= 256:
-            # Drop the oldest entry (a full clear made a big group
-            # re-check every speaker on the next press).
-            del self._peer_cache[min(self._peer_cache,
-                                     key=lambda k: self._peer_cache[k][1])]
-        self._peer_cache[ip] = (uuid, now)
+        # Up to 16 checks run side by side (_verify_peers): every
+        # access to the shared cache under the lock.
+        with self._peer_lock:
+            if not m or m.group(1) != uuid:
+                self._peer_cache.pop(ip, None)
+                return False
+            if ip not in self._peer_cache and len(self._peer_cache) >= 256:
+                # Drop the oldest entry (a full clear made a big group
+                # re-check every speaker on the next press).
+                cache = self._peer_cache
+                del cache[min(cache, key=lambda k: cache[k][1])]
+            self._peer_cache[ip] = (uuid, now)
         return True
 
     PARALLEL_MAX = 16
@@ -2809,12 +2817,15 @@ class LogicModule:
         """Return the player's RINCON UUID — required when building the
         queue URI for playlist playback. Admin registry first (cheap),
         falls back to <UDN>uuid:RINCON_xxx</UDN> from the device XML.
-        Caches in self._uuid so subsequent calls are free."""
-        if self._uuid:
-            return self._uuid
+        The Admin record is asked every time (a dict lookup): a
+        speaker replaced under the same name / IP has a new UUID there,
+        and a cached old one made every playlist preset fail
+        (x-rincon-queue:<old>#0) until a restart."""
         rec = _admin_player_record(self._host_spec) or _admin_player_record(self._host)
         if rec and rec.get("uuid"):
             self._uuid = rec["uuid"]
+            return self._uuid
+        if self._uuid:
             return self._uuid
         xml = self._fetch_device_xml()
         if xml:
@@ -2882,14 +2893,6 @@ class LogicModule:
                                              logger=self.logger)
             if rebound is not None and rebound != self._notify_port:
                 self._notify_port = rebound
-            # Keep the auto callback URL current: a listener that had to
-            # rebind on another port, or a HomeServer that got a new IP,
-            # would otherwise leave every subscription delivering into
-            # the void while renewals keep "succeeding".
-            if self._callback_auto:
-                ip = _get_local_lan_ip(self._host)
-                if ip:
-                    self._callback_base = "http://{}:{}".format(ip, self._notify_port)
             # Surface counters so the integrator can see in the debug
             # page whether rebinds are happening.
             if _listener_rebinds or _listener_last_crash:
@@ -2914,6 +2917,19 @@ class LogicModule:
         if not self._host:
             self._go_offline()
             return
+        # Keep the auto callback URL current: a listener that had to
+        # rebind on another port, or a HomeServer that got a new IP,
+        # would otherwise leave every subscription delivering into
+        # the void while renewals keep "succeeding". After the host
+        # is resolved: the route towards the speaker picks the
+        # interface (no host yet gave the default route or 127.0.0.1).
+        if self._callback_auto:
+            try:
+                ip = _get_local_lan_ip(self._host)
+                if ip:
+                    self._callback_base = "http://{}:{}".format(ip, self._notify_port)
+            except Exception:  # noqa: BLE001
+                pass
 
         # Identity gate. We only pay for device_description.xml when
         # the IP has actually changed since the last confirmed check,

@@ -35,7 +35,7 @@
     Der Baustein fuehrt sowohl periodische als auch KNX-ausloesbare SSDP-Suchen aus. Das letzte Suchergebnis wird als zeilenweise Liste ip;uuid;model am Ausgang DiscoveredPlayers und als Anzahl am Ausgang LastDiscoveryCount bereitgestellt.
   </div>
   <div class="descr">
-    Grosse Anlagen (Schulen, Bueros, mehrere VLANs): SSDP erreicht nur das eigene Subnetz des HomeServers. Nach jeder Suche liest der Baustein zusaetzlich die Topologie jedes erreichbaren Sonos-Haushalts und uebernimmt daraus neue Lautsprecher und geaenderte Adressen (eine neue Adresse erst, nachdem der Lautsprecher dort seine Identitaet bestaetigt hat). In einem VLAN ohne Multicast genuegt es, einen Lautsprecher per IP hinzuzufuegen; der Rest seines Haushalts folgt bei der naechsten Suche. TCP 8080 und 8081 von den Lautsprecher-VLANs zum HomeServer und TCP 1400 in Gegenrichtung freigeben. Das Filterfeld ueber den Player-Karten findet einen Raum unter vielen.
+    Grosse Anlagen (Schulen, Bueros, mehrere VLANs): SSDP erreicht nur das eigene Subnetz des HomeServers. Nach jeder Suche liest der Baustein zusaetzlich die Topologie jedes erreichbaren Sonos-Haushalts und uebernimmt daraus neue Lautsprecher und geaenderte Adressen (eine neue Adresse erst, nachdem der Lautsprecher dort seine Identitaet bestaetigt hat). In einem VLAN ohne Multicast genuegt es, einen Lautsprecher per IP hinzuzufuegen; der Rest seines Haushalts folgt bei der naechsten Suche. TCP 8080 und 8081 von den Lautsprecher-VLANs zum HomeServer und TCP 1400 in Gegenrichtung freigeben. Das Filterfeld ueber den Player-Karten findet einen Raum unter vielen. Ein in der Web-UI entfernter Player wird von Suchen nicht wieder hinzugefuegt (auch nach einem Neustart); per IP hinzufuegen, um ihn zurueckzuholen.
   </div>
   <div class="descr">
     Der Baustein fuehrt ein klassenweites Player-Register, das LBS 22000 Sonos Player nutzt, wenn dessen Host-Eingang ein Name oder eine MAC-Adresse statt einer IP ist. Damit bleiben konfigurierte Player-Referenzen auch bei DHCP-Adresswechsel stabil.
@@ -49,7 +49,7 @@
   <div class="alert-box ibox-warn">
     <div class="box-title">Wichtig</div>
     <div class="box-text"><div class="descr">
-      Der Baustein oeffnet TCP-Port 8080 (weicht auf 8081-8083 aus, danach auf einen vom Betriebssystem vergebenen freien Port; siehe ListenPort A1) und TCP-Port 18080 (Umleitung fuer die Kachel auf der HomeServer-Startseite). Zugriff im LAN braucht kein Passwort; Zugriff ueber https://&lt;HS&gt;/sonos/ braucht das in der Web-UI gesetzte Remote-Passwort. Port 8080 nicht ins Internet weiterleiten.
+      Der Baustein oeffnet TCP-Port 8080 (weicht auf 8090-8092 aus, danach auf einen vom Betriebssystem vergebenen freien Port; siehe ListenPort A1) und TCP-Port 18080 (Umleitung fuer die Kachel auf der HomeServer-Startseite). Zugriff im LAN braucht kein Passwort; Zugriff ueber https://&lt;HS&gt;/sonos/ braucht das in der Web-UI gesetzte Remote-Passwort. Port 8080 nicht ins Internet weiterleiten.
     </div></div>
   </div>
 </div>
@@ -59,7 +59,7 @@
   <table class="table-in">
     <tr><td class="io-nr center">E#</td><td class="io-name">Name</td><td class="io-init center">Init</td><td class="io-descr">Beschreibung</td></tr>
     <tr><td class="io-nr input center">E1</td><td class="io-name">WebBasePath</td><td class="io-init string center">sonos</td><td class="io-descr">Basis-Pfad (Eingangstyp <em>Basis-Pfad</em>), unter dem der HomeServer per HTTPS an den Admin weiterleitet: https://&lt;HS&gt;/sonos/ &mdash; mit Adresse und Zertifikat des HomeServers. Diese weitergeleiteten Adressen sind nicht durch die HomeServer-Anmeldung geschuetzt; der Admin sperrt sie deshalb, bis in der Web-UI (Bereich <em>Remote access</em>) ein Passwort gesetzt ist. Lokaler Zugriff ueber Port 8080 bleibt ohne Passwort. Basis-Pfad und Port muessen auf E1 und E2 liegen; an anderer Stelle legt der HomeServer keine Weiterleitung an (404). Mit dem Basis-Pfad <code>sonos</code> zeigt die Startseite des HomeServers ihre eingebaute Sonos-Kachel (englisch: <em>Manage Sonos Favorites</em>, Gruppe Konfigurationen); sie verweist auf Port 18080, den der Admin auf https://&lt;HS&gt;/sonos/ umleitet, sobald ein Remote-Passwort gesetzt ist, sonst auf seine LAN-Seite (Debug-Seite: <em>HS start page tile</em>).</td></tr>
-    <tr><td class="io-nr input center">E2</td><td class="io-name">HttpPort</td><td class="io-init center">8080</td><td class="io-descr">Admin HTTP-Port (Eingangstyp <em>Ziel-Port</em>). Der HomeServer leitet zusaetzlich https://&lt;HS&gt;/&lt;E1&gt;/ an diesen Port weiter. Nie 0 (sonst antwortet der HS mit 503). Ist der Port belegt, weicht der Admin auf 8081-8083 aus, danach auf einen vom Betriebssystem vergebenen freien Port; die HS-Weiterleitung zeigt aber weiter auf diesen Wert, die Debug-Seite meldet dann PORT MISMATCH. Sobald dieser Port wieder frei ist (z. B. einige Sekunden nach einem Projekt-Upload), wechselt der Admin von selbst zurueck.</td></tr>
+    <tr><td class="io-nr input center">E2</td><td class="io-name">HttpPort</td><td class="io-init center">8080</td><td class="io-descr">Admin HTTP-Port (Eingangstyp <em>Ziel-Port</em>). Der HomeServer leitet zusaetzlich https://&lt;HS&gt;/&lt;E1&gt;/ an diesen Port weiter. Nie 0 (sonst antwortet der HS mit 503). Ist der Port belegt, weicht der Admin auf 8090-8092 aus, danach auf einen vom Betriebssystem vergebenen freien Port; die HS-Weiterleitung zeigt aber weiter auf diesen Wert, die Debug-Seite meldet dann PORT MISMATCH. Sobald dieser Port wieder frei ist (z. B. einige Sekunden nach einem Projekt-Upload), wechselt der Admin von selbst zurueck.</td></tr>
     <tr><td class="io-nr input center">E3</td><td class="io-name">AutoDiscoverInterval</td><td class="io-init center">300</td><td class="io-descr">Periodischer SSDP-Suchzyklus in Sekunden. Minimum 60.</td></tr>
     <tr><td class="io-nr input center">E4</td><td class="io-name">TriggerDiscovery</td><td class="io-init center">0</td><td class="io-descr">Steigende Flanke startet eine sofortige SSDP-Suche. Fuer eine Suche auf Knopfdruck auf einen KNX-Taster legen.</td></tr>
     <tr><td class="io-nr input center">E5</td><td class="io-name">DiscoveryTimeout</td><td class="io-init center">4</td><td class="io-descr">Wartezeit pro Suche in Sekunden.</td></tr>
@@ -88,7 +88,7 @@
   <h2 class="t-line"><a id="auto_index_anchor_4_"></a><span class="t-chapter">4.</span><span class="t-text">Sonstiges</span></h2>
   <table class="table-logic-info">
     <tr><td>LBS</td><td>22001</td></tr>
-    <tr><td>Version</td><td>1.1.10</td></tr>
+    <tr><td>Version</td><td>1.1.11</td></tr>
     <tr><td>Firmware</td><td>HSL3, HS 4.13 oder neuer</td></tr>
     <tr><td>Externe Bibliotheken</td><td>requests (gebuendelt)</td></tr>
     <tr><td>Netzwerk</td><td>TCP 8080 eingehend (Web-UI), TCP 18080 eingehend (Umleitung fuer die Startseiten-Kachel), UDP 1900 Multicast (SSDP), HTTPS ausgehend (OAuth)</td></tr>

@@ -35,7 +35,7 @@
     The node runs both periodic and KNX-triggerable SSDP discovery. The latest scan result is emitted as a newline-separated ip;uuid;model list on DiscoveredPlayers and a numeric count on LastDiscoveryCount, suitable for direct KNX wiring or HS visualisation widgets.
   </div>
   <div class="descr">
-    Large sites (schools, offices, several VLANs): SSDP only reaches the HomeServer&apos;s own subnet. After each scan the node also reads the topology of every Sonos household it can reach and takes new speakers and changed addresses from there (each new address only after the speaker there confirms its identity). In a VLAN without multicast it is enough to add one speaker by IP; the rest of its household follows at the next scan. Allow TCP 8080 and 8081 from the speaker VLANs to the HomeServer and TCP 1400 the other way. The filter box above the player cards finds a room among many.
+    Large sites (schools, offices, several VLANs): SSDP only reaches the HomeServer&apos;s own subnet. After each scan the node also reads the topology of every Sonos household it can reach and takes new speakers and changed addresses from there (each new address only after the speaker there confirms its identity). In a VLAN without multicast it is enough to add one speaker by IP; the rest of its household follows at the next scan. Allow TCP 8080 and 8081 from the speaker VLANs to the HomeServer and TCP 1400 the other way. The filter box above the player cards finds a room among many. A player removed in the web UI is not added again by scans (also after a restart); add it by IP to bring it back.
   </div>
   <div class="descr">
     The node maintains a class-level player registry that LBS 22000 Sonos Player consults whenever its Host input is a friendly name or a MAC address instead of a literal IP. This makes configured player references survive DHCP renumbering on networks that don't reserve addresses.
@@ -49,7 +49,7 @@
   <div class="alert-box ibox-warn">
     <div class="box-title">Important</div>
     <div class="box-text"><div class="descr">
-      The node binds TCP port 8080 (falls back to 8081-8083, then a free port the OS assigns; see ListenPort A1) and TCP port 18080 (redirect for the HomeServer start page tile). LAN access needs no password; access via https://&lt;HS&gt;/sonos/ needs the remote-access password set in the web UI. Do not forward port 8080 to the internet.
+      The node binds TCP port 8080 (falls back to 8090-8092, then a free port the OS assigns; see ListenPort A1) and TCP port 18080 (redirect for the HomeServer start page tile). LAN access needs no password; access via https://&lt;HS&gt;/sonos/ needs the remote-access password set in the web UI. Do not forward port 8080 to the internet.
     </div></div>
   </div>
 </div>
@@ -59,7 +59,7 @@
   <table class="table-in">
     <tr><td class="io-nr center">E#</td><td class="io-name">Name</td><td class="io-init center">Init</td><td class="io-descr">Description</td></tr>
     <tr><td class="io-nr input center">E1</td><td class="io-name">WebBasePath</td><td class="io-init string center">sonos</td><td class="io-descr">Base path (input type <em>base path</em>) under which the HomeServer forwards to the admin over HTTPS: https://&lt;HS&gt;/sonos/ &mdash; with the HomeServer&apos;s own address and certificate. These forwarded URLs are not protected by the HomeServer login, so the admin keeps them locked until a password is set in its web UI (section <em>Remote access</em>). Local access on port 8080 needs no password. Base path and port must stay on E1 and E2: with the pair anywhere else the HomeServer sets up no forwarding (404). With the base path <code>sonos</code> the HomeServer start page shows its built-in tile <em>Manage Sonos Favorites</em> (Configurations); it links to port 18080, which the admin redirects to https://&lt;HS&gt;/sonos/ once a remote-access password is set, otherwise to its LAN page (debug page: <em>HS start page tile</em>).</td></tr>
-    <tr><td class="io-nr input center">E2</td><td class="io-name">HttpPort</td><td class="io-init center">8080</td><td class="io-descr">Admin HTTP port (input type <em>destination port</em>). The HomeServer also forwards https://&lt;HS&gt;/&lt;E1&gt;/ to this port. Never 0 (the HS then answers 503). If the port is busy the admin falls back to 8081-8083, then to a free port the OS assigns, but the HS forwarding keeps pointing at this value: the debug page then shows PORT MISMATCH. As soon as this port is free again (e.g. a few seconds after a project upload) the admin moves back to it by itself.</td></tr>
+    <tr><td class="io-nr input center">E2</td><td class="io-name">HttpPort</td><td class="io-init center">8080</td><td class="io-descr">Admin HTTP port (input type <em>destination port</em>). The HomeServer also forwards https://&lt;HS&gt;/&lt;E1&gt;/ to this port. Never 0 (the HS then answers 503). If the port is busy the admin falls back to 8090-8092, then to a free port the OS assigns, but the HS forwarding keeps pointing at this value: the debug page then shows PORT MISMATCH. As soon as this port is free again (e.g. a few seconds after a project upload) the admin moves back to it by itself.</td></tr>
     <tr><td class="io-nr input center">E3</td><td class="io-name">AutoDiscoverInterval</td><td class="io-init center">300</td><td class="io-descr">Periodic SSDP rescan interval in seconds. Minimum 60.</td></tr>
     <tr><td class="io-nr input center">E4</td><td class="io-name">TriggerDiscovery</td><td class="io-init center">0</td><td class="io-descr">Rising edge starts an immediate SSDP scan. Wire to a KNX button for on-demand discovery.</td></tr>
     <tr><td class="io-nr input center">E5</td><td class="io-name">DiscoveryTimeout</td><td class="io-init center">4</td><td class="io-descr">Per-scan SSDP wait time in seconds.</td></tr>
@@ -88,7 +88,7 @@
   <h2 class="t-line"><a id="auto_index_anchor_4_"></a><span class="t-chapter">4.</span><span class="t-text">Other</span></h2>
   <table class="table-logic-info">
     <tr><td>LBS</td><td>22001</td></tr>
-    <tr><td>Version</td><td>1.1.10</td></tr>
+    <tr><td>Version</td><td>1.1.11</td></tr>
     <tr><td>Firmware</td><td>HSL3, HS 4.13 or newer</td></tr>
     <tr><td>External libraries</td><td>requests (bundled)</td></tr>
     <tr><td>Network</td><td>TCP 8080 inbound (web UI), TCP 18080 inbound (start page tile redirect), UDP 1900 multicast (SSDP), HTTPS outbound (OAuth)</td></tr>

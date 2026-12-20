@@ -1459,6 +1459,26 @@ class TestSonosPlayerLogicModule(unittest.TestCase):
 # requests library installed. Tests never actually issue HTTP.
 # ---------------------------------------------------------------------------
 
+class _StreamResp:
+    """requests.Response stand-in for stream=True reads (raw.read)."""
+
+    def __init__(self, body, status_code=200):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.status_code = status_code
+        self.text = body.decode("utf-8", "replace")
+        self._buf = body
+        self.raw = self
+        self.closed = False
+
+    def read(self, n=-1, decode_content=False):
+        out, self._buf = (self._buf, b"") if n < 0 else (self._buf[:n], self._buf[n:])
+        return out
+
+    def close(self):
+        self.closed = True
+
+
 def _make_requests_stub():
     import types
     mod = types.ModuleType("requests")
@@ -1487,6 +1507,7 @@ class TestSonosAdmin(unittest.TestCase):
         with self.mod._registry_lock:
             self.mod._players.clear()
             self.mod._stations.clear()
+            self.mod._ignored.clear()
             for k in list(self.mod._cloud.keys()):
                 self.mod._cloud[k] = "" if isinstance(self.mod._cloud[k], str) else 0
 
@@ -1717,7 +1738,7 @@ class TestSonosAdmin(unittest.TestCase):
         self.mod._ssdp_scan = lambda timeout_sec=4, known=None: hits
 
         def topo(hidden):
-            return lambda ip, timeout=3: {
+            return lambda ip, timeout=3, **_kw: {
                 "RINCON_SUB": {"ip": "10.0.1.150", "zoneName": "Woonkamer", "hidden": True},
                 "RINCON_B": {"ip": "10.0.1.98", "zoneName": "", "hidden": hidden}}
         self.mod._read_arp_table = lambda: {}
@@ -1729,7 +1750,7 @@ class TestSonosAdmin(unittest.TestCase):
             self.assertTrue(self.mod._players["b"].get("hidden"))
             # A household that could not be read keeps the flag.
             self.mod._fetch_device_info = lambda loc: {}
-            self.mod._fetch_topology = lambda ip, timeout=3: {
+            self.mod._fetch_topology = lambda ip, timeout=3, **_kw: {
                 "RINCON_X": {"ip": "10.0.9.1", "zoneName": "", "hidden": False}}
             self.mod.scan_and_merge(timeout_sec=0)
             self.assertTrue(self.mod._players["b"].get("hidden"))
@@ -1751,11 +1772,9 @@ class TestSonosAdmin(unittest.TestCase):
                  '</ZoneGroupState>')
         esc = state.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
-        class _Resp:
-            status_code = 200
-            text = "<s:Envelope><ZoneGroupState>" + esc + "</ZoneGroupState></s:Envelope>"
+        body = "<s:Envelope><ZoneGroupState>" + esc + "</ZoneGroupState></s:Envelope>"
         orig = self.mod.requests.post
-        self.mod.requests.post = lambda *a, **k: _Resp()
+        self.mod.requests.post = lambda *a, **k: _StreamResp(body)
         try:
             self.assertEqual(self.mod._fetch_hidden_uuids("10.0.0.1"),
                              {"RINCON_SUB", "RINCON_R", "RINCON_BOOST"})
@@ -2201,20 +2220,12 @@ class TestSonosAdmin(unittest.TestCase):
         Admin UI can show 'Living Room' instead of just an IP."""
         # Stub requests.get to return a synthetic XML.
         original = self.mod.requests.get
-        class _Raw:
-            def read(self, n, decode_content=False):
-                return ("<?xml version='1.0'?><root>"
-                        "<device><modelName>PLAY:5</modelName>"
-                        "<roomName>Living Room</roomName>"
-                        "<UDN>uuid:RINCON_AA</UDN></device></root>").encode()[:n]
-
-        class _Resp:
-            raw = _Raw()
-
-            def close(self):
-                pass
+        body = ("<?xml version='1.0'?><root>"
+                "<device><modelName>PLAY:5</modelName>"
+                "<roomName>Living Room</roomName>"
+                "<UDN>uuid:RINCON_AA</UDN></device></root>")
         try:
-            self.mod.requests.get = lambda *a, **kw: _Resp()
+            self.mod.requests.get = lambda *a, **kw: _StreamResp(body)
             info = self.mod._fetch_device_info("http://10.0.0.1:1400/xml/device_description.xml")
             self.assertEqual(info["model"], "PLAY:5")
             self.assertEqual(info["zoneName"], "Living Room")
@@ -5939,7 +5950,8 @@ class TestSonosSoundLogicModule(unittest.TestCase):
         ins = make_sound_inputs(host="10.0.0.5")
         ins["SetCrossfade"] = StubSlot(1, changed=True)
         lm.on_calc(ins)
-        self.assertEqual(calls, ["SetCrossfadeMode"])
+        # Group membership is read first (crossfade belongs to the group).
+        self.assertEqual(calls, ["GetMediaInfo", "SetCrossfadeMode"])
         self.assertEqual(fw.outputs["Crossfade"], 1)
 
     def test_set_sleep_timer_sends_hh_mm_ss(self):
@@ -5952,6 +5964,7 @@ class TestSonosSoundLogicModule(unittest.TestCase):
         ins = make_sound_inputs(host="10.0.0.5")
         ins["SetSleepTimer"] = StubSlot(90, changed=True)
         lm.on_calc(ins)
+        calls[:] = [c for c in calls if c[0] != "GetMediaInfo"]
         self.assertEqual(calls[0][0], "ConfigureSleepTimer")
         self.assertIn("<NewSleepTimerDuration>01:30:00</NewSleepTimerDuration>",
                       calls[0][1])
@@ -5960,6 +5973,7 @@ class TestSonosSoundLogicModule(unittest.TestCase):
         ins = make_sound_inputs(host="10.0.0.5")
         ins["SetSleepTimer"] = StubSlot(0, changed=True)
         lm.on_calc(ins)
+        calls[:] = [c for c in calls if c[0] != "GetMediaInfo"]
         self.assertEqual(calls[0][0], "ConfigureSleepTimer")
         self.assertIn("<NewSleepTimerDuration></NewSleepTimerDuration>",
                       calls[0][1])
@@ -6027,13 +6041,13 @@ class TestSonosSoundLogicModule(unittest.TestCase):
             self.assertEqual(fw.outputs["Crossfade"], 1)
             calls.clear()
             lm._action_set_sleep_timer(30)
-            self.assertEqual(calls, [("ConfigureSleepTimer", "10.0.0.9")])
+            self.assertEqual(calls, [("GetMediaInfo", None), ("ConfigureSleepTimer", "10.0.0.9")])
             # Registry address now belongs to another speaker: own host.
             udn["10.0.0.9"] = "RINCON_OTHER"
             lm._peer_cache.clear()
             calls.clear()
             lm._action_set_crossfade(1)
-            self.assertEqual(calls, [("SetCrossfadeMode", None)])
+            self.assertEqual(calls, [("GetMediaInfo", None), ("SetCrossfadeMode", None)])
         finally:
             self.mod._admin_player_record = orig
 
@@ -6396,6 +6410,60 @@ class TestScaleAndRobustness(unittest.TestCase):
         lm._publish_text("Title", "another title that is far too long")
         self.assertNotIn("Marquee", fw.timers)
 
+    # ----- Player: review fixes ---------------------------------------------
+
+    def test_player_queue_uuid_follows_admin_record(self):
+        """Speaker replaced under the same name: playlist presets must
+        use the new UUID, not one cached since startup."""
+        fw, lm = self._player()
+        lm._host_spec, lm._host, lm._uuid = "Aula", "10.0.0.7", "RINCON_OLD"
+        orig = self.player._admin_player_record
+        self.player._admin_player_record = lambda spec: {"uuid": "RINCON_NEW", "ip": "10.0.0.7"}
+        try:
+            self.assertEqual(lm._resolve_uuid(), "RINCON_NEW")
+        finally:
+            self.player._admin_player_record = orig
+
+    def test_player_setvolume_from_dpt5_is_rounded(self):
+        fw, lm = self._player()
+        lm.on_calc(make_player_inputs(host="10.0.0.1"))
+        lm._last_volume = 33
+        sent = []
+        lm._run_wanted = lambda key, value, fn: sent.append((key, value))
+        # 33 % went out as byte 84, comes back as 32.94: an echo.
+        lm.on_calc(make_player_inputs(host="10.0.0.1", SetVolume=StubSlot(84 * 100 / 255, changed=True)))
+        self.assertEqual(sent, [])
+        lm.on_calc(make_player_inputs(host="10.0.0.1", SetVolume=StubSlot(29.8, changed=True)))
+        self.assertEqual(sent, [("volume", 30)])
+
+    def test_player_callback_uses_route_to_the_resolved_speaker(self):
+        fw, lm = self._player()
+        lm._host_spec, lm._host = "Aula", ""
+        lm._callback_auto = True
+        lm._notify_port = 8081
+        asked = []
+        mod = self.player
+        orig = (mod.resolve_host_spec, mod._get_local_lan_ip, mod._ensure_listener_alive)
+        mod.resolve_host_spec = lambda spec: "10.20.0.7"
+        mod._get_local_lan_ip = lambda host: asked.append(host) or "10.20.0.2"
+        mod._ensure_listener_alive = lambda *a, **k: None
+        lm._gate_host = lambda host: False
+        try:
+            lm._tick_work()
+        finally:
+            mod.resolve_host_spec, mod._get_local_lan_ip, mod._ensure_listener_alive = orig
+        self.assertEqual(asked, ["10.20.0.7"])
+        self.assertEqual(lm._callback_base, "http://10.20.0.2:8081")
+
+    def test_player_peer_checks_side_by_side_keep_the_cache_sane(self):
+        fw, lm = self._player()
+        lm._http_timeout_s = 2
+        lm._fetch_device_xml = lambda ip: "<UDN>uuid:U%s</UDN>" % ip.split(".")[-1]
+        pairs = [("10.3.%d.%d" % (i // 200, i % 200), "U%d" % (i % 200)) for i in range(400)]
+        ok = lm._verify_peers(pairs)
+        self.assertEqual(len(ok), 400)
+        self.assertLessEqual(len(lm._peer_cache), 256)
+
     # ----- Sound ----------------------------------------------------------
 
     def _sound(self):
@@ -6467,11 +6535,142 @@ class TestScaleAndRobustness(unittest.TestCase):
         finally:
             req.get = orig
 
+    def test_sound_host_change_drops_the_old_rooms_poll(self):
+        """Room selector on the Host input: a poll still running for
+        the old room must not put its values on the new room's outputs
+        (nor make them the echo reference), and the quick re-poll for
+        the new room must not be lost while the old one finishes."""
+        fw, lm = self._sound()
+        lm.on_init(make_sound_inputs(host="10.0.0.5"), {})
+        lm._run_threaded = lambda fn: fn()
+        started, release = threading.Event(), threading.Event()
+
+        def soap(svc, action, env, host=None):
+            if action == "GetBass" and not release.is_set():
+                started.set()
+                release.wait(5)
+                return True, "<CurrentBass>8</CurrentBass>", ""
+            return False, "", "UNREACHABLE"
+        lm._soap = lambda *a, **k: (lm._stale() and (False, "", "STALE")) or soap(*a, **k)
+        t = threading.Thread(target=lm._tick_guarded)
+        t.start()
+        self.assertTrue(started.wait(5))
+        lm.on_calc(make_sound_inputs(host="10.0.0.6"))     # new room
+        self.assertEqual(lm._host, "10.0.0.6")
+        fw.timers.pop("Tick", None)
+        lm._tick_guarded()                                  # lock still busy
+        self.assertEqual(fw.timers.get("Tick"), 2)
+        release.set()
+        t.join(5)
+        self.assertNotIn("Bass", fw.outputs)
+        self.assertIsNone(lm._last_bass)
+        self.assertEqual(lm._host, "10.0.0.6")
+
+    def test_sound_refused_settings_show_zero(self):
+        fw, lm = self._sound()
+        lm._last_night, lm._last_sub_gain = 1, 5
+        fw.outputs.update({"NightMode": 1, "SubGain": 5.0})
+
+        def soap(svc, action, env, host=None):
+            if action == "GetEQ":
+                return False, "", "402"
+            if action == "GetBass":
+                return True, "<CurrentBass>0</CurrentBass>", ""
+            return False, "", "x"
+        lm._soap = soap
+        lm._fetch_battery_status = lambda: (None, None)
+        lm._tick_work()
+        self.assertEqual(fw.outputs["NightMode"], 0)
+        self.assertEqual(fw.outputs["SubGain"], 0.0)
+        self.assertEqual(lm._last_night, 0)
+
+    def test_sound_battery_gone_shows_zero(self):
+        fw, lm = self._sound()
+        lm._mark_battery(80, True)
+
+        class _R:
+            status_code = 404
+            text = ""
+        req = self.sound.requests
+        orig = req.get
+        req.get = lambda *a, **k: _R()
+        try:
+            lm._fetch_battery_status()
+        finally:
+            req.get = orig
+        self.assertEqual(fw.outputs["BatteryPercent"], 0.0)
+        self.assertEqual(fw.outputs["BatteryCharging"], 0)
+
+    def test_sound_group_volume_at_zero_is_no_reference(self):
+        """Night scene: room at 0, so no snapshot. The group volume read
+        (old snapshot, 25) must not be published nor block a morning
+        SetGroupVolume 25."""
+        fw, lm = self._sound()
+        lm._last_group_volume = 25
+        calls = []
+
+        def soap(svc, action, env, host=None):
+            calls.append(action)
+            if action == "GetVolume":
+                return True, "<CurrentVolume>0</CurrentVolume>", ""
+            if action == "GetGroupVolume":
+                return True, "<CurrentVolume>25</CurrentVolume>", ""
+            if action == "GetBass":
+                return True, "<CurrentBass>0</CurrentBass>", ""
+            return False, "", "x"
+        lm._soap = soap
+        lm._fetch_battery_status = lambda: (None, None)
+        lm._tick_work()
+        self.assertNotIn("SnapshotGroupVolume", calls)
+        self.assertNotIn("GetGroupVolume", calls)
+        self.assertNotIn("GroupVolume", fw.outputs)
+        self.assertIsNone(lm._last_group_volume)
+        queued = []
+        lm._run_serial = lambda key, fn: queued.append(key)
+        lm.on_calc(make_sound_inputs(host="10.0.0.5", SetGroupVolume=StubSlot(25, changed=True)))
+        self.assertEqual(queued, ["SetGroupVolume"])
+
+    def test_sound_tv_mode_uses_current_admin_uuid(self):
+        fw, lm = self._sound()
+        lm._host_spec = "Woonkamer"
+        lm._uuid = "RINCON_OLD"
+        orig = self.sound._admin_player_record
+        self.sound._admin_player_record = lambda spec: {"uuid": "RINCON_NEW", "ip": "10.0.0.5"}
+        try:
+            self.assertEqual(lm._resolve_uuid(), "RINCON_NEW")
+        finally:
+            self.sound._admin_player_record = orig
+
+    def test_sound_sleep_timer_follows_fresh_group_membership(self):
+        """Scene: ungroup the bedroom and set its sleep timer at once.
+        The last poll still says "member of the living room"; the timer
+        must go to the bedroom itself, not stop the living room."""
+        fw, lm = self._sound()
+        lm._group_master = "RINCON_LIVING"
+        calls = []
+
+        def soap(svc, action, env, host=None):
+            calls.append((action, host))
+            if action == "GetMediaInfo":
+                return True, "<CurrentURI>x-rincon-queue:RINCON_BED#0</CurrentURI>", ""
+            return True, "", ""
+        lm._soap = soap
+        orig = self.sound._admin_player_record
+        self.sound._admin_player_record = lambda spec: {"ip": "10.0.0.9", "uuid": spec}
+        lm._fetch_udn = lambda ip: "RINCON_LIVING"
+        try:
+            lm._action_set_sleep_timer(30)
+        finally:
+            self.sound._admin_player_record = orig
+        self.assertEqual(calls, [("GetMediaInfo", None), ("ConfigureSleepTimer", None)])
+        self.assertEqual(lm._group_master, "")
+
     # ----- Admin ----------------------------------------------------------
 
     def setUp(self):
         with self.admin._registry_lock:
             self.admin._players.clear()
+            self.admin._ignored.clear()
 
     def test_admin_http_server_takes_a_school_bell(self):
         srv = self.admin._BoundedHTTPServer
@@ -6557,17 +6756,9 @@ class TestScaleAndRobustness(unittest.TestCase):
     def test_device_description_size_is_capped(self):
         adm = self.admin
 
-        class _Raw:
-            def read(self, n, decode_content=False):
-                return b"<UDN>uuid:RINCON_AA</UDN>" + b" " * n
-
-        class _Resp:
-            raw = _Raw()
-
-            def close(self):
-                pass
+        big = b"<UDN>uuid:RINCON_AA</UDN>" + b" " * (adm.DESCRIPTION_MAX_BYTES + 10)
         orig = adm.requests.get
-        adm.requests.get = lambda *a, **k: _Resp()
+        adm.requests.get = lambda *a, **k: _StreamResp(big)
         try:
             info = adm._fetch_device_info("http://10.0.0.1:1400/xml/device_description.xml")
         finally:
@@ -6583,11 +6774,9 @@ class TestScaleAndRobustness(unittest.TestCase):
                  '</ZoneGroupMember></ZoneGroup></ZoneGroups></ZoneGroupState>')
         esc = state.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
-        class _Resp:
-            status_code = 200
-            text = "<s:Envelope><ZoneGroupState>" + esc + "</ZoneGroupState></s:Envelope>"
+        body = "<s:Envelope><ZoneGroupState>" + esc + "</ZoneGroupState></s:Envelope>"
         orig = adm.requests.post
-        adm.requests.post = lambda *a, **k: _Resp()
+        adm.requests.post = lambda *a, **k: _StreamResp(body)
         try:
             topo = adm._fetch_topology("10.2.0.5")
             hidden = adm._fetch_hidden_uuids("10.2.0.5")
@@ -6609,7 +6798,7 @@ class TestScaleAndRobustness(unittest.TestCase):
         }
         asked = []
         orig = adm._fetch_topology
-        adm._fetch_topology = lambda ip, timeout=3: asked.append(ip) or households.get(ip)
+        adm._fetch_topology = lambda ip, timeout=3, **_kw: asked.append(ip) or households.get(ip)
         try:
             topo = adm._read_topologies(["10.0.0.1", "10.0.0.2", "10.9.9.9", "10.5.0.1"],
                                         {"RINCON_A", "RINCON_A2", "RINCON_B"})
@@ -6651,7 +6840,7 @@ class TestScaleAndRobustness(unittest.TestCase):
             {"ip": "10.0.0.1", "uuid": "RINCON_A", "model": "", "zoneName": ""}]
         adm._read_arp_table = lambda: {}
         adm._resolve_mac_for_ip = lambda ip: ""
-        adm._fetch_topology = lambda ip, timeout=3: topo if ip == "10.0.0.1" else None
+        adm._fetch_topology = lambda ip, timeout=3, **_kw: topo if ip == "10.0.0.1" else None
         adm._fetch_device_info = lambda loc: {
             "uuid": udn.get(loc.split("//")[1].split(":")[0], ""), "model": "Era 100", "zoneName": ""}
         try:
@@ -6670,6 +6859,162 @@ class TestScaleAndRobustness(unittest.TestCase):
         self.assertEqual(p["RINCON_N"]["ip"], "10.20.0.99")
         self.assertEqual(p["RINCON_N"]["zoneName"], "Gym")
         self.assertNotIn("RINCON_S", p)                         # hidden: not added
+
+    def test_slow_reply_is_cut_off_by_total_deadline(self):
+        """A device that trickles its reply must not hold the scan
+        thread: requests' timeout is per read only."""
+        adm = self.admin
+
+        class _Drip:
+            closed = False
+
+            def __init__(self):
+                self.raw = self
+
+            def read(self, n, decode_content=False):
+                if self.closed:
+                    raise OSError("closed")
+                time.sleep(0.05)
+                return b"x"
+
+            def close(self):
+                self.closed = True
+        resp = _Drip()
+        t0 = time.monotonic()
+        self.assertIsNone(adm._read_capped(resp, 10 ** 6, 0.4))
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertTrue(resp.closed)
+        self.assertIsNone(adm._read_capped(_StreamResp(b"y" * 100), 50, 5))
+        self.assertEqual(adm._read_capped(_StreamResp(b"y" * 100), 100, 5), b"y" * 100)
+
+    def test_topology_asks_last_good_speakers_first(self):
+        adm = self.admin
+        orig_sources = list(adm._topology_sources)
+        try:
+            adm._topology_sources = ["10.0.0.50", "10.9.9.9"]
+            known = ["10.0.0.%d" % i for i in range(1, 60)]
+            cand = adm._topology_candidates(["10.0.1.1"], known)
+            self.assertEqual(cand[:2], ["10.0.0.50", "10.0.1.1"])   # 10.9.9.9 not in pool
+            self.assertEqual(sorted(cand), sorted(set(known) | {"10.0.1.1"}))
+            orders = {tuple(adm._topology_candidates([], known)) for _ in range(5)}
+            self.assertGreater(len(orders), 1)                        # shuffled
+            orig = adm._fetch_topology
+            adm._fetch_topology = lambda ip, timeout=3, **kw: (
+                {"RINCON_X": {"ip": ip, "zoneName": "", "hidden": False}} if ip == "10.0.0.7" else None)
+            try:
+                adm._read_topologies(["10.0.0.3", "10.0.0.7"], {"RINCON_X"})
+            finally:
+                adm._fetch_topology = orig
+            self.assertEqual(adm._topology_sources, ["10.0.0.7"])
+        finally:
+            adm._topology_sources = orig_sources
+
+    def _scan_with(self, ssdp, topo, udn):
+        adm = self.admin
+        orig = (adm._ssdp_scan, adm._read_arp_table, adm._resolve_mac_for_ip,
+                adm._fetch_topology, adm._fetch_device_info)
+        adm._ssdp_scan = lambda timeout_sec=4, known=None: [dict(d) for d in ssdp]
+        adm._read_arp_table = lambda: {}
+        adm._resolve_mac_for_ip = lambda ip: ""
+        adm._fetch_topology = lambda ip, timeout=3, **kw: topo
+        adm._fetch_device_info = lambda loc: {
+            "uuid": udn.get(loc.split("//")[1].split(":")[0], ""), "model": "Era 100", "zoneName": ""}
+        try:
+            return adm.scan_and_merge(timeout_sec=0)
+        finally:
+            (adm._ssdp_scan, adm._read_arp_table, adm._resolve_mac_for_ip,
+             adm._fetch_topology, adm._fetch_device_info) = orig
+
+    def test_removed_player_is_not_added_again_by_scans(self):
+        adm = self.admin
+        lm = adm.LogicModule(StubFramework())
+        lm._sync_async = lambda: None
+        ssdp = [{"ip": "10.0.0.1", "uuid": "RINCON_A", "model": "", "zoneName": ""}]
+        topo = {"RINCON_A": {"ip": "10.0.0.1", "zoneName": "Aula", "hidden": False},
+                "RINCON_V": {"ip": "10.20.0.5", "zoneName": "Lerarenkamer", "hidden": False}}
+        udn = {"10.0.0.1": "RINCON_A", "10.20.0.5": "RINCON_V"}
+        try:
+            self._scan_with(ssdp, topo, udn)
+            self.assertEqual(set(adm._players), {"RINCON_A", "RINCON_V"})
+            lm.api_remove_player("RINCON_V")
+            lm.api_remove_player("RINCON_A")
+            self._scan_with(ssdp, topo, udn)
+            self.assertEqual(adm._players, {})
+            # Kept across a restart.
+            snap = json.loads(lm._persist_snapshot()[0])
+            self.assertEqual(snap["ignored"], ["RINCON_A", "RINCON_V"])
+            # Added back by hand: found by scans again.
+            orig_get, orig_mac = adm.requests.get, adm._resolve_mac_for_ip
+            adm.requests.get = lambda *a, **k: _StreamResp("<UDN>uuid:RINCON_A</UDN>")
+            adm._resolve_mac_for_ip = lambda ip: ""
+            try:
+                lm.api_add_player({"ip": "10.0.0.1"})
+            finally:
+                adm.requests.get, adm._resolve_mac_for_ip = orig_get, orig_mac
+            self.assertNotIn("RINCON_A", adm._ignored)
+            self.assertIn("RINCON_V", adm._ignored)
+        finally:
+            adm._ignored.clear()
+
+    def test_ignored_list_survives_a_restart(self):
+        adm = self.admin
+
+        class _Slot:
+            def __init__(self, v): self.value = v
+        saved = json.dumps({"v": 1, "players": [], "ignored": ["RINCON_GONE"]})
+        lm = adm.LogicModule(StubFramework())
+        try:
+            lm._load_persisted({"PersistedRegistry": _Slot(saved.encode())})
+            self.assertIn("RINCON_GONE", adm._ignored)
+        finally:
+            adm._ignored.clear()
+
+    def test_record_added_without_uuid_is_completed_not_duplicated(self):
+        """Added by IP while the speaker was off (no UUID learned): the
+        topology read must complete that record, keeping its name."""
+        adm = self.admin
+        with adm._registry_lock:
+            adm._players["10.20.0.77"] = {"id": "10.20.0.77", "name": "Lokaal 12", "uuid": "",
+                                          "ip": "10.20.0.77", "mac": "", "source": "manual"}
+        ssdp = [{"ip": "10.0.0.1", "uuid": "RINCON_A", "model": "", "zoneName": ""}]
+        topo = {"RINCON_A": {"ip": "10.0.0.1", "zoneName": "Aula", "hidden": False},
+                "RINCON_V": {"ip": "10.20.0.77", "zoneName": "L12", "hidden": False}}
+        self._scan_with(ssdp, topo, {"10.20.0.77": "RINCON_V"})
+        with adm._registry_lock:
+            recs = [p for p in adm._players.values() if p.get("ip") == "10.20.0.77"]
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["id"], "10.20.0.77")
+        self.assertEqual(recs[0]["uuid"], "RINCON_V")
+        self.assertEqual(recs[0]["name"], "Lokaal 12")
+
+    def test_session_cookie_found_next_to_unparsable_cookies(self):
+        adm = self.admin
+        h = adm._AdminHandler.__new__(adm._AdminHandler)
+        h.headers = {"Cookie": 'pref={"x":1}; other=a b; %s=TOK123; z="q' % adm.SESSION_COOKIE}
+        self.assertEqual(h._session_token(), "TOK123")
+        h.headers = {"Cookie": "pref=1"}
+        self.assertEqual(h._session_token(), "")
+        h.headers = {}
+        self.assertEqual(h._session_token(), "")
+
+    def test_admin_fallback_ports_stay_off_the_notify_ports(self):
+        adm = self.admin
+        self.assertFalse(set(adm.ADMIN_PORT_FALLBACKS) & {8081, 8082, 8083})
+        tried = []
+
+        class _Srv:
+            def __init__(self, addr, handler):
+                tried.append(addr[1])
+                raise OSError("busy")
+        orig = adm._BoundedHTTPServer
+        adm._BoundedHTTPServer = _Srv
+        lm = adm.LogicModule(StubFramework())
+        lm._adopt_live_server = lambda: None
+        try:
+            self.assertIsNone(lm._start_server(8080))
+        finally:
+            adm._BoundedHTTPServer = orig
+        self.assertEqual(tried, [8080, 8090, 8091, 8092, 0])
 
     def test_players_list_leaves_out_preset_metadata(self):
         adm = self.admin

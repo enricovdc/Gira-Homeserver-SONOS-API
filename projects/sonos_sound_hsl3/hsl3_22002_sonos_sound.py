@@ -283,9 +283,12 @@ def duration_to_seconds(s):
 
 
 def clamp(value, lo, hi):
+    """Rounded, not truncated: a DPT 5.001 group address delivers a
+    percentage like 32.94 for the 33 the speaker reported, and int()
+    turned that echo into a new command (33 -> 32)."""
     try:
-        v = int(value)
-    except (TypeError, ValueError):
+        v = int(round(float(value)))
+    except (TypeError, ValueError, OverflowError):
         v = 0
     return max(lo, min(hi, v))
 
@@ -482,6 +485,13 @@ class LogicModule:
         self.debug = None
         self._serial = _SerialRunner(self._run_safely, "sonos-sound-cmd")
         self._tick_lock = threading.Lock()
+        # Host generation: +1 whenever the Host input names another
+        # speaker. Work started for the old one (a poll, a command in
+        # flight) carries its generation in _tls and its results are
+        # dropped instead of landing on the new room's outputs.
+        self._gen = 0
+        self._tls = threading.local()
+        self._repoll = False
 
         self._host_spec = ""
         self._host = ""
@@ -576,7 +586,7 @@ class LogicModule:
                 try:
                     fn(v)
                 finally:
-                    self.fw.run_in_context(self._command_done, (key, v))
+                    self._ctx(self._command_done, (key, v))
             self._run_serial(key, run)
 
         if inputs["SetBass"].changed:
@@ -705,6 +715,8 @@ class LogicModule:
         input): nothing learned about the old one may carry over —
         its UUID would send SetTVMode to the old room, and its cached
         values would suppress commands and output updates."""
+        self._gen += 1
+        self._repoll = True
         self._uuid = ""
         self._last_verified_host = ""
         self._group_master = ""
@@ -744,14 +756,44 @@ class LogicModule:
     def _run_serial(self, key, fn):
         """Ordered, coalesced command execution (see _SerialRunner):
         a dragged Bass slider only sends its final value, in order."""
-        self._serial.submit(fn, key)
+        gen = self._gen
+
+        def run():
+            self._tls.gen = gen
+            try:
+                fn()
+            finally:
+                self._tls.gen = None
+        self._serial.submit(run, key)
+
+    def _ctx(self, fn, params):
+        """run_in_context for a worker's result. Dropped when the Host
+        changed since that work started: it is about the old room."""
+        gen = getattr(self._tls, "gen", None)
+        self.fw.run_in_context(self._if_current, (gen, fn, params))
+
+    def _if_current(self, gen, fn, params):
+        if gen is None or gen == self._gen:
+            fn(*params)
+
+    def _stale(self):
+        gen = getattr(self._tls, "gen", None)
+        return gen is not None and gen != self._gen
 
     def _tick_guarded(self):
         if not self._tick_lock.acquire(blocking=False):
-            return  # previous poll still busy; don't stack threads
+            # Previous poll still busy; don't stack threads. After a
+            # Host change the quick re-poll must not be lost: retry
+            # shortly (the old poll stops at its next request).
+            if self._repoll:
+                self.fw.run_in_context(self.fw.set_timer, ("Tick", 2))
+            return
         try:
+            self._repoll = False
+            self._tls.gen = self._gen
             self._tick_work()
         finally:
+            self._tls.gen = None
             self._tick_lock.release()
 
     def _run_safely(self, fn):
@@ -762,7 +804,7 @@ class LogicModule:
                 self.logger.exception("Sound action failed: %s", exc)
             except Exception:
                 pass
-            self.fw.run_in_context(self._write_error, ("EXCEPTION: {}".format(exc),))
+            self._ctx(self._write_error, ("EXCEPTION: {}".format(exc),))
 
     def _verify_host_identity(self, host):
         """Same contract as LBS 22000: True = confirmed or nothing to
@@ -796,6 +838,9 @@ class LogicModule:
         return m.group(1) if m else ""
 
     def _soap(self, service, action, envelope, host=None):
+        if self._stale():
+            # Started for the speaker the Host named before: stop.
+            return False, "", "STALE"
         if host is not None:
             # Another speaker (the group coordinator), verified by
             # _coordinator_host.
@@ -854,6 +899,19 @@ class LogicModule:
         self._peer_cache[ip] = (master, now)
         return ip
 
+    def _refresh_group_master(self):
+        """GetMediaInfo: CurrentURI (None when unreadable). Also notes
+        the coordinator when this speaker is a group member
+        (x-rincon:RINCON_...)."""
+        ok, body, _err = self._soap("AVTransport", "GetMediaInfo", ENV_GET_MEDIA)
+        if not ok:
+            return None
+        cur_uri = extract_response_field(body, "CurrentURI") or ""
+        m = re.match(r"x-rincon:(RINCON_[A-Za-z0-9]+)", cur_uri)
+        if not self._stale():
+            self._group_master = m.group(1) if m else ""
+        return cur_uri
+
     def _group_av(self, action, envelope):
         coord = self._coordinator_host()
         if coord:
@@ -869,7 +927,7 @@ class LogicModule:
         (one poll late, and stuck at 0 after a "good night" scene)."""
         ok, body, _err = self._soap("RenderingControl", "GetVolume", ENV_GET_VOLUME)
         if ok and (extract_response_field(body, "CurrentVolume") or "").strip() == "0":
-            return True
+            return None         # skipped on purpose
         ok, _b, _err = self._soap("GroupRenderingControl", "SnapshotGroupVolume",
                                   ENV_SNAPSHOT_GROUP_VOLUME)
         return ok
@@ -879,23 +937,23 @@ class LogicModule:
     def _action_set_bass(self, val):
         ok, _b, err = self._soap("RenderingControl", "SetBass", ENV_SET_BASS.format(val=val))
         if ok:
-            self.fw.run_in_context(self._poll_mark, ("SetBass", self._mark_bass, val))
+            self._ctx(self._poll_mark, ("SetBass", self._mark_bass, val))
         else:
-            self.fw.run_in_context(self._write_error, (err or "SET_BASS_FAILED",))
+            self._ctx(self._write_error, (err or "SET_BASS_FAILED",))
 
     def _action_set_treble(self, val):
         ok, _b, err = self._soap("RenderingControl", "SetTreble", ENV_SET_TREBLE.format(val=val))
         if ok:
-            self.fw.run_in_context(self._poll_mark, ("SetTreble", self._mark_treble, val))
+            self._ctx(self._poll_mark, ("SetTreble", self._mark_treble, val))
         else:
-            self.fw.run_in_context(self._write_error, (err or "SET_TREBLE_FAILED",))
+            self._ctx(self._write_error, (err or "SET_TREBLE_FAILED",))
 
     def _action_set_loudness(self, on):
         ok, _b, err = self._soap("RenderingControl", "SetLoudness", ENV_SET_LOUDNESS.format(val=on))
         if ok:
-            self.fw.run_in_context(self._poll_mark, ("SetLoudness", self._mark_loudness, on))
+            self._ctx(self._poll_mark, ("SetLoudness", self._mark_loudness, on))
         else:
-            self.fw.run_in_context(self._write_error, (err or "SET_LOUDNESS_FAILED",))
+            self._ctx(self._write_error, (err or "SET_LOUDNESS_FAILED",))
 
     def _action_set_eq(self, eq_type, val, unsupported_label):
         """Soundbar / sub EQ knob — every variant (NightMode,
@@ -912,7 +970,7 @@ class LogicModule:
             # has no such setting"; offline or wrong-speaker must show
             # as what it is.
             label = unsupported_label if (not err or err.isdigit()) else err
-            self.fw.run_in_context(self._write_error, (label,))
+            self._ctx(self._write_error, (label,))
             return
         # Reflect the change on the corresponding output. Lookup by
         # EQType keeps the action body free of per-knob branches.
@@ -927,15 +985,19 @@ class LogicModule:
         if marker is not None:
             key = {"NightMode": "SetNightMode", "DialogLevel": "SetDialogMode"}.get(
                 eq_type, "Set" + eq_type)
-            self.fw.run_in_context(self._poll_mark, (key, marker, val))
+            self._ctx(self._poll_mark, (key, marker, val))
 
     def _action_set_crossfade(self, on):
+        # Membership as it is now, not as of the last poll: a scene
+        # that ungroups this room and sets crossfade at once must not
+        # change the group it just left.
+        self._refresh_group_master()
         ok, _b, err = self._group_av("SetCrossfadeMode",
                                      ENV_SET_CROSSFADE.format(val=on))
         if ok:
-            self.fw.run_in_context(self._poll_mark, ("SetCrossfade", self._mark_crossfade, on))
+            self._ctx(self._poll_mark, ("SetCrossfade", self._mark_crossfade, on))
         else:
-            self.fw.run_in_context(self._write_error, (err or "SET_CROSSFADE_FAILED",))
+            self._ctx(self._write_error, (err or "SET_CROSSFADE_FAILED",))
 
     def _action_switch_tv_mode(self):
         """Engage the soundbar's physical TV input. URI is
@@ -947,7 +1009,7 @@ class LogicModule:
         on LBS 22000 — Sonos has no "leave TV mode" action."""
         uuid = self._resolve_uuid()
         if not uuid:
-            self.fw.run_in_context(self._write_error, ("TV_NO_UUID",))
+            self._ctx(self._write_error, ("TV_NO_UUID",))
             return
         # The UUID is ASCII-safe (RINCON_xxx) so no XML escaping is
         # needed in the SetAVTransportURI envelope.
@@ -955,20 +1017,20 @@ class LogicModule:
         env = ENV_SET_URI.replace("{uri}", ht_uri)
         ok, _b, err = self._soap("AVTransport", "SetAVTransportURI", env)
         if not ok:
-            self.fw.run_in_context(self._write_error, (
+            self._ctx(self._write_error, (
                 "NO_HT_STREAM" if (not err or err.isdigit()) else err,))
             return
         ok, _b, _err = self._soap("AVTransport", "Play", ENV_PLAY)
         if ok:
-            self.fw.run_in_context(self._mark_tv_mode, (1,))
+            self._ctx(self._mark_tv_mode, (1,))
 
     def _action_set_led(self, on):
         env = ENV_SET_LED.format(val="On" if on else "Off")
         ok, _b, err = self._soap("DeviceProperties", "SetLEDState", env)
         if ok:
-            self.fw.run_in_context(self._poll_mark, ("SetLED", self._mark_led, 1 if on else 0))
+            self._ctx(self._poll_mark, ("SetLED", self._mark_led, 1 if on else 0))
         else:
-            self.fw.run_in_context(self._write_error, (err or "SET_LED_FAILED",))
+            self._ctx(self._write_error, (err or "SET_LED_FAILED",))
 
     def _action_set_group_volume(self, val):
         """SetGroupVolume only works on the group coordinator. Slaves
@@ -983,31 +1045,33 @@ class LogicModule:
         self._snapshot_group_volume()
         ok, _b, err = self._soap("GroupRenderingControl", "SetGroupVolume", env)
         if ok:
-            self.fw.run_in_context(self._poll_mark, ("SetGroupVolume", self._mark_group_volume, int(val)))
+            self._ctx(self._poll_mark, ("SetGroupVolume", self._mark_group_volume, int(val)))
         elif err and err == "701":
             # 701 = "Transition not available" — Sonos returns this
             # when called on a non-coordinator.
-            self.fw.run_in_context(self._write_error, ("GROUP_NOT_COORDINATOR",))
+            self._ctx(self._write_error, ("GROUP_NOT_COORDINATOR",))
         else:
-            self.fw.run_in_context(self._write_error, (err or "SET_GROUP_VOLUME_FAILED",))
+            self._ctx(self._write_error, (err or "SET_GROUP_VOLUME_FAILED",))
 
     def _action_set_trueplay(self, on):
         env = ENV_SET_ROOM_CAL.format(val=int(on))
         ok, _b, err = self._soap("RenderingControl", "SetRoomCalibrationStatus", env)
         if ok:
-            self.fw.run_in_context(self._poll_mark, ("SetTrueplay", self._mark_trueplay, 1 if on else 0))
+            self._ctx(self._poll_mark, ("SetTrueplay", self._mark_trueplay, 1 if on else 0))
         else:
-            self.fw.run_in_context(self._write_error, (
+            self._ctx(self._write_error, (
                 "TRUEPLAY_UNAVAILABLE" if (not err or err.isdigit()) else err,))
 
     def _resolve_uuid(self):
         """Return the player's RINCON UUID. Caches the lookup so
         repeat TV-mode switches don't re-poll the Admin."""
-        if self._uuid:
-            return self._uuid
+        # The Admin record first, every time: a replaced soundbar under
+        # the same room name has a new UUID there.
         rec = _admin_player_record(self._host_spec) or _admin_player_record(self._host)
         if rec and rec.get("uuid"):
             self._uuid = rec["uuid"]
+        elif self._uuid:
+            return self._uuid
         elif self._host:
             # No Admin record (IP-literal Host, Admin not loaded yet):
             # the speaker names itself in its device description.
@@ -1019,14 +1083,17 @@ class LogicModule:
     def _action_set_sleep_timer(self, minutes):
         duration = minutes_to_duration(minutes)
         env = ENV_CONFIGURE_SLEEP.replace("{duration}", duration)
+        # Fresh membership (see _action_set_crossfade): "ungroup the
+        # bedroom + sleep timer" must not stop the living room.
+        self._refresh_group_master()
         ok, _b, err = self._group_av("ConfigureSleepTimer", env)
         if ok:
             # Don't update the remaining output here — the next Tick
             # poll will read the actual value Sonos accepted (it may
             # round to a different granularity).
-            self.fw.run_in_context(self._publish_sleep_dispatched, ())
+            self._ctx(self._publish_sleep_dispatched, ())
         else:
-            self.fw.run_in_context(self._write_error, (err or "SET_SLEEP_FAILED",))
+            self._ctx(self._write_error, (err or "SET_SLEEP_FAILED",))
 
     # ----- Periodic poll ---------------------------------------------------
 
@@ -1035,14 +1102,14 @@ class LogicModule:
         # up by the Admin registry takes effect here too.
         if self._host_spec:
             resolved = resolve_host_spec(self._host_spec)
-            if resolved:
+            if resolved and not self._stale():
                 if resolved != self._host:
                     self._last_verified_host = ""
                 self._host = resolved
         if not self._host:
             # Renamed / removed in Admin, or Admin gone: show offline
             # instead of freezing every output at its last value.
-            self.fw.run_in_context(self._mark_online, (False,))
+            self._ctx(self._mark_online, (False,))
             return
 
         any_ok = False
@@ -1053,17 +1120,17 @@ class LogicModule:
             # Don't spend 15 more timeouts on a speaker that is gone
             # (a tick would take minutes and Online would drop late).
             if err == "HOST_IDENTITY_MISMATCH":
-                self.fw.run_in_context(self._write_error, (err,))
+                self._ctx(self._write_error, (err,))
             else:
                 # It may come back with another speaker's old IP.
                 self._last_verified_host = ""
-            self.fw.run_in_context(self._mark_online, (False,))
+            self._ctx(self._mark_online, (False,))
             return
         if ok:
             any_ok = True
             try:
                 v = int(extract_response_field(body, "CurrentBass") or 0)
-                self.fw.run_in_context(self._poll_mark, ("SetBass", self._mark_bass, v))
+                self._ctx(self._poll_mark, ("SetBass", self._mark_bass, v))
             except ValueError:
                 pass
         ok, body, _err = self._soap("RenderingControl", "GetTreble", ENV_GET_TREBLE)
@@ -1071,7 +1138,7 @@ class LogicModule:
             any_ok = True
             try:
                 v = int(extract_response_field(body, "CurrentTreble") or 0)
-                self.fw.run_in_context(self._poll_mark, ("SetTreble", self._mark_treble, v))
+                self._ctx(self._poll_mark, ("SetTreble", self._mark_treble, v))
             except ValueError:
                 pass
         # Loudness — channel-keyed boolean.
@@ -1079,37 +1146,40 @@ class LogicModule:
         if ok:
             any_ok = True
             v = 1 if (extract_response_field(body, "CurrentLoudness") == "1") else 0
-            self.fw.run_in_context(self._poll_mark, ("SetLoudness", self._mark_loudness, v))
+            self._ctx(self._poll_mark, ("SetLoudness", self._mark_loudness, v))
         # Soundbar EQs — silently skip when not supported (returned by
         # non-soundbar models with a SOAP fault). No LastError on poll
         # failures since the integrator already knows from the
         # NIGHTMODE_UNSUPPORTED tag on the explicit Set call.
-        ok, body, _err = self._get_eq("NightMode")
+        # A setting the speaker refuses shows 0: after a Host change
+        # (Arc -> One SL) or a removed Sub it would keep the old value.
+        ok, body, err = self._get_eq("NightMode")
         if ok:
             v = 1 if (extract_response_field(body, "CurrentValue") == "1") else 0
-            self.fw.run_in_context(self._poll_mark, ("SetNightMode", self._mark_night, v))
-        ok, body, _err = self._get_eq("DialogLevel")
+            self._ctx(self._poll_mark, ("SetNightMode", self._mark_night, v))
+        elif (err or "").isdigit():
+            self._ctx(self._poll_mark, ("SetNightMode", self._mark_night, 0))
+        ok, body, err = self._get_eq("DialogLevel")
         if ok:
             v = 1 if (extract_response_field(body, "CurrentValue") == "1") else 0
-            self.fw.run_in_context(self._poll_mark, ("SetDialogMode", self._mark_dialog, v))
+            self._ctx(self._poll_mark, ("SetDialogMode", self._mark_dialog, v))
+        elif (err or "").isdigit():
+            self._ctx(self._poll_mark, ("SetDialogMode", self._mark_dialog, 0))
         # TV mode — derive from CurrentURI (GetMediaInfo). Soundbars
         # report x-sonos-htastream:... when their physical input is
         # engaged; everything else is music. x-rincon:RINCON_... means
         # this speaker is a group member: group settings (crossfade,
         # sleep timer) are then read from / sent to the coordinator.
-        ok, body, _err = self._soap("AVTransport", "GetMediaInfo", ENV_GET_MEDIA)
-        if ok:
-            cur_uri = extract_response_field(body, "CurrentURI") or ""
+        cur_uri = self._refresh_group_master()
+        if cur_uri is not None:
             on = 1 if cur_uri.startswith("x-sonos-htastream:") else 0
-            self.fw.run_in_context(self._mark_tv_mode, (on,))
-            m = re.match(r"x-rincon:(RINCON_[A-Za-z0-9]+)", cur_uri)
-            self._group_master = m.group(1) if m else ""
+            self._ctx(self._mark_tv_mode, (on,))
         # Crossfade — AVTransport boolean.
         ok, body, _err = self._group_av("GetCrossfadeMode", ENV_GET_CROSSFADE)
         if ok:
             any_ok = True
             v = 1 if (extract_response_field(body, "CrossfadeMode") == "1") else 0
-            self.fw.run_in_context(self._poll_mark, ("SetCrossfade", self._mark_crossfade, v))
+            self._ctx(self._poll_mark, ("SetCrossfade", self._mark_crossfade, v))
         # Sleep timer remaining — duration string, 0 when no timer
         # active. Polled on every Tick so the countdown moves visibly.
         ok, body, _err = self._group_av(
@@ -1117,20 +1187,20 @@ class LogicModule:
         if ok:
             any_ok = True
             raw = extract_response_field(body, "RemainingSleepTimerDuration") or ""
-            self.fw.run_in_context(self._mark_sleep_remaining, (duration_to_seconds(raw),))
+            self._ctx(self._mark_sleep_remaining, (duration_to_seconds(raw),))
 
         # LED state — "On"/"Off" string in CurrentLEDState.
         ok, body, _err = self._soap("DeviceProperties", "GetLEDState", ENV_GET_LED)
         if ok:
             v = 1 if (extract_response_field(body, "CurrentLEDState") or "").strip() == "On" else 0
-            self.fw.run_in_context(self._poll_mark, ("SetLED", self._mark_led, v))
+            self._ctx(self._poll_mark, ("SetLED", self._mark_led, v))
 
         # Battery — only present on portable speakers (Move / Roam).
         # Non-portable hardware returns 404 at /status/batterystatus
         # which we treat as "no battery" and leave outputs at 0.
         pct, charging = self._fetch_battery_status()
         if pct is not None:
-            self.fw.run_in_context(self._mark_battery, (pct, charging))
+            self._ctx(self._mark_battery, (pct, charging))
 
         # Group volume — works only on the coordinator. Slaves get a
         # SOAP fault; we silently skip the output update so a slave
@@ -1142,16 +1212,21 @@ class LogicModule:
         # A group member is skipped (both calls would only fault).
         ok = False
         if not self._group_master:
-            snap_ok = True
+            snap = True
             if "SetGroupVolume" not in self._pending:
-                snap_ok = self._snapshot_group_volume()
-            ok, body, _err = self._soap("GroupRenderingControl",
-                                        "GetGroupVolume", ENV_GET_GROUP_VOLUME)
-            ok = ok and snap_ok
+                snap = self._snapshot_group_volume()
+            if snap is None:
+                # Rooms at 0, no fresh snapshot: the read would be the
+                # old level, and as reference it would swallow the
+                # morning's SetGroupVolume to that very level.
+                self._ctx(self._forget_group_volume, ())
+            elif snap:
+                ok, body, _err = self._soap("GroupRenderingControl",
+                                            "GetGroupVolume", ENV_GET_GROUP_VOLUME)
         if ok:
             try:
                 v = int(extract_response_field(body, "CurrentVolume") or 0)
-                self.fw.run_in_context(self._poll_mark, ("SetGroupVolume", self._mark_group_volume, v))
+                self._ctx(self._poll_mark, ("SetGroupVolume", self._mark_group_volume, v))
             except ValueError:
                 pass
 
@@ -1166,13 +1241,15 @@ class LogicModule:
             ("SubEnable",      self._mark_sub_enable),
             ("SubGain",        self._mark_sub_gain),
         ):
-            ok, body, _err = self._get_eq(eq_type)
+            ok, body, err = self._get_eq(eq_type)
             if ok:
                 try:
                     v = int(extract_response_field(body, "CurrentValue") or 0)
-                    self.fw.run_in_context(self._poll_mark, ("Set" + eq_type, marker, v))
+                    self._ctx(self._poll_mark, ("Set" + eq_type, marker, v))
                 except ValueError:
                     pass
+            elif (err or "").isdigit():
+                self._ctx(self._poll_mark, ("Set" + eq_type, marker, 0))
 
         # Trueplay — RoomCalibrationEnabled (applied or not) +
         # RoomCalibrationAvailable (whether a calibration profile
@@ -1182,14 +1259,14 @@ class LogicModule:
         if ok:
             en = 1 if (extract_response_field(body, "RoomCalibrationEnabled") == "1") else 0
             av = 1 if (extract_response_field(body, "RoomCalibrationAvailable") == "1") else 0
-            self.fw.run_in_context(self._poll_mark, ("SetTrueplay", self._mark_trueplay, en))
-            self.fw.run_in_context(self._mark_trueplay_avail, (av,))
+            self._ctx(self._poll_mark, ("SetTrueplay", self._mark_trueplay, en))
+            self._ctx(self._mark_trueplay_avail, (av,))
 
         # Online flag — set when at least one SOAP responded. A
         # totally unreachable player has every call timing out.
-        self.fw.run_in_context(self._mark_online, (any_ok,))
+        self._ctx(self._mark_online, (any_ok,))
         if self.debug is not None:
-            self.fw.run_in_context(self._inc_poll, ())
+            self._ctx(self._inc_poll, ())
 
     # ----- Output marshalling (runs in node context) -----------------------
 
@@ -1251,6 +1328,8 @@ class LogicModule:
             return False, "", "UNSUPPORTED"
         ok, body, err = self._soap("RenderingControl", "GetEQ",
                                    ENV_GET_EQ.format(eq=eq_type))
+        if self._stale():
+            return False, "", "STALE"
         if ok:
             self._eq_unsupported.pop(eq_type, None)
         elif (err or "").isdigit():
@@ -1274,8 +1353,12 @@ class LogicModule:
             )
         except requests.exceptions.RequestException:
             return None, None
+        if self._stale():
+            return None, None
         if resp.status_code == 404:
             self._no_battery = self._poll_no
+            # Was a portable speaker before (Host changed): no battery.
+            self._ctx(self._mark_battery, (0, False))
             return None, None
         if resp.status_code != 200:
             return None, None
@@ -1319,6 +1402,9 @@ class LogicModule:
         if c != self._last_battery_charging:
             self._last_battery_charging = c
             self.fw.set_output("BatteryCharging", c)
+
+    def _forget_group_volume(self):
+        self._last_group_volume = None
 
     def _mark_group_volume(self, val):
         v = max(0, min(100, int(val)))
