@@ -30,6 +30,7 @@ and LBS 22002 Sonos Admin nodes. Discover's KNX-friendly outputs
 input is the new ``DiscoveryTimeout``.
 """
 
+import html as _html
 import json
 import random
 import re
@@ -39,6 +40,7 @@ import threading
 import time
 import types
 import urllib.parse
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
@@ -77,6 +79,7 @@ SSDP_FALLBACK_TARGET = "ssdp:all"
 SSDP_MAX_FOUND = 512          # replies kept per scan (spoofed floods)
 DESCRIPTION_MAX_BYTES = 256 * 1024
 TOPOLOGY_MAX_BYTES = 4 * 1024 * 1024   # a 300-speaker household is ~1 MB
+BROWSE_MAX_BYTES = 4 * 1024 * 1024     # one Browse page (<= 100 entries)
 DISCOVERY_WORKERS = 16
 IGNORED_MAX = 512
 
@@ -185,7 +188,8 @@ def _register_server(role, server):
 
 
 _admin_instance_ref = {"instance": None}   # Wrapped in dict so swap is atomic.
-# id(instance) -> its last two Tick times; finds a second Admin block.
+# id(instance) -> {"t": its last two Tick times, "limit": how long its
+# entry stays without a tick}; finds a second Admin block.
 _admin_beats = {}
 # Stores of the pre-envelope layout; read once for migration only.
 _LEGACY_STORES = ("PersistedPlayers", "PersistedStations", "PersistedGroups",
@@ -209,7 +213,8 @@ SESSION_COOKIE = "sonos_admin_session"
 SESSION_TTL_S = 30 * 24 * 3600
 MAX_SESSIONS = 32
 LOGIN_FAIL_WINDOW_S = 900
-LOGIN_FAIL_MAX = 10
+LOGIN_FAIL_MAX = 10          # per client (address the HS forwards for)
+LOGIN_FAIL_MAX_GLOBAL = 30   # all clients together: the brute-force cap
 LOGIN_FAIL_DELAY_S = 1.0
 PW_MIN_LEN = 8
 PBKDF2_ITERATIONS = 60000
@@ -270,7 +275,7 @@ def oauth_state_valid(token, consume=False):
 _auth_lock = threading.Lock()
 _scan_lock = threading.Lock()   # one SSDP discovery scan at a time
 _sessions = {}         # token -> monotonic expiry (in memory: reboot = log in again)
-_login_failures = []   # monotonic timestamps of recent failed logins
+_login_failures = []   # (monotonic time, client) of recent failed logins
 
 
 def _normalize_base_path(value):
@@ -294,6 +299,10 @@ def _parse_host_list(text):
     out = []
     for part in re.split(r"[\s,;]+", str(text or "")):
         part = part.strip().lower().rstrip(".")
+        if part.startswith(".") and part.count(".") < 2:
+            # ".nl" would let every .nl web site past the DNS-rebinding
+            # guard: a domain entry needs at least two labels.
+            continue
         if part and re.match(r"^\.?[a-z0-9-]+(\.[a-z0-9-]+)*$", part):
             out.append(part)
     return out
@@ -352,6 +361,10 @@ def set_remote_password(password):
         pw_hash = _hash_password(password, salt)
     else:
         salt, pw_hash = "", ""
+    with _auth_lock:
+        # A new password ends a lock-out: the admin on the LAN can let
+        # remote users in again at once.
+        del _login_failures[:]
     with _registry_lock:
         _web_access["salt"] = salt
         _web_access["pwHash"] = pw_hash
@@ -359,21 +372,28 @@ def set_remote_password(password):
         _sessions.clear()
 
 
-def check_remote_password(password):
-    """Constant-time password check with a global brake: after
-    LOGIN_FAIL_MAX failures inside LOGIN_FAIL_WINDOW_S every further
-    attempt is refused until the window has passed. Returns
+def check_remote_password(password, client=""):
+    """Constant-time password check with two brakes inside
+    LOGIN_FAIL_WINDOW_S: LOGIN_FAIL_MAX failures from one ``client``
+    lock that client out, LOGIN_FAIL_MAX_GLOBAL failures from all of
+    them together lock every login. With one global brake only,
+    anybody on the internet could keep the real admin out for good by
+    typing ten wrong passwords every quarter of an hour. Returns
     "ok", "bad" or "locked"."""
     import hmac
     now = time.monotonic()
+    entry = (now, client or "")
     with _auth_lock:
-        _login_failures[:] = [t for t in _login_failures if now - t < LOGIN_FAIL_WINDOW_S]
-        if len(_login_failures) >= LOGIN_FAIL_MAX:
+        _login_failures[:] = [f for f in _login_failures
+                              if now - f[0] < LOGIN_FAIL_WINDOW_S]
+        if len(_login_failures) >= LOGIN_FAIL_MAX_GLOBAL:
+            return "locked"
+        if sum(1 for f in _login_failures if f[1] == entry[1]) >= LOGIN_FAIL_MAX:
             return "locked"
         # Count the attempt BEFORE the (slow) hash: otherwise many
         # parallel requests all pass the check above and the brake
         # only kicks in after they have been tried.
-        _login_failures.append(now)
+        _login_failures.append(entry)
     with _registry_lock:
         salt = _web_access.get("salt") or ""
         stored = _web_access.get("pwHash") or ""
@@ -387,10 +407,24 @@ def check_remote_password(password):
         return "bad"
     with _auth_lock:
         try:
-            _login_failures.remove(now)
+            _login_failures.remove(entry)
         except ValueError:
             pass
     return "ok"
+
+
+def login_lock_state():
+    """(failed logins in the window, seconds until every login works
+    again; 0 when the global brake is not on)."""
+    now = time.monotonic()
+    with _auth_lock:
+        recent = [f[0] for f in _login_failures if now - f[0] < LOGIN_FAIL_WINDOW_S]
+    locked_for = 0
+    if len(recent) >= LOGIN_FAIL_MAX_GLOBAL:
+        recent.sort()
+        oldest_needed = recent[len(recent) - LOGIN_FAIL_MAX_GLOBAL]
+        locked_for = max(1, int(LOGIN_FAIL_WINDOW_S - (now - oldest_needed)))
+    return len(recent), locked_for
 
 
 def new_session():
@@ -612,6 +646,25 @@ def resolve_host(spec):
     return ""
 
 
+def _rekey_player(old_id):
+    """Move the record under ``old_id`` to an id of its own (its UUID,
+    else its MAC, else a fresh one) and point group presets at it.
+    Caller holds _registry_lock. Returns the new id."""
+    rec = _players.pop(old_id)
+    new_id = rec.get("uuid") or rec.get("mac") or ""
+    if not new_id or new_id in _players:
+        new_id = _new_id("p_", _players)
+    rec["id"] = new_id
+    _players[new_id] = rec
+    for g in _groups.values():
+        if g.get("master") == old_id:
+            g["master"] = new_id
+        members = g.get("members") or []
+        if old_id in members:
+            g["members"] = [new_id if m == old_id else m for m in members]
+    return new_id
+
+
 def _same_speaker(rec, uuid, mac, ip):
     """Could ``rec`` be the speaker identified by uuid / mac / ip?
     The strongest identity both sides know decides."""
@@ -620,6 +673,21 @@ def _same_speaker(rec, uuid, mac, ip):
     if mac and rec.get("mac"):
         return _norm_mac(rec.get("mac") or "") == mac
     return not rec.get("ip") or not ip or rec.get("ip") == ip
+
+
+def _xml_text(resp, raw):
+    """``raw`` (the body of an XML answer) as text. A Sonos sends UTF-8;
+    an answer without a charset in its Content-Type was decoded as
+    Latin-1 by requests, which garbled every accented letter."""
+    try:
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+    except Exception:  # noqa: BLE001
+        ctype = ""
+    m = re.search(r'charset\s*=\s*"?([a-z0-9._-]+)', ctype)
+    try:
+        return raw.decode(m.group(1) if m else "utf-8", "replace")
+    except LookupError:
+        return raw.decode("utf-8", "replace")
 
 
 def _new_id(prefix, registry):
@@ -918,6 +986,13 @@ def get_station_indices(player_spec=None):
 # budget; 2 MB is plenty for a 10-second clip at decent quality. The
 # upload form in the web UI shows the limit.
 MAX_SOUND_BYTES = 2 * 1024 * 1024
+# Request bodies: a sound upload is base64 JSON; everything else is a
+# few KB at most (a preset with its music-service metadata). Checked
+# against Content-Length before a byte is read, so nobody - logged in
+# or not - makes the server allocate and parse megabytes of JSON.
+JSON_MAX_BYTES = 256 * 1024
+SOUND_UPLOAD_MAX_BYTES = MAX_SOUND_BYTES * 2
+LOGIN_MAX_BYTES = 4096
 # Total budget for all uploaded sounds together. They live base64-encoded
 # in one retentive store; the SDK documents no store size limit, so stay
 # conservative.
@@ -1099,7 +1174,12 @@ def _read_capped(resp, limit, deadline_s):
     """Body of a streamed requests response, or None when it is larger
     than ``limit`` or takes longer than ``deadline_s`` in total.
     requests' timeout applies per read: a device sending a byte every
-    second would otherwise hold the (single) scan thread for hours."""
+    second would otherwise hold the (single) scan thread for hours.
+
+    The body is read undecoded and a gzip/deflate body is inflated here
+    with the same cap on its output: urllib3 inflates each read chunk
+    in one go, so a 64 KiB "zip bomb" from a rogue device on the LAN
+    became 64 MB in memory before any limit was checked."""
     timer = threading.Timer(deadline_s, resp.close)
     timer.daemon = True
     timer.start()
@@ -1107,7 +1187,7 @@ def _read_capped(resp, limit, deadline_s):
     chunks, total = [], 0
     try:
         while True:
-            chunk = resp.raw.read(65536, decode_content=True)
+            chunk = resp.raw.read(65536, decode_content=False)
             if not chunk:
                 break
             total += len(chunk)
@@ -1122,7 +1202,37 @@ def _read_capped(resp, limit, deadline_s):
             resp.close()
         except Exception:
             pass
-    return b"".join(chunks)
+    return _inflate_capped(b"".join(chunks), _content_encoding(resp), limit)
+
+
+# Asked of every device read: a Sonos answers uncompressed anyway.
+_NO_COMPRESSION = {"Accept-Encoding": "identity"}
+
+
+def _content_encoding(resp):
+    try:
+        return ((getattr(resp, "headers", None) or {}).get("Content-Encoding")
+                or "").strip().lower()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _inflate_capped(raw, encoding, limit):
+    """``raw`` as sent (Content-Encoding ``encoding``) decoded, or None
+    when it is not readable or inflates past ``limit`` bytes."""
+    if encoding in ("", "identity"):
+        return raw
+    if encoding not in ("gzip", "x-gzip", "deflate"):
+        return None
+    # 47 = auto-detect a gzip or zlib header; -15 = raw deflate, which
+    # some servers send as "deflate".
+    for wbits in ((47,) if encoding != "deflate" else (47, -15)):
+        try:
+            out = zlib.decompressobj(wbits).decompress(raw, limit + 1)
+        except zlib.error:
+            continue
+        return out if len(out) <= limit else None
+    return None
 
 
 def _ssdp_scan(timeout_sec=4, known=None):
@@ -1227,7 +1337,8 @@ def _fetch_device_info(location):
     <roomName>...</roomName> in /xml/device_description.xml. Returns an
     empty dict on failure so discovery still works for offline players."""
     try:
-        resp = requests.get(location, timeout=(1.5, 2), stream=True)
+        resp = requests.get(location, timeout=(1.5, 2), stream=True,
+                            headers=_NO_COMPRESSION)
         raw = _read_capped(resp, DESCRIPTION_MAX_BYTES, 4.0)
         if raw is None:
             return {"model": "", "zoneName": "", "uuid": ""}
@@ -1278,7 +1389,8 @@ def _fetch_topology(ip, timeout=3, deadline_s=8.0):
             "http://{}:1400/ZoneGroupTopology/Control".format(ip),
             data=_ZGT_ENV.encode("utf-8"),
             headers={"Content-Type": 'text/xml; charset="utf-8"',
-                     "SOAPACTION": '"urn:schemas-upnp-org:service:ZoneGroupTopology:1#GetZoneGroupState"'},
+                     "SOAPACTION": '"urn:schemas-upnp-org:service:ZoneGroupTopology:1#GetZoneGroupState"',
+                     "Accept-Encoding": "identity"},
             # Short connect timeout: a switched-off speaker (holidays,
             # nights) must not eat the scan's time budget.
             timeout=(1.5, timeout),
@@ -1297,10 +1409,13 @@ def _fetch_topology(ip, timeout=3, deadline_s=8.0):
         return None
     state = _unescape_xml(raw.decode("utf-8", "replace"))
     out = {}
-    for m in re.finditer(r"<(?:ZoneGroupMember|Satellite)\s([^>]*)>", state):
+    # [^<>]* and the \b keep both patterns linear: "<Satellite " a
+    # million times without a closing ">" made [^>]* rescan the rest of
+    # the document from every occurrence (minutes of CPU per scan).
+    for m in re.finditer(r"<(?:ZoneGroupMember|Satellite)\s([^<>]*)>", state):
         if len(out) >= SSDP_MAX_FOUND:
             break
-        attrs = dict(re.findall(r'(\w+)="([^"]*)"', m.group(1)))
+        attrs = dict(re.findall(r'\b(\w+)="([^"]*)"', m.group(1)))
         uuid = attrs.get("UUID") or ""
         if not uuid:
             continue
@@ -1646,11 +1761,46 @@ def _unescape_xml(s):
     return s.replace("&amp;", "&")
 
 
+def _iter_blocks(xml, tag):
+    """(attributes, inner text) of every <tag ...>...</tag>, in order.
+
+    Plain str.find instead of a lazy regex: "<item>" repeated without a
+    closing tag made the "<item ...>(.*?)</item>" pattern rescan the
+    rest of the answer from every occurrence, which a broken or hostile
+    device could use to keep the HomeServer's Python busy for hours.
+    Every character is looked at a bounded number of times here."""
+    opener, closer = "<" + tag, "</" + tag + ">"
+    n = len(xml)
+    i = 0
+    while True:
+        i = xml.find(opener, i)
+        if i < 0:
+            return
+        j = i + len(opener)
+        if j >= n:
+            return
+        if xml[j] not in "> \t\r\n/":
+            i = j               # <items>, <resMD> ...: another tag
+            continue
+        k = xml.find(">", j)
+        if k < 0:
+            return
+        if xml[k - 1] == "/":   # <tag/>: empty, nothing to return
+            i = k + 1
+            continue
+        end = xml.find(closer, k + 1)
+        if end < 0:
+            return
+        yield xml[j:k], xml[k + 1:end]
+        i = end + len(closer)
+
+
 def _extract_tag(xml, tag):
     """Return the inner text of <tag>...</tag> (handles namespaced tags)
     or '' when not present. Does NOT XML-unescape — callers decide."""
-    m = re.search(r"<{t}[^>]*>([\s\S]*?)</{t}>".format(t=re.escape(tag)), xml)
-    return m.group(1) if m else ""
+    for _attrs, inner in _iter_blocks(xml, tag):
+        return inner
+    return ""
 
 
 def _parse_didl_items(didl_xml):
@@ -1670,8 +1820,7 @@ def _parse_didl_items(didl_xml):
     the playlist URI)."""
     items = []
     # Items first (favorites, tracks, radio).
-    for m in re.finditer(r"<item\b[^>]*>([\s\S]*?)</item>", didl_xml):
-        inner = m.group(1)
+    for _attrs, inner in _iter_blocks(didl_xml, "item"):
         title = _unescape_xml(_extract_tag(inner, "dc:title"))
         outer_class = _extract_tag(inner, "upnp:class")
         res = _unescape_xml(_extract_tag(inner, "res"))
@@ -1697,8 +1846,11 @@ def _parse_didl_items(didl_xml):
             "type": _classify(effective_class, res),
         })
     # Containers (Sonos Playlists from SQ: browse).
-    for m in re.finditer(r"<container\b[^>]*id=\"([^\"]+)\"[^>]*>([\s\S]*?)</container>", didl_xml):
-        cid, inner = m.group(1), m.group(2)
+    for attrs, inner in _iter_blocks(didl_xml, "container"):
+        mid = re.search(r'(?:^|\s)id="([^"]+)"', attrs)
+        if not mid:
+            continue
+        cid = mid.group(1)
         title = _unescape_xml(_extract_tag(inner, "dc:title"))
         upnp_class = _extract_tag(inner, "upnp:class") or "object.container.playlistContainer"
         # SQ: containers carry a queue URI of the form `file:///jffs/settings/savedqueues.rsq#NN`
@@ -1789,6 +1941,7 @@ def _browse_page(host, object_id, start, count, timeout):
     headers = {
         "Content-Type": 'text/xml; charset="utf-8"',
         "SOAPACTION": '"urn:schemas-upnp-org:service:ContentDirectory:1#Browse"',
+        "Accept-Encoding": "identity",
     }
     envelope = ENV_BROWSE.format(object_id=object_id, start=start, count=count)
     try:
@@ -1797,18 +1950,32 @@ def _browse_page(host, object_id, start, count, timeout):
             data=envelope.encode("utf-8"),
             headers=headers,
             timeout=timeout,
+            stream=True,
         )
     except requests.exceptions.RequestException:
         return None
     if resp.status_code != 200:
+        try:
+            resp.close()
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+    # Capped like the topology read: a page of 100 favourites is a few
+    # hundred KB; anything far beyond that is not a Sonos answer.
+    raw = _read_capped(resp, BROWSE_MAX_BYTES, max(2.0, 2.0 * timeout))
+    if raw is None:
         return None
     # The response Result is XML-escaped DIDL-Lite text wrapped in <Result>.
-    result_match = re.search(r"<Result>([\s\S]*?)</Result>", resp.text)
-    if not result_match:
+    body = _xml_text(resp, raw)
+    result = None
+    for _attrs, inner in _iter_blocks(body, "Result"):
+        result = inner
+        break
+    if result is None:
         return None
-    total_m = re.search(r"<TotalMatches>(\d+)</TotalMatches>", resp.text)
-    num_m = re.search(r"<NumberReturned>(\d+)</NumberReturned>", resp.text)
-    didl = _unescape_xml(result_match.group(1))
+    total_m = re.search(r"<TotalMatches>(\d+)</TotalMatches>", body)
+    num_m = re.search(r"<NumberReturned>(\d+)</NumberReturned>", body)
+    didl = _unescape_xml(result)
     items = _parse_didl_items(didl)
     return (items, int(total_m.group(1)) if total_m else 0,
             int(num_m.group(1)) if num_m else len(items))
@@ -2279,7 +2446,10 @@ input.num { width: 64px; font-weight: bold; }
 <script>
 // Page base: '' on http://<hs>:8080/, '/sonos' when the HomeServer
 // forwards https://<hs>/sonos/ — with or without the trailing slash.
-const BASE = location.pathname.replace(/\/(index\.html)?$/, '');
+// Only a plain path (what a base path can be): anything else - a
+// "//other.host" path in particular - would send the API calls to
+// another site.
+const BASE = (p => /^(\/[\w.~-]+)*$/.test(p) ? p : '')(location.pathname.replace(/\/(index\.html)?$/, ''));
 document.querySelectorAll('a[data-href]').forEach(a => { a.href = BASE + a.dataset.href; });
 function toast(msg, err) {
   const t = document.getElementById('toast');
@@ -2617,7 +2787,10 @@ async function refreshSounds() {
 async function refreshRemote() {
   const r = await api('GET', '/api/remote-access');
   document.getElementById('ra-url').textContent = r.url || '(off: base path E1 is empty)';
-  document.getElementById('ra-status').textContent = r.status;
+  document.getElementById('ra-status').textContent = r.status
+    + (r.loginLockedFor ? ' - Remote login paused for ' + Math.ceil(r.loginLockedFor / 60)
+       + ' min after ' + r.failedLogins + ' failed attempts (setting a new password ends this).'
+       : (r.failedLogins ? ' - ' + r.failedLogins + ' failed login(s) in the last 15 min.' : ''));
   if (document.activeElement !== document.getElementById('ra-hosts')) {
     setField('ra-hosts', r.allowedHosts || '');
   }
@@ -2763,10 +2936,17 @@ async function refreshGroups() {
   renderMemberChips(document.getElementById('ng-members'),
                     keepChips, masterSel.value);
 
-  // Now the table itself - unless a member editor is open: rebuilding
-  // closed it and threw away the ticks. Save / Cancel refresh it.
+  // Now the table itself. Member editors that are open come back after
+  // the rebuild with what the user picked in them (a rebuild used to
+  // close them and throw the ticks away); one whose group is gone
+  // closes.
   const tbody = document.querySelector('#groups tbody');
-  if (tbody.querySelector('tr[data-open="1"]')) return;
+  const openEditors = [];
+  for (const tr of tbody.querySelectorAll('tr[id^="gedit-"][data-open="1"]')) {
+    const sel = tr.querySelector('select[data-gemaster]');
+    openEditors.push({ id: tr.id.slice('gedit-'.length), master: sel ? sel.value : '',
+                       checked: chipsCheckedSet(tr.querySelector('[data-gemembers]')) });
+  }
   tbody.innerHTML = '';
   const sorted = r.groups;
   sorted.forEach((g) => {
@@ -2797,6 +2977,35 @@ async function refreshGroups() {
     tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#808080;padding:12px">' +
       'No group presets yet. Scroll down to add one.</td></tr>';
   }
+  for (const e of openEditors) {
+    const g = sorted.find(x => x.id === e.id);
+    if (g) openGroupEditor(g, _playerIndex[e.master] ? e.master : g.master, e.checked);
+  }
+}
+
+// Open the member editor under a group's row. ``master`` / ``checked``:
+// what to show - the saved group, or what the user had picked before a
+// refresh rebuilt the table.
+function openGroupEditor(g, master, checked) {
+  const editTr = document.getElementById('gedit-' + g.id);
+  if (!editTr) return;
+  const cell = editTr.querySelector('td');
+  const playerOpts = Object.entries(_playerIndex)
+    .map(([pid, label]) =>
+      '<option value="' + esc(pid) + '"' + (pid === master ? ' selected' : '') + '>' +
+      esc(label) + '</option>').join('');
+  cell.innerHTML =
+    '<div class="row"><label class="muted" style="width:60px">Master:</label>' +
+      '<select data-gemaster="' + esc(g.id) + '" style="max-width:240px">' + playerOpts + '</select></div>' +
+    '<div class="row"><label class="muted" style="width:60px;vertical-align:top">Members:</label>' +
+      '<div class="members-pick" data-gemembers="' + esc(g.id) + '"></div></div>' +
+    '<div class="row"><button class="small" data-gsave="' + esc(g.id) + '">Save</button>' +
+      '<button class="small secondary" data-gcancel="' + esc(g.id) + '">Cancel</button></div>';
+  editTr.style.display = '';
+  editTr.dataset.open = '1';
+  // Render chips through the shared helper so the master is shown
+  // tagged + locked. Re-renders on master-select change below.
+  renderMemberChips(cell.querySelector('[data-gemembers]'), checked, master);
 }
 
 document.addEventListener('click', (ev) => withButton(ev.target, async () => {
@@ -2818,25 +3027,7 @@ document.addEventListener('click', (ev) => withButton(ev.target, async () => {
       const r = (await api('GET', '/api/groups')).groups;
       const g = r.find(x => x.id === t.dataset.geditOpen);
       if (!g) return;
-      const cell = editTr.querySelector('td');
-      const playerOpts = Object.entries(_playerIndex)
-        .map(([pid, label]) =>
-          '<option value="' + esc(pid) + '"' + (pid === g.master ? ' selected' : '') + '>' +
-          esc(label) + '</option>').join('');
-      cell.innerHTML =
-        '<div class="row"><label class="muted" style="width:60px">Master:</label>' +
-          '<select data-gemaster="' + esc(g.id) + '" style="max-width:240px">' + playerOpts + '</select></div>' +
-        '<div class="row"><label class="muted" style="width:60px;vertical-align:top">Members:</label>' +
-          '<div class="members-pick" data-gemembers="' + esc(g.id) + '"></div></div>' +
-        '<div class="row"><button class="small" data-gsave="' + esc(g.id) + '">Save</button>' +
-          '<button class="small secondary" data-gcancel="' + esc(g.id) + '">Cancel</button></div>';
-      editTr.style.display = '';
-      editTr.dataset.open = '1';
-      // Render chips through the shared helper so the master is shown
-      // tagged + locked. Re-renders on master-select change below.
-      renderMemberChips(cell.querySelector('[data-gemembers]'),
-                        new Set(g.members || []),
-                        g.master);
+      openGroupEditor(g, g.master, new Set(g.members || []));
     }
     if (t.dataset.gcancel) {
       const editTr = document.getElementById('gedit-' + t.dataset.gcancel);
@@ -2910,11 +3101,12 @@ document.getElementById('ng-add').addEventListener('click', guarded(async () => 
 document.addEventListener('change', async (ev) => {
   const t = ev.target;
   if (t.dataset && t.dataset.gedit && t.dataset.field) {
+    let ok = false;
     try { await save('PATCH', '/api/groups/' + encodeURIComponent(t.dataset.gedit),
-                     { [t.dataset.field]: t.value }); toast('Saved'); }
+                     { [t.dataset.field]: t.value }); toast('Saved'); ok = true; }
     catch (e) { toast(e.message, true); }
-    // Re-sort after a renumber, or put the old number back on error.
-    if (t.dataset.field === 'index') refreshWhenIdle('#groups', refreshGroups);
+    // Re-sort after a renumber; put the saved value back after an error.
+    if (t.dataset.field === 'index' || !ok) refreshWhenIdle('#groups', refreshGroups);
   }
 });
 
@@ -3356,7 +3548,8 @@ def _login_page():
         "<p class=\"muted\">Remote access through the HomeServer. The password is set "
         "in the Sonos Admin on the local network (section Remote access).</p></div>"
         "<script>"
-        "const BASE=location.pathname.replace(/\\/(index\\.html|login)?$/,'');"
+        "const BASE=(p=>/^(\\/[\\w.~-]+)*$/.test(p)?p:'')"
+        "(location.pathname.replace(/\\/(index\\.html|login)?$/,''));"
         "document.getElementById('f').addEventListener('submit',async ev=>{"
         "ev.preventDefault();const e=document.getElementById('e');e.textContent='';"
         "try{const r=await fetch(BASE+'/login',{method:'POST',"
@@ -3384,7 +3577,6 @@ def _remote_locked_page():
 
 
 def _small_page(title, message):
-    import html as _html
     return (
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
@@ -3399,7 +3591,8 @@ def _tile_fragment(base_url):
     same structure as the HS start page's tiles so Gira styling applies.
     The link keeps its trailing slash: the HS forwards /sonos/ only and
     answers /sonos itself with 404."""
-    url = base_url.rstrip("/") + "/"
+    # Escaped: the address comes from the request's Host header.
+    url = _html.escape(base_url.rstrip("/") + "/", quote=True)
     return (
         '<a id="config_sonos_admin" class="box" href="{url}" target="_blank">\n'
         '  <img class="box_img" src="{url}icon.svg" />\n'
@@ -3468,14 +3661,61 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
     MAX_HANDLERS = 64
     request_queue_size = 128
     SLOT_WAIT_S = 10.0
+    # One address may hold this many handlers at once. Without it a
+    # single device sending a byte every 29 s on 64 connections (each
+    # read has a 30 s timeout) kept every handler busy for as long as
+    # it liked: no admin page, and no school-bell clip for the
+    # speakers. A browser uses 6, a speaker 1-2. Requests forwarded by
+    # the HomeServer all come from its own address and are not counted.
+    PER_IP_MAX = 16
 
     def __init__(self, *a, **kw):
         self._slots = threading.BoundedSemaphore(self.MAX_HANDLERS)
+        self._per_ip = {}
+        self._per_ip_lock = threading.Lock()
         self.dropped = 0
+        self.dropped_per_ip = 0
         super().__init__(*a, **kw)
 
+    def _ip_key(self, client_address):
+        ip = (client_address[0] if client_address else "") or ""
+        if ip.startswith("::ffff:"):
+            ip = ip[7:]
+        if ip.startswith("127.") or ip == "::1":
+            return None
+        admin = getattr(self, "admin", None)
+        if ip and ip == getattr(admin, "_lan_ip", None):
+            return None
+        return ip
+
+    def _take_ip(self, key):
+        if key is None:
+            return True
+        with self._per_ip_lock:
+            n = self._per_ip.get(key, 0)
+            if n >= self.PER_IP_MAX:
+                return False
+            self._per_ip[key] = n + 1
+            return True
+
+    def _give_ip(self, key):
+        if key is None:
+            return
+        with self._per_ip_lock:
+            n = self._per_ip.get(key, 0) - 1
+            if n > 0:
+                self._per_ip[key] = n
+            else:
+                self._per_ip.pop(key, None)
+
     def process_request(self, request, client_address):
+        key = self._ip_key(client_address)
+        if not self._take_ip(key):
+            self.dropped_per_ip += 1
+            self.shutdown_request(request)
+            return
         if not self._slots.acquire(timeout=self.SLOT_WAIT_S):
+            self._give_ip(key)
             self.dropped += 1
             self.shutdown_request(request)
             return
@@ -3483,6 +3723,7 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
             super().process_request(request, client_address)
         except Exception:
             self._slots.release()
+            self._give_ip(key)
             raise
 
     def process_request_thread(self, request, client_address):
@@ -3490,6 +3731,7 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self._slots.release()
+            self._give_ip(self._ip_key(client_address))
 
     def handle_error(self, request, client_address):
         # The default prints a traceback to stderr for every client that
@@ -3505,6 +3747,30 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
                 admin.logger.warning("Admin HTTP handler error: %r", exc)
         except Exception:
             pass
+
+
+# The admin page and the login form may not be shown inside another
+# site's frame: on the LAN the page has no login, so a web page could
+# lay it invisibly over its own buttons and have them click "Remove".
+# The tile pages stay embeddable (that is what they are for).
+_NO_FRAMING = [("X-Frame-Options", "SAMEORIGIN"),
+               ("Content-Security-Policy", "frame-ancestors 'self'")]
+
+
+def _request_path(target):
+    """Path of an HTTP request target, without query or fragment.
+
+    Not urlparse(): it reads "//evil.example/" as host evil.example
+    with path "/", so http://<hs>:8080//evil.example/ served the admin
+    page - whose script derives its API address from the URL path and
+    then sent every request, typed passwords included, to evil.example.
+    Absolute-form targets (http://host/path, from proxies) still work."""
+    t = target or "/"
+    if t.startswith("/"):
+        return t.split("#", 1)[0].split("?", 1)[0] or "/"
+    if re.match(r"^https?://", t, re.IGNORECASE):
+        return urllib.parse.urlparse(t).path or "/"
+    return t        # "*" or garbage: matches no route
 
 
 def _is_tile_probe(raw_path, base):
@@ -3529,6 +3795,8 @@ def _admin_ui_location(host_header):
     if not host_allowed(host_header):
         return None
     name = _host_name(host_header)
+    if not re.match(r"^[a-z0-9._:-]*$", name):
+        return None     # not a host name: never put it in a Location
     inst = _admin_instance_ref.get("instance")
     port = getattr(inst, "listener_port", 0) or ADMIN_PORT_DEFAULT
     if ":" in name:                      # IPv6 literal
@@ -3551,7 +3819,8 @@ class _TileRedirectHandler(BaseHTTPRequestHandler):
             body = b"Unknown host name - open the admin by IP address."
             self.send_response(421)
         else:
-            body = ('<!doctype html><a href="{0}">{0}</a>'.format(loc)).encode("utf-8")
+            body = ('<!doctype html><a href="{0}">{0}</a>'.format(
+                _html.escape(loc, quote=True))).encode("utf-8")
             self.send_response(302)
             self.send_header("Location", loc)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -3649,7 +3918,7 @@ class _AdminHandler(BaseHTTPRequestHandler):
         # no-cache (not no-store): the browser keeps the page and
         # revalidates it each time, so a reload costs one tiny 304.
         return self._send(200, raw, "text/html; charset=utf-8",
-                          headers=[("ETag", etag)], cache="no-cache", gz=gz)
+                          headers=[("ETag", etag)] + _NO_FRAMING, cache="no-cache", gz=gz)
 
     # --- Remote-access gate -----------------------------------------------
     def _prepare(self):
@@ -3660,7 +3929,11 @@ class _AdminHandler(BaseHTTPRequestHandler):
         Whether the HomeServer strips /<base_path> before forwarding
         is not documented, so both forms are accepted."""
         admin = self.server.admin
-        raw = urllib.parse.urlparse(self.path).path or "/"
+        raw = _request_path(self.path)
+        if raw.startswith("//") or not raw.startswith("/"):
+            # See _request_path: never serve the page under such a path.
+            self._err(404, "NOT_FOUND", "no such route")
+            return None
         path = raw
         base = getattr(admin, "web_base_path", "") or ""
         prefix_seen = False
@@ -3670,6 +3943,7 @@ class _AdminHandler(BaseHTTPRequestHandler):
                 path = raw[len(prefix):] or "/"
                 prefix_seen = True
         client_ip = self.client_address[0] if self.client_address else ""
+        self._prefix_seen = prefix_seen
         self._remote = admin.is_forwarded(client_ip, self.headers, prefix_seen)
         if not self._remote:
             host = self.headers.get("Host")
@@ -3706,7 +3980,8 @@ class _AdminHandler(BaseHTTPRequestHandler):
                 # its own page, and then the hint below ("set a password
                 # on the LAN first") is never seen. The page carries no
                 # data; the API stays 403.
-                self._send(200, _remote_locked_page(), "text/html; charset=utf-8")
+                self._send(200, _remote_locked_page(), "text/html; charset=utf-8",
+                           headers=_NO_FRAMING)
             else:
                 self._err(403, "REMOTE_LOCKED",
                           "set a remote-access password in the admin UI on the LAN first")
@@ -3716,7 +3991,7 @@ class _AdminHandler(BaseHTTPRequestHandler):
         if wants_html:
             # Served in place (no redirect): the page works out its own
             # base URL from location, whatever prefix the HS uses.
-            self._send(401, _login_page(), "text/html; charset=utf-8")
+            self._send(401, _login_page(), "text/html; charset=utf-8", headers=_NO_FRAMING)
         else:
             self._err(401, "LOGIN_REQUIRED", "log in first")
         return None
@@ -3733,8 +4008,20 @@ class _AdminHandler(BaseHTTPRequestHandler):
                 return value.strip().strip('"')
         return ""
 
-    def _cookie_header(self, value, max_age):
-        parts = ["{}={}".format(SESSION_COOKIE, value), "Path=/",
+    def _cookie_path(self):
+        """/<base path>/ when the browser's URL is known to start with
+        it (the HS kept the prefix): the session cookie is then not
+        sent along with requests to the HomeServer's other pages on the
+        same address. "/" otherwise - a path the browser does not use
+        would make the login loop."""
+        base = (getattr(self.server.admin, "web_base_path", "") or "").strip("/")
+        if base and getattr(self, "_prefix_seen", False):
+            return "/" + base + "/"
+        return "/"
+
+    def _cookie_header(self, value, max_age, path=None):
+        parts = ["{}={}".format(SESSION_COOKIE, value),
+                 "Path=" + (path or self._cookie_path()),
                  "HttpOnly", "SameSite=Strict", "Max-Age={}".format(max_age)]
         proto = (self.headers.get("X-Forwarded-Proto") or "").lower()
         origin = (self.headers.get("Origin") or "").lower()
@@ -3748,10 +4035,12 @@ class _AdminHandler(BaseHTTPRequestHandler):
         return ("Set-Cookie", "; ".join(parts))
 
     def _login(self):
-        body = self._read_mutation_body()
+        # Not a change to the registry: a remote user must still be able
+        # to log in to read the page and see why it does not save.
+        body = self._read_mutation_body(check_running=False, limit=LOGIN_MAX_BYTES)
         if body is None:
             return
-        verdict = check_remote_password(body.get("password"))
+        verdict = check_remote_password(body.get("password"), self._login_client())
         if verdict == "locked":
             return self._err(429, "TOO_MANY_ATTEMPTS",
                              "too many failed logins - wait 15 minutes")
@@ -3761,9 +4050,26 @@ class _AdminHandler(BaseHTTPRequestHandler):
         token = new_session()
         self._send(200, {"ok": True}, headers=[self._cookie_header(token, SESSION_TTL_S)])
 
+    def _login_client(self):
+        """Who is logging in, for the per-client brake: the address the
+        HS forwarding reports (its own, last X-Forwarded-For entry),
+        else the connection's. A client that fakes the header only
+        gets its own bucket; the global brake still holds."""
+        xff = (self.headers.get("X-Forwarded-For") or "").split(",")[-1].strip()
+        real = (self.headers.get("X-Real-IP") or "").strip()
+        sock = self.client_address[0] if self.client_address else ""
+        return (xff or real or sock)[:64]
+
     def _logout(self):
+        # JSON only, like every change: a cross-site form post could
+        # otherwise log the user out.
+        if self._read_mutation_body(check_running=False, limit=LOGIN_MAX_BYTES) is None:
+            return
         drop_session(self._session_token())
-        self._send(200, {"ok": True}, headers=[self._cookie_header("", 0)])
+        headers = [self._cookie_header("", 0)]
+        if self._cookie_path() != "/":
+            headers.append(self._cookie_header("", 0, "/"))  # from older versions
+        self._send(200, {"ok": True}, headers=headers)
 
     def _json_content_type_ok(self):
         """Mutating requests must declare JSON. A browser can send a
@@ -3786,10 +4092,9 @@ class _AdminHandler(BaseHTTPRequestHandler):
             return None
         if not length:
             return {}
-        # Cap a hair above MAX_SOUND_BYTES so a max-size upload still
-        # fits the base64-inflated JSON body. Anything bigger is almost
-        # certainly an accidental or malicious payload.
-        if length > MAX_SOUND_BYTES * 2:
+        # Callers check their own (smaller) limit first; this is the
+        # ceiling for any route.
+        if length > SOUND_UPLOAD_MAX_BYTES:
             return None
         try:
             body = json.loads(self.rfile.read(length).decode("utf-8"))
@@ -3812,17 +4117,30 @@ class _AdminHandler(BaseHTTPRequestHandler):
             return True
         return False
 
-    def _read_mutation_body(self):
+    def _read_mutation_body(self, check_running=True, limit=JSON_MAX_BYTES):
         """Content-Type gate + JSON parse for POST/PUT/PATCH. Sends the
-        error response itself and returns None on failure."""
-        if self._refuse_if_not_running():
+        error response itself and returns None on failure. A body that
+        is refused unread also ends the connection: its bytes would
+        otherwise be read as the next request."""
+        if check_running and self._refuse_if_not_running():
+            self.close_connection = True
             return None
         if not self._json_content_type_ok():
+            self.close_connection = True
             self._err(415, "UNSUPPORTED_MEDIA_TYPE",
                       "Content-Type must be application/json")
             return None
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            length = -1
+        if length > limit:
+            self.close_connection = True
+            self._err(413, "TOO_LARGE", "request body too large")
+            return None
         body = self._read_json()
         if body is None:
+            self.close_connection = True
             self._err(400, "BAD_JSON", "request body must be a JSON object")
         return body
 
@@ -3846,7 +4164,8 @@ class _AdminHandler(BaseHTTPRequestHandler):
                 return self._send(302, b"", "text/html; charset=utf-8",
                                   headers=[("Location", "/")])
             if path == "/login":
-                return self._send(200, _login_page(), "text/html; charset=utf-8")
+                return self._send(200, _login_page(), "text/html; charset=utf-8",
+                                  headers=_NO_FRAMING)
             if path == "/api/remote-access":
                 return self._send(200, self.server.admin.api_get_remote_access())
             if path == "/api/info":
@@ -3875,6 +4194,9 @@ class _AdminHandler(BaseHTTPRequestHandler):
             if path == "/oauth/start":
                 return self._oauth_start()
             if path == "/oauth/callback":
+                # Stores new cloud tokens: a change like any other.
+                if self._refuse_if_not_running():
+                    return
                 return self._oauth_callback()
             if path == "/tile.html":
                 # Standalone Gira-styled "single tile" page — useful for
@@ -3932,7 +4254,8 @@ class _AdminHandler(BaseHTTPRequestHandler):
                 return self._login()
             if path == "/logout":
                 return self._logout()
-            body = self._read_mutation_body()
+            body = self._read_mutation_body(
+                limit=SOUND_UPLOAD_MAX_BYTES if path == "/api/sounds" else JSON_MAX_BYTES)
             if body is None:
                 return
             if path == "/api/players":
@@ -4091,7 +4414,7 @@ class _AdminHandler(BaseHTTPRequestHandler):
 
     def do_HEAD(self):  # noqa: N802
         try:
-            raw = urllib.parse.urlparse(self.path).path or "/"
+            raw = _request_path(self.path)
             if _is_tile_probe(raw, getattr(self.server.admin, "web_base_path", "")):
                 # The HS start page's Sonos tile check (see HS_TILE_PORT).
                 # Answered before the login gate: it carries no data.
@@ -4139,7 +4462,6 @@ class _AdminHandler(BaseHTTPRequestHandler):
                               "attempt. Start again from the admin page.</p>",
                               "text/html; charset=utf-8")
         ok, msg = self.server.admin.oauth_exchange(code)
-        import html as _html
         body = "<h1>{}</h1><p>{}</p><p><a href=\"../\">Back to admin</a></p>".format(
             "Authorized" if ok else "OAuth error", _html.escape(str(msg))
         )
@@ -4420,6 +4742,8 @@ class LogicModule:
             "lastRequest": dict(self._remote_diag),
             "allowedHosts": _web_access.get("hosts", ""),
             "blockedHost": dict(_blocked_host),
+            "failedLogins": login_lock_state()[0],
+            "loginLockedFor": login_lock_state()[1],
         }
 
     def api_set_remote_access(self, body):
@@ -4428,6 +4752,12 @@ class LogicModule:
             if not isinstance(raw, str) or len(raw) > 1000:
                 raise ValueError("allowedHosts must be a string")
             names = _parse_host_list(raw)
+            given = [p.strip().lower().rstrip(".") for p in re.split(r"[\s,;]+", raw)]
+            refused = [p for p in given if p and p not in names]
+            if refused:
+                raise ValueError(
+                    "not accepted: {} - use a host name (homeserver.school.nl) or a "
+                    "domain of at least two parts (.school.nl)".format(", ".join(refused[:5])))
             with _registry_lock:
                 _web_access["hosts"] = ", ".join(names)
         elif body.get("clear"):
@@ -4550,14 +4880,19 @@ class LogicModule:
         any more. Node context."""
         now = time.monotonic()
         beats = _admin_beats
-        mine = beats.setdefault(id(self), [])
-        mine.append(now)
-        del mine[:-2]
+        # Each entry is pruned by its own instance's interval: with one
+        # limit for all, a block ticking every minute dropped the entry
+        # of a block ticking every hour before it got its second beat.
         limit = 3 * max(60, int(self._auto_discover_s or 300)) + 60
+        mine = beats.setdefault(id(self), {"t": [], "limit": limit})
+        mine["limit"] = limit
+        mine["t"].append(now)
+        del mine["t"][:-2]
         others = 0
         for key in list(beats):
-            stamps = beats[key]
-            if not stamps or now - stamps[-1] > limit:
+            entry = beats[key]
+            stamps = entry.get("t") or []
+            if not stamps or now - stamps[-1] > entry.get("limit", limit):
                 beats.pop(key, None)
                 continue
             if key != id(self) and len(stamps) >= 2 and stamps[-2] > self._init_at:
@@ -5319,12 +5654,12 @@ class LogicModule:
                 # The id is held by another speaker: an IP-keyed record
                 # (added while that speaker was off) whose speaker has
                 # moved to another address since. Updating it renamed
-                # and moved that speaker; add this one under its own id.
+                # and moved that speaker. That record gets an id of its
+                # own and the address id goes to the speaker at this
+                # address now: a Player block with Host = this IP means
+                # the speaker that is there.
+                _rekey_player(new_id)
                 existing = None
-                base, n = new_id, 1
-                while new_id in _players:
-                    new_id = "{}_{}".format(base, n)
-                    n += 1
             if existing is None:
                 for r in _players.values():
                     if ((uuid and r.get("uuid") == uuid)

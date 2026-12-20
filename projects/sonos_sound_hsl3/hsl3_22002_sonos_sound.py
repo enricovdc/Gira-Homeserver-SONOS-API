@@ -246,6 +246,24 @@ def extract_response_field(body, field):
     return m.group(1) if m else None
 
 
+def _xml_text(resp):
+    """Body of an XML answer as text. A Sonos sends UTF-8; an answer
+    without a charset in its Content-Type is decoded as Latin-1 by
+    requests, which garbled every accented letter."""
+    try:
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+    except Exception:  # noqa: BLE001
+        ctype = ""
+    if "charset" not in ctype:
+        try:
+            raw = resp.content
+            if isinstance(raw, bytes):
+                return raw.decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            pass
+    return resp.text
+
+
 def extract_soap_fault_code(body):
     m = re.search(r"<errorCode>(\d+)</errorCode>", body)
     return m.group(1) if m else None
@@ -892,10 +910,11 @@ class LogicModule:
                                  headers=headers, timeout=self._http_timeout_s)
         except requests.exceptions.RequestException:
             return False, "", "UNREACHABLE"
+        body = _xml_text(resp)
         if 200 <= resp.status_code < 300:
-            return True, resp.text, ""
-        code = extract_soap_fault_code(resp.text) or "HTTP_{}".format(resp.status_code)
-        return False, resp.text, code
+            return True, body, ""
+        code = extract_soap_fault_code(body) or "HTTP_{}".format(resp.status_code)
+        return False, body, code
 
     def _coordinator_host(self):
         """IP of the group coordinator while this speaker is a group

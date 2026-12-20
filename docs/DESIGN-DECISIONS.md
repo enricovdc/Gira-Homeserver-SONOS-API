@@ -420,12 +420,14 @@ old code against the old copy's data and held 8080 / 8081), and Player
 and Sound blocks ask the Admin copy that knows their player, else the
 one that started last — every lookup asks the same copy.
 
-**Text from the speaker.** The device description comes as `text/xml`
-without a charset; it is decoded as UTF-8 (a room called "Küche" came
-out garbled when the Admin was not there to supply the name).
+**Text from the speaker.** The device description, SOAP answers and
+Browse results can come as `text/xml` without a charset; they are
+decoded as UTF-8 (a room called "Küche" or a station "Radio Één" came
+out garbled).
 
 **Web UI.** A refresh (every 15 s, after a scan or an Add) keeps what
-the user is doing: an open group editor, the Add group form, text typed
+the user is doing: an open group editor (the table is rebuilt and the
+editor re-opened with its unsaved choices), the Add group form, text typed
 into empty preset slots, unsaved extra host names. A renumbered table is
 re-sorted once the focus leaves it. Buttons are disabled while their
 request runs (a double click made two presets). Deleting a global preset
@@ -433,4 +435,55 @@ asks first. On a phone the tables scroll sideways in their own box, so
 every button can be reached. A per-player *Max text length* of 0 turns
 the marquee off for that player; an empty field means the project
 default. Re-adding an address that an IP-keyed record held before its
-speaker moved adds a new player instead of renaming the old one.
+speaker moved adds a new player at that address; the old record moves
+to the speaker's own id with its presets and group memberships, instead
+of being renamed or becoming unreachable.
+
+## 17. Facing the network: nothing on it can stall the HomeServer
+
+All logic modules of a HomeServer share one Python process, and Python's
+regular expressions hold the global lock while they run. One slow
+pattern on input from the network therefore stops every block, not just
+the Sonos ones. The Admin talks to whatever answers SSDP on the LAN, and
+anything can connect to its web server and to the NOTIFY listener.
+
+**Parsing.** Topology, Browse results and NOTIFY bodies are taken apart
+with `str.find` or patterns that look at each character a bounded number
+of times. The earlier lazy patterns (`<item>(.*?)</item>`) rescanned the
+rest of the answer from every unclosed tag: a crafted 4 MB topology
+answer took hours of CPU, a 256 KB NOTIFY about half a minute.
+
+**Sizes.** Device descriptions (256 KB), topology (4 MB) and Browse
+pages (4 MB) are read with a cap on size and total time. A compressed
+answer is inflated here with the same cap on its output, and every
+request asks for an uncompressed answer: urllib3 inflates a whole read
+chunk at once, so 64 KB of "zip bomb" became 64 MB in memory first.
+
+**The web server.**
+- Request bodies are refused on their `Content-Length` before anything
+  is read: 4 KB for login and logout, 4 MB for a sound upload (base64),
+  256 KB for everything else.
+- One address can hold at most 16 handlers (the NOTIFY listener: 8). A
+  device trickling a byte every 29 s on 64 connections used to keep
+  every handler busy indefinitely. Requests forwarded by the HomeServer
+  come from its own address and are not limited this way.
+- A path starting with `//` is never served. `urlparse()` read
+  `//other.site/` as a host name, the admin page came back, and its
+  script took `//other.site` as its base path: every API call, typed
+  passwords included, went to that site. The page script now accepts
+  only a plain path as its base (newer Pythons also collapse `//`
+  before the request reaches the admin).
+- Wrong passwords are counted per client (the address the HS forwarding
+  reports): 10 in 15 minutes lock that client, 30 from all clients
+  together lock every login. A single global brake let anybody on the
+  internet keep the real administrator out. The LAN page shows the
+  pause; a new password ends it.
+- The session cookie's path is `/<base path>/` when the browser's URL is
+  known to start with it, so it does not travel with requests to the
+  HomeServer's other pages. Logout needs JSON like every change.
+- The admin page and the login form may not be framed by another site
+  (`frame-ancestors 'self'`): on the LAN the page has no login, so a web
+  page could otherwise lay it invisibly over its own buttons. The tile
+  pages stay embeddable.
+- A whole top-level domain (`.nl`) is refused as an extra host name: it
+  would let every web site in that domain past the DNS-rebinding guard.

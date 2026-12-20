@@ -71,10 +71,13 @@ therefore keeps them locked until you set a password in its web
 UI, section *Remote access via the HomeServer* (open it once on the LAN:
 `http://<homeserver-ip>:8080/`). After that, `https://<HS>/sonos/`
 shows a login page; a session lasts 30 days, or until the password is
-changed or the HS restarts. After 10 wrong passwords in 15 minutes all
-logins via the HS are refused for the rest of that window. LAN access
-on port 8080 stays password-free, and Sonos speakers keep fetching
-sound clips from port 8080 directly.
+changed or the HS restarts. After 10 wrong passwords in 15 minutes
+from one client (the address the HS forwarding reports) that client is
+refused for the rest of that window; after 30 from all clients
+together every login via the HS is. The LAN page shows such a pause
+under *Remote access*, and setting a new password there ends it at
+once. LAN access on port 8080 stays password-free, and Sonos speakers
+keep fetching sound clips from port 8080 directly.
 
 **Host names on the LAN.** Without a password, the LAN page only
 answers to host names that are plainly local: IP addresses, single
@@ -83,7 +86,8 @@ names (`homeserver`) and names ending in `.local`, `.lan`, `.home`,
 Any other name you use for the HS (for example
 `homeserver.company.nl` from internal DNS) gets "Unknown host name"
 (HTTP 421) until you list it under *Remote access* → *Extra host
-names* (an entry starting with a dot allows a whole domain). This
+names* (an entry starting with a dot allows a whole domain, e.g.
+`.school.nl`; a bare top-level domain such as `.nl` is refused). This
 stops a malicious web site from reaching the Admin through a browser
 on your network (DNS rebinding). Requests through the HS forwarding are
 not affected; they need the password anyway.

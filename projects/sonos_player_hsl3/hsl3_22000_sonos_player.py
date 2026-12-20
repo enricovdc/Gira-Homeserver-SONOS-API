@@ -739,10 +739,17 @@ def parse_notify(body):
     """Pull state/volume/mute/title/etc out of a Sonos LastChange envelope."""
     if not body:
         return {}
-    m = re.search(r"<LastChange>([\s\S]*?)</LastChange>", body)
-    if not m:
+    # str.find, not a lazy regex: "<LastChange>" repeated without a
+    # closing tag made ([\s\S]*?)</LastChange> rescan the rest of the
+    # body from every occurrence; re holds the GIL, so that stalled
+    # every logic module on the HomeServer for many seconds.
+    start = body.find("<LastChange>")
+    if start < 0:
         return {}
-    inner = unescape_xml(m.group(1))
+    end = body.find("</LastChange>", start)
+    if end < 0:
+        return {}
+    inner = unescape_xml(body[start + len("<LastChange>"):end])
     out = {}
     t = re.search(r'<TransportState\s+val="([^"]+)"', inner)
     if t:
@@ -952,14 +959,44 @@ class _BoundedNotifyServer(ThreadingHTTPServer):
     # A group of 100 speakers changing track sends 100 NOTIFYs at
     # once; the default listen backlog (5) drops most of them.
     request_queue_size = 128
+    # One address may hold this many handlers at once: a device that
+    # trickles a byte every 29 s on 64 connections otherwise kept every
+    # handler busy and no speaker's event got through. A speaker sends
+    # its events one after the other.
+    PER_IP_MAX = 8
 
     def __init__(self, *a, **kw):
         self._slots = threading.BoundedSemaphore(self.MAX_HANDLERS)
+        self._per_ip = {}
+        self._per_ip_lock = threading.Lock()
         self.dropped = 0
+        self.dropped_per_ip = 0
         super().__init__(*a, **kw)
 
+    def _take_ip(self, ip):
+        with self._per_ip_lock:
+            n = self._per_ip.get(ip, 0)
+            if n >= self.PER_IP_MAX:
+                return False
+            self._per_ip[ip] = n + 1
+            return True
+
+    def _give_ip(self, ip):
+        with self._per_ip_lock:
+            n = self._per_ip.get(ip, 0) - 1
+            if n > 0:
+                self._per_ip[ip] = n
+            else:
+                self._per_ip.pop(ip, None)
+
     def process_request(self, request, client_address):
+        ip = (client_address[0] if client_address else "") or ""
+        if not self._take_ip(ip):
+            self.dropped_per_ip += 1
+            self.shutdown_request(request)
+            return
         if not self._slots.acquire(timeout=2.0):
+            self._give_ip(ip)
             self.dropped += 1
             self.shutdown_request(request)
             return
@@ -967,6 +1004,7 @@ class _BoundedNotifyServer(ThreadingHTTPServer):
             super().process_request(request, client_address)
         except Exception:
             self._slots.release()
+            self._give_ip(ip)
             raise
 
     def process_request_thread(self, request, client_address):
@@ -974,6 +1012,7 @@ class _BoundedNotifyServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self._slots.release()
+            self._give_ip((client_address[0] if client_address else "") or "")
 
     def handle_error(self, request, client_address):
         return  # speakers hang up all the time; nothing worth printing
@@ -1986,12 +2025,13 @@ class LogicModule:
         try:
             resp = requests.post(url, data=envelope.encode("utf-8"),
                                  headers=headers, timeout=self._http_timeout_s)
-        except requests.exceptions.RequestException as e:
+        except requests.exceptions.RequestException:
             return False, "", "UNREACHABLE"
+        body = _xml_text(resp)
         if 200 <= resp.status_code < 300:
-            return True, resp.text, ""
-        code = extract_soap_fault_code(resp.text) or "HTTP_{}".format(resp.status_code)
-        return False, resp.text, code
+            return True, body, ""
+        code = extract_soap_fault_code(body) or "HTTP_{}".format(resp.status_code)
+        return False, body, code
 
     def _upnp(self, method, path, headers):
         """SUBSCRIBE / UNSUBSCRIBE need a custom HTTP method that `requests`
@@ -3378,7 +3418,9 @@ class LogicModule:
             return
         self._out_cache[key] = value
         if key == "IsPlaying":
-            self._is_playing_sent_at = time.monotonic()
+            sent = self.__dict__.setdefault("_is_playing_sent", [])
+            sent.append((value, time.monotonic()))
+            del sent[:-8]
         self.fw.set_output(key, value)
 
     def _is_playing_echo(self, value):
@@ -3387,10 +3429,18 @@ class LogicModule:
         address for both). IsPlaying drops to 0 for a moment at every
         track change (TRANSITIONING); taken as a command, that 0 paused
         the player at the end of each song."""
-        sent = getattr(self, "_is_playing_sent_at", 0.0)
-        if not sent or time.monotonic() - sent > 2.0:
-            return False
-        return (1 if value else 0) == self._out_cache.get("IsPlaying")
+        # Every IsPlaying value sent comes back once, in order. Compare
+        # with the oldest one not back yet: at a track change 1 -> 0 -> 1
+        # can both be sent before the echo of the 0 arrives, and the
+        # current value (1) would take that 0 for a real Pause.
+        sent = self.__dict__.setdefault("_is_playing_sent", [])
+        now = time.monotonic()
+        while sent and now - sent[0][1] > 2.0:
+            sent.pop(0)
+        if sent and sent[0][0] == (1 if value else 0):
+            sent.pop(0)
+            return True
+        return False
 
     def _publish_outputs(self):
         self._set_out("Online", 1 if self._online else 0)

@@ -6517,11 +6517,27 @@ class TestScaleAndRobustness(unittest.TestCase):
         self.assertEqual(actions, ["play"])     # the other value is a press
         actions.clear()
         lm._set_out("IsPlaying", 1)
-        lm._is_playing_sent_at -= 3.0           # 3 s later: a real press
-        ins = make_player_inputs(host="10.0.0.1")
+        lm._is_playing_sent[:] = [(v, t - 3.0) for v, t in lm._is_playing_sent]
+        ins = make_player_inputs(host="10.0.0.1")   # 3 s later: a real press
         ins["PlayPause"] = StubSlot(1, changed=True)
         lm.on_calc(ins)
         self.assertEqual(actions, ["play"])
+        # Track change: 1 -> 0 -> 1 sent before either echo is back. Both
+        # echoes are recognised in order; neither pauses the player.
+        actions.clear()
+        lm._is_playing_sent[:] = []
+        lm._set_out("IsPlaying", 0)
+        lm._set_out("IsPlaying", 1)
+        for v in (0, 1):
+            ins = make_player_inputs(host="10.0.0.1")
+            ins["PlayPause"] = StubSlot(v, changed=True)
+            lm.on_calc(ins)
+        self.assertEqual(actions, [])
+        # Echoes consumed: the next press is real.
+        ins = make_player_inputs(host="10.0.0.1")
+        ins["PlayPause"] = StubSlot(0, changed=True)
+        lm.on_calc(ins)
+        self.assertEqual(actions, ["pause"])
 
     def test_admin_counters_are_sent_only_when_they_change(self):
         fw = StubFramework()
@@ -7219,6 +7235,59 @@ class TestLifecycleAndUiFixes(unittest.TestCase):
         finally:
             adm._admin_beats.clear()
 
+    def test_second_admin_block_with_another_interval_is_reported_on_both(self):
+        """A block ticking every minute must not prune the entry of a
+        block ticking every hour before it is counted."""
+        adm = self.admin
+        adm._admin_beats.clear()
+        fw_a, a = self._admin()
+        fw_b, b = self._admin()
+        a._auto_discover_s, b._auto_discover_s = 60, 3600
+        a._init_at = b._init_at = time.monotonic() - 1
+        a._spawn_discovery = b._spawn_discovery = lambda *x, **k: None
+        ticks = {"Tick": StubSlot(1, changed=True)}
+        clock = [time.monotonic()]
+        orig = adm.time.monotonic
+        adm.time.monotonic = lambda: clock[0]
+        try:
+            b.on_timer(ticks)
+            for minute in range(1, 121):
+                clock[0] += 60
+                a.on_timer(ticks)
+                if minute % 60 == 0:
+                    b.on_timer(ticks)
+            self.assertEqual(fw_a.outputs.get("LastError"), b"DUPLICATE_ADMIN")
+            self.assertEqual(fw_b.outputs.get("LastError"), b"DUPLICATE_ADMIN")
+        finally:
+            adm.time.monotonic = orig
+            adm._admin_beats.clear()
+
+    def test_stale_admin_still_lets_a_remote_user_log_in(self):
+        fw, lm = self._admin()
+        lm._alive_at = time.monotonic() - 4 * 3600
+        sent = []
+
+        class _Handler:
+            server = type("S", (), {})()
+            headers = {"Content-Length": "17"}
+
+            def _refuse_if_not_running(self):
+                return self.server.admin._is_stale()
+
+            def _json_content_type_ok(self):
+                return True
+
+            def _read_json(self):
+                return {"password": "x"}
+
+            def _err(self, status, code, message):
+                sent.append(status)
+        h = _Handler()
+        h.server.admin = lm
+        read = self.admin._AdminHandler._read_mutation_body
+        self.assertEqual(read(h, check_running=False), {"password": "x"})
+        self.assertIsNone(read(h))
+
     def test_replaced_block_is_not_a_duplicate(self):
         adm = self.admin
         adm._admin_beats.clear()
@@ -7297,6 +7366,45 @@ class TestLifecycleAndUiFixes(unittest.TestCase):
             adm._fetch_device_info = orig_info
         names = sorted((r["name"], r["ip"]) for r in adm._players.values())
         self.assertEqual(names, [("garage-amp", "10.0.0.98"), ("shed", "10.0.0.99")])
+        # A Player block with Host = 10.0.0.99 gets the speaker there now.
+        self.assertEqual(adm.get_player_record("10.0.0.99")["name"], "shed")
+
+    def test_moved_speaker_keeps_its_presets_and_groups_when_its_address_is_reused(self):
+        adm = self.admin
+        fw, lm = self._admin()
+        with adm._registry_lock:
+            adm._players["10.0.0.5"] = {
+                "id": "10.0.0.5", "name": "Kitchen", "uuid": "RINCON_A", "ip": "10.0.0.9",
+                "mac": "", "source": "manual",
+                "presets": [{"slot": 1, "name": "A-radio", "uri": "http://x/a", "metadata": ""}]}
+            adm._players["RINCON_B"] = {"id": "RINCON_B", "name": "Hall", "uuid": "RINCON_B",
+                                        "ip": "10.0.0.7", "mac": "", "source": "ssdp"}
+            adm._groups["g1"] = {"id": "g1", "name": "G", "master": "10.0.0.5",
+                                 "members": ["RINCON_B"], "num": 1}
+            adm._groups["g2"] = {"id": "g2", "name": "H", "master": "RINCON_B",
+                                 "members": ["10.0.0.5"], "num": 2}
+        orig_get, orig_mac = adm.requests.get, adm._resolve_mac_for_ip
+        orig_info = adm._fetch_device_info
+
+        def offline(*a, **k):
+            raise adm.requests.exceptions.RequestException("off")
+        adm.requests.get = offline
+        adm._resolve_mac_for_ip = lambda ip: ""
+        adm._fetch_device_info = lambda url: {}
+        try:
+            lm.api_add_player({"ip": "10.0.0.5", "name": "Office"})
+        finally:
+            adm.requests.get, adm._resolve_mac_for_ip = orig_get, orig_mac
+            adm._fetch_device_info = orig_info
+            moved = adm._players.get("RINCON_A")
+            groups = {k: dict(v) for k, v in adm._groups.items()}
+            adm._groups.clear()
+        self.assertEqual(moved["name"], "Kitchen")
+        self.assertEqual(moved["presets"][0]["name"], "A-radio")
+        self.assertEqual(adm._players["10.0.0.5"]["name"], "Office")
+        self.assertEqual(groups["g1"]["master"], "RINCON_A")
+        self.assertEqual(groups["g2"]["members"], ["RINCON_A"])
+        self.assertEqual(adm.get_player_record("RINCON_A")["ip"], "10.0.0.9")
 
     def test_readding_the_same_address_updates_that_record(self):
         adm = self.admin
@@ -7339,6 +7447,41 @@ class TestLifecycleAndUiFixes(unittest.TestCase):
 
     # ----- Player ---------------------------------------------------------
 
+    def test_soap_answer_without_charset_is_read_as_utf8(self):
+        """Titles with accents (GetPositionInfo) and favourite names
+        (Browse) must not be garbled when a Sonos answers without a
+        charset in its Content-Type."""
+        P, A = self.player, self.admin
+        body = ("<s:Envelope><s:Body><u:BrowseResponse><Result>"
+                "&lt;DIDL-Lite&gt;&lt;item id=&quot;FV:2/1&quot;&gt;"
+                "&lt;dc:title&gt;Radio \u00c9\u00e9n&lt;/dc:title&gt;"
+                "&lt;res&gt;x-rincon-mp3radio://e/1&lt;/res&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;"
+                "</Result><NumberReturned>1</NumberReturned><TotalMatches>1</TotalMatches>"
+                "</u:BrowseResponse></s:Body></s:Envelope>")
+
+        class _Resp(_StreamResp):
+            headers = {"Content-Type": "text/xml"}
+
+            def __init__(self, data):
+                _StreamResp.__init__(self, data)
+                self.content = data.encode("utf-8")
+                # What requests makes of it without a charset.
+                self.text = self.content.decode("iso-8859-1")
+        fw = StubFramework()
+        lm = P.LogicModule(fw)
+        lm._host = "10.0.0.5"
+        lm._gate_host = lambda h: True
+        orig_p, orig_a = P.requests.post, A.requests.post
+        P.requests.post = A.requests.post = lambda *a, **k: _Resp(body)
+        try:
+            ok, got, _err = lm._soap("AVTransport", "GetPositionInfo", "<x/>")
+            page = A._browse_page("10.0.0.5", "FV:2", 0, 100, 5)
+        finally:
+            P.requests.post, A.requests.post = orig_p, orig_a
+        self.assertTrue(ok)
+        self.assertIn("Radio \u00c9\u00e9n", got)
+        self.assertEqual(page[0][0]["title"], "Radio \u00c9\u00e9n")
+
     def test_zone_name_without_admin_is_decoded(self):
         P = self.player
 
@@ -7360,6 +7503,429 @@ class TestLifecycleAndUiFixes(unittest.TestCase):
             self.assertEqual(lm._fetch_zone_name(), "K\u00fcche &amp; Bad")
         finally:
             P.requests.get, P._admin_player_record = orig_get, orig_rec
+
+
+class TestHostileLanInput(unittest.TestCase):
+    """Answers from a broken or hostile device on the LAN (the Admin
+    asks every address that answers SSDP; anything can POST to the
+    NOTIFY listener) must not stall the HomeServer's Python: re holds
+    the GIL, so one slow pattern stops every logic module."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.modules.setdefault("requests", _make_requests_stub())
+        cls.player = load_module(PLAYER_PY, "sonos_player_22000_hostile")
+        cls.admin = load_module(ADMIN_PY, "sonos_admin_22001_hostile")
+
+    def _timed(self, fn, *args):
+        t0 = time.monotonic()
+        out = fn(*args)
+        self.assertLess(time.monotonic() - t0, 1.5)
+        return out
+
+    def test_topology_without_closing_brackets_is_parsed_quickly(self):
+        A = self.admin
+        bodies = [
+            "<Satellite " * 40000,
+            '<ZoneGroupMember UUID="RINCON_1" ' + "a" * 400000 + ">",
+            "<ZoneGroupMember " + 'x="' * 100000,
+        ]
+        orig = A.requests.post
+        try:
+            for body in bodies:
+                A.requests.post = lambda *a, **k: _StreamResp(body)
+                out = self._timed(A._fetch_topology, "10.0.0.5")
+                self.assertIsInstance(out, dict)
+        finally:
+            A.requests.post = orig
+        good = ('<ZoneGroupMember UUID="RINCON_A" Location="http://10.0.0.7:1400/x.xml" '
+                'ZoneName="Keuken" /><Satellite UUID="RINCON_B" Invisible="1" '
+                'Location="http://10.0.0.8:1400/x.xml" ZoneName="Keuken"/>')
+        try:
+            A.requests.post = lambda *a, **k: _StreamResp(good)
+            out = A._fetch_topology("10.0.0.5")
+        finally:
+            A.requests.post = orig
+        self.assertEqual(out["RINCON_A"]["ip"], "10.0.0.7")
+        self.assertEqual(out["RINCON_A"]["zoneName"], "Keuken")
+        self.assertTrue(out["RINCON_B"]["hidden"])
+
+    def test_didl_without_closing_tags_is_parsed_quickly(self):
+        A = self.admin
+        for didl in ("<item>" * 40000, "<dc:title>" * 40000,
+                     '<container id="SQ:1">' * 20000,
+                     "<item><dc:title>" + "<res>" * 40000):
+            self.assertEqual(self._timed(A._parse_didl_items, didl), [])
+        self.assertEqual(self._timed(A._extract_tag, "<res>" * 40000, "res"), "")
+
+    def test_didl_parsing_keeps_its_results(self):
+        A = self.admin
+        didl = ('<DIDL-Lite><item id="FV:2/1" parentID="FV:2">'
+                '<dc:title>Radio &amp; Co</dc:title><upnp:class>object.item</upnp:class>'
+                '<res protocolInfo="x">x-rincon-mp3radio://a/1</res>'
+                '<r:resMD>&lt;upnp:class&gt;object.item.audioItem.audioBroadcast'
+                '&lt;/upnp:class&gt;</r:resMD></item>'
+                '<items><dc:title>not an item</dc:title></items>'
+                '<item id="FV:2/2"><dc:title>no uri</dc:title><res/></item>'
+                '<container id="SQ:3" parentID="SQ:"><dc:title>Lijst</dc:title>'
+                '</container></DIDL-Lite>')
+        items = A._parse_didl_items(didl)
+        self.assertEqual([i["title"] for i in items], ["Radio & Co", "Lijst"])
+        self.assertEqual(items[0]["uri"], "x-rincon-mp3radio://a/1")
+        self.assertEqual(items[0]["class"], "object.item.audioItem.audioBroadcast")
+        self.assertEqual(items[1]["uri"], "file:///jffs/settings/savedqueues.rsq#3")
+
+    def test_notify_without_closing_tag_is_parsed_quickly(self):
+        P = self.player
+        body = "<LastChange>" * 21000
+        self.assertEqual(self._timed(P.parse_notify, body), {})
+        ok = ("<e:propertyset><LastChange>&lt;Event&gt;&lt;InstanceID val=&quot;0&quot;&gt;"
+              "&lt;TransportState val=&quot;PLAYING&quot;/&gt;&lt;/InstanceID&gt;&lt;/Event&gt;"
+              "</LastChange></e:propertyset>")
+        self.assertEqual(P.parse_notify(ok).get("state"), "PLAYING")
+
+    def test_compressed_answers_are_inflated_within_the_cap(self):
+        import gzip
+        import zlib
+        A = self.admin
+
+        class _Gz(_StreamResp):
+            def __init__(self, data, enc):
+                _StreamResp.__init__(self, data)
+                self.headers = {"Content-Encoding": enc}
+        bomb = gzip.compress(b"\0" * (64 * 1024 * 1024))
+        self.assertLess(len(bomb), 1024 * 1024)
+        self.assertIsNone(A._read_capped(_Gz(bomb, "gzip"), 4 * 1024 * 1024, 5))
+        self.assertEqual(A._read_capped(_Gz(gzip.compress(b"<a/>"), "gzip"), 1000, 5), b"<a/>")
+        self.assertEqual(A._read_capped(_Gz(zlib.compress(b"<b/>"), "deflate"), 1000, 5), b"<b/>")
+        raw_deflate = zlib.compressobj(6, zlib.DEFLATED, -15)
+        data = raw_deflate.compress(b"<c/>") + raw_deflate.flush()
+        self.assertEqual(A._read_capped(_Gz(data, "deflate"), 1000, 5), b"<c/>")
+        self.assertIsNone(A._read_capped(_Gz(b"x", "br"), 1000, 5))
+        self.assertIsNone(A._read_capped(_Gz(b"not gzip", "gzip"), 1000, 5))
+
+    def test_device_reads_ask_for_uncompressed_answers(self):
+        A = self.admin
+        seen = []
+
+        def post(*a, **k):
+            seen.append(k)
+            return _StreamResp("<x/>", status_code=500)
+        orig_p, orig_g = A.requests.post, A.requests.get
+        A.requests.post = post
+        A.requests.get = post
+        try:
+            A._fetch_topology("10.0.0.5")
+            A._browse_page("10.0.0.5", "FV:2", 0, 100, 5)
+            A._fetch_device_info("http://10.0.0.5:1400/xml/device_description.xml")
+        finally:
+            A.requests.post, A.requests.get = orig_p, orig_g
+        self.assertEqual(len(seen), 3)
+        for k in seen:
+            self.assertTrue(k.get("stream"))
+            self.assertEqual(k["headers"].get("Accept-Encoding"), "identity")
+
+    def test_browse_answer_is_capped(self):
+        A = self.admin
+        body = ("<Result>" + "x" * (A.BROWSE_MAX_BYTES + 10) + "</Result>"
+                "<NumberReturned>0</NumberReturned>")
+        orig = A.requests.post
+        A.requests.post = lambda *a, **k: _StreamResp(body)
+        try:
+            self.assertIsNone(A._browse_page("10.0.0.5", "FV:2", 0, 100, 5))
+        finally:
+            A.requests.post = orig
+
+
+class TestWebServerHardening(unittest.TestCase):
+    """The admin web server faces the LAN without a login and the
+    internet through the HS forwarding; the NOTIFY listener faces the
+    LAN. Paths, logins, body sizes and connections are bounded."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.modules.setdefault("requests", _make_requests_stub())
+        cls.player = load_module(PLAYER_PY, "sonos_player_22000_web")
+        cls.admin = load_module(ADMIN_PY, "sonos_admin_22001_web")
+
+    def tearDown(self):
+        adm = self.admin
+        adm.set_remote_password("")
+        with adm._registry_lock:
+            adm._web_access["hosts"] = ""
+        with adm._auth_lock:
+            adm._login_failures.clear()
+
+    def _server(self):
+        import http.client
+        adm = self.admin
+        lm = adm.LogicModule(StubFramework())
+        lm.web_base_path = "sonos"
+        lm.web_dest_port = 0
+        port = lm._start_server(0)
+        lm.web_dest_port = port
+
+        def req(method, path, body=None, headers=None, raw_len=None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            h = dict(headers or {})
+            if body is not None and "Content-Type" not in h:
+                h["Content-Type"] = "application/json"
+            if raw_len is not None:
+                # Announce a large body but send none: the server must
+                # refuse on the header alone.
+                conn.putrequest(method, path, skip_accept_encoding=True)
+                for k, v in h.items():
+                    conn.putheader(k, v)
+                conn.putheader("Content-Length", str(raw_len))
+                conn.endheaders()
+            else:
+                conn.request(method, path, body=body, headers=h)
+            r = conn.getresponse()
+            data = r.read()
+            hdrs = {k.lower(): v for k, v in r.getheaders()}
+            hdrs["set-cookie-all"] = r.msg.get_all("Set-Cookie") or []
+            conn.close()
+            return r.status, data, hdrs
+
+        def stop():
+            lm.server.shutdown()
+            lm.server.server_close()
+            adm._http_holder.update(server=None, thread=None, port=0)
+        return lm, req, stop
+
+    # ----- paths ----------------------------------------------------------
+
+    def test_double_slash_path_is_not_served(self):
+        A = self.admin
+        self.assertEqual(A._request_path("//evil.example/x?y=1"), "//evil.example/x")
+        self.assertEqual(A._request_path("/sonos/?a=//b"), "/sonos/")
+        self.assertEqual(A._request_path("http://10.0.0.2:8080/api/info?x"), "/api/info")
+        self.assertEqual(A._request_path("*"), "*")
+        A.set_remote_password("geheim123")
+        # The router itself (newer Pythons already turn a leading "//"
+        # into "/" before it gets here; the HomeServer's 3.9 may not).
+        sent = []
+
+        class _H:
+            path = "//evil.example/"
+            command = "GET"
+            server = type("S", (), {"admin": None})()
+
+            def _err(self, status, code, message):
+                sent.append(status)
+        h = _H()
+        self.assertIsNone(A._AdminHandler._prepare(h))
+        self.assertEqual(sent, [404])
+        lm, req, stop = self._server()
+        try:
+            for p in ("//evil.example/", "//evil.example/sonos/"):
+                st, body, _ = req("GET", p)
+                self.assertNotEqual(st, 200)       # never the admin page
+                self.assertNotIn(b"refreshPlayers", body)
+            # Ordinary paths are unaffected.
+            st, body, _ = req("GET", "/sonos/")
+            self.assertEqual(st, 401)       # forwarded: login page
+            self.assertIn(b"Log in", body)
+        finally:
+            stop()
+
+    def test_page_script_never_takes_another_host_as_base(self):
+        A = self.admin
+        page = A._INDEX_HTML if hasattr(A, "_INDEX_HTML") else A._index_payload()[0].decode("utf-8")
+        for src in (page, A._login_page()):
+            self.assertIn("/^(\\/[\\w.~-]+)*$/.test(p)", src.replace("\\\\", "\\"))
+
+    # ----- login brake ----------------------------------------------------
+
+    def test_one_client_cannot_lock_out_another(self):
+        A = self.admin
+        A.set_remote_password("geheim123")
+        for _ in range(A.LOGIN_FAIL_MAX):
+            self.assertEqual(A.check_remote_password("fout", "203.0.113.5"), "bad")
+        self.assertEqual(A.check_remote_password("geheim123", "203.0.113.5"), "locked")
+        self.assertEqual(A.check_remote_password("geheim123", "198.51.100.7"), "ok")
+        self.assertEqual(A.login_lock_state(), (A.LOGIN_FAIL_MAX, 0))
+
+    def test_all_clients_together_hit_the_global_brake(self):
+        A = self.admin
+        A.set_remote_password("geheim123")
+        for i in range(A.LOGIN_FAIL_MAX_GLOBAL):
+            self.assertEqual(A.check_remote_password("fout", "203.0.113.%d" % i), "bad")
+        self.assertEqual(A.check_remote_password("geheim123", "198.51.100.7"), "locked")
+        n, locked_for = A.login_lock_state()
+        self.assertEqual(n, A.LOGIN_FAIL_MAX_GLOBAL)
+        self.assertGreater(locked_for, A.LOGIN_FAIL_WINDOW_S - 60)
+        # A new password set on the LAN lets everybody in again.
+        A.set_remote_password("nieuwgeheim1")
+        self.assertEqual(A.login_lock_state(), (0, 0))
+        self.assertEqual(A.check_remote_password("nieuwgeheim1", "198.51.100.7"), "ok")
+
+    def test_login_brake_counts_the_forwarded_client(self):
+        A = self.admin
+        A.set_remote_password("geheim123")
+        orig_delay = A.LOGIN_FAIL_DELAY_S
+        A.LOGIN_FAIL_DELAY_S = 0
+        lm, req, stop = self._server()
+        try:
+            bad = json.dumps({"password": "fout"})
+            for _ in range(A.LOGIN_FAIL_MAX):
+                st, _, _ = req("POST", "/sonos/login", bad,
+                               {"X-Forwarded-For": "1.2.3.4, 203.0.113.9"})
+                self.assertEqual(st, 401)
+            st, _, _ = req("POST", "/sonos/login", bad, {"X-Forwarded-For": "203.0.113.9"})
+            self.assertEqual(st, 429)
+            st, _, h = req("POST", "/sonos/login", json.dumps({"password": "geheim123"}),
+                           {"X-Forwarded-For": "198.51.100.1"})
+            self.assertEqual(st, 200)
+            info = lm.api_get_remote_access()
+            self.assertEqual(info["failedLogins"], A.LOGIN_FAIL_MAX)
+            self.assertEqual(info["loginLockedFor"], 0)
+        finally:
+            A.LOGIN_FAIL_DELAY_S = orig_delay
+            stop()
+
+    # ----- bodies, cookies, logout ------------------------------------------
+
+    def test_oversized_bodies_are_refused_before_reading(self):
+        A = self.admin
+        A.set_remote_password("geheim123")
+        lm, req, stop = self._server()
+        try:
+            st, _, h = req("POST", "/login", headers={"Content-Type": "application/json"},
+                           raw_len=A.LOGIN_MAX_BYTES + 1)
+            self.assertEqual(st, 413)
+            # LAN requests (no forwarding signal) need no login.
+            lan = {"Content-Type": "application/json", "Host": "10.0.0.2:8080"}
+            lm.server.admin.is_forwarded = lambda *a: False
+            st, _, _ = req("POST", "/api/players", headers=lan, raw_len=A.JSON_MAX_BYTES + 1)
+            self.assertEqual(st, 413)
+            st, _, _ = req("PATCH", "/api/players/x", headers=lan, raw_len=A.JSON_MAX_BYTES + 1)
+            self.assertEqual(st, 413)
+            # A sound upload may be larger (base64 of up to 2 MB).
+            big = json.dumps({"name": "x", "data": "A" * (A.JSON_MAX_BYTES + 10)})
+            st, body, _ = req("POST", "/api/sounds", big, lan)
+            self.assertNotEqual(st, 413, body)
+        finally:
+            stop()
+
+    def test_session_cookie_is_scoped_to_the_base_path(self):
+        A = self.admin
+        A.set_remote_password("geheim123")
+        lm, req, stop = self._server()
+        try:
+            good = json.dumps({"password": "geheim123"})
+            st, _, h = req("POST", "/sonos/login", good)
+            self.assertEqual(st, 200)
+            self.assertIn("Path=/sonos/;", h["set-cookie"])
+            # The HS stripped the prefix: the browser's path is unknown.
+            st, _, h = req("POST", "/login", good)
+            self.assertEqual(st, 200)
+            self.assertIn("Path=/;", h["set-cookie"])
+            cookie = h["set-cookie"].split(";")[0]
+            # Logout needs JSON like every change...
+            st, _, _ = req("POST", "/sonos/logout", "x",
+                           {"Content-Type": "text/plain", "Cookie": cookie})
+            self.assertEqual(st, 415)
+            st, _, _ = req("GET", "/sonos/api/info", headers={"Cookie": cookie})
+            self.assertEqual(st, 200)
+            # ... and clears the cookie on both paths.
+            st, _, h = req("POST", "/sonos/logout", "{}", {"Cookie": cookie})
+            self.assertEqual(st, 200)
+            paths = sorted(c.split("Path=")[1].split(";")[0] for c in h["set-cookie-all"])
+            self.assertEqual(paths, ["/", "/sonos/"])
+            st, _, _ = req("GET", "/sonos/api/info", headers={"Cookie": cookie})
+            self.assertEqual(st, 401)
+        finally:
+            stop()
+
+    def test_admin_page_cannot_be_framed_by_another_site(self):
+        lm, req, stop = self._server()
+        try:
+            lm.server.admin.is_forwarded = lambda *a: False
+            st, _, h = req("GET", "/", headers={"Host": "10.0.0.2:8080"})
+            self.assertEqual(st, 200)
+            self.assertEqual(h.get("x-frame-options"), "SAMEORIGIN")
+            self.assertIn("frame-ancestors 'self'", h.get("content-security-policy", ""))
+            st, _, h = req("GET", "/tile.html", headers={"Host": "10.0.0.2:8080"})
+            self.assertEqual(st, 200)
+            self.assertNotIn("x-frame-options", h)
+        finally:
+            stop()
+
+    # ----- host names -----------------------------------------------------
+
+    def test_host_list_refuses_a_whole_top_level_domain(self):
+        A = self.admin
+        self.assertEqual(A._parse_host_list(".nl, .school.nl, hs.school.nl, nl"),
+                         [".school.nl", "hs.school.nl", "nl"])
+        lm = A.LogicModule(StubFramework())
+        lm._sync_async = lambda: None
+        with self.assertRaises(ValueError):
+            lm.api_set_remote_access({"allowedHosts": ".nl, hs.school.nl"})
+        lm.api_set_remote_access({"allowedHosts": ".school.nl"})
+        self.assertTrue(A.host_allowed("hs.school.nl"))
+        self.assertFalse(A.host_allowed("attacker.nl"))
+
+    def test_tile_output_escapes_the_host(self):
+        A = self.admin
+        frag = A._tile_fragment('http://a"onmouseover="x')
+        self.assertNotIn('"onmouseover', frag)
+        self.assertIn("&quot;onmouseover", frag)
+        self.assertIsNone(A._admin_ui_location("a<b>"))
+        self.assertIsNotNone(A._admin_ui_location("10.0.0.2:18080"))
+
+    # ----- connections per address ------------------------------------------
+
+    def test_admin_server_limits_connections_per_address(self):
+        A = self.admin
+        srv = A._BoundedHTTPServer.__new__(A._BoundedHTTPServer)
+        srv._per_ip, srv._per_ip_lock = {}, threading.Lock()
+        srv.admin = type("Adm", (), {"_lan_ip": "10.0.0.2"})()
+        self.assertIsNone(srv._ip_key(("127.0.0.1", 1)))
+        self.assertIsNone(srv._ip_key(("::ffff:10.0.0.2", 1)))
+        key = srv._ip_key(("10.0.0.50", 1))
+        self.assertEqual(key, "10.0.0.50")
+        for _ in range(srv.PER_IP_MAX):
+            self.assertTrue(srv._take_ip(key))
+        self.assertFalse(srv._take_ip(key))
+        self.assertTrue(srv._take_ip("10.0.0.51"))
+        srv._give_ip(key)
+        self.assertTrue(srv._take_ip(key))
+        for _ in range(srv.PER_IP_MAX + 3):
+            srv._give_ip(key)
+        self.assertNotIn(key, srv._per_ip)
+
+    def test_notify_listener_limits_connections_per_address(self):
+        import socket as _socket
+        P = self.player
+        srv = P._BoundedNotifyServer(("127.0.0.1", 0), P._NotifyHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        socks = []
+        try:
+            port = srv.server_address[1]
+            for _ in range(srv.PER_IP_MAX):
+                s = _socket.create_connection(("127.0.0.1", port), timeout=5)
+                s.sendall(b"NOTIFY /upnp/x/av HTTP/1.1\r\n")     # never finished
+                socks.append(s)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and srv._per_ip.get("127.0.0.1", 0) < srv.PER_IP_MAX:
+                time.sleep(0.02)
+            self.assertEqual(srv._per_ip.get("127.0.0.1"), srv.PER_IP_MAX)
+            extra = _socket.create_connection(("127.0.0.1", port), timeout=5)
+            socks.append(extra)
+            extra.sendall(b"NOTIFY /upnp/x/av HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+            self.assertEqual(extra.recv(100), b"")       # dropped, no answer
+            self.assertGreaterEqual(srv.dropped_per_ip, 1)
+        finally:
+            for s in socks:
+                s.close()
+            srv.shutdown()
+            srv.server_close()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and srv._per_ip:
+            time.sleep(0.02)
+        self.assertEqual(srv._per_ip, {})
 
 
 if __name__ == "__main__":

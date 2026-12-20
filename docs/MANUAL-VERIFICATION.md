@@ -2,7 +2,7 @@
 
 Run through this list against real Sonos hardware when commissioning
 the HSL3 modules, after a Sonos firmware update, or after network
-changes. The 325 unit tests under `tests/test_logic_modules.py` cover
+changes. The 348 unit tests under `tests/test_logic_modules.py` cover
 the pure logic against a stubbed framework; this checklist is for
 hardware-in-the-loop validation.
 
@@ -202,6 +202,16 @@ Trigger the corresponding KNX address (or simulate the input in Experte):
 - [ ] Click it → `http://<HS>:18080/playlist.html` redirects to
       `https://<HS>/sonos/` (login page) when a remote-access password
       is set; without a password to the Admin UI on its own port.
+- [ ] After updating from an older version: log in via
+      `https://<HS>/sonos/`, reload, open a second tab — the session
+      holds (the cookie path is now `/sonos/` when the HS keeps the
+      prefix). Then *Log out* → the login page comes back.
+- [ ] Type a wrong password 3× via the HS, then look at *Remote access*
+      on the LAN page: "3 failed login(s) in the last 15 min". The
+      debug page's last forwarded request shows whether the HS sends
+      `X-Forwarded-For` (without it every remote client counts as one).
+- [ ] `http://<HS>:8080//example.com/` gives "no such route" or the
+      login page, never the admin page.
 
 ## Discovery, sounds and persistence
 
