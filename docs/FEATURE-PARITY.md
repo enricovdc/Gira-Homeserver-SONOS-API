@@ -2,10 +2,10 @@
 
 Every user-facing function the integration exposes, and where it lives
 in the HSL3 modules. Refreshed against the modules shipped in this
-repo: **LBS 22000 Sonos Player** v1.1.10 with 25 inputs / 28 outputs
-and one retentive store, **LBS 22001 Sonos Admin** v1.1.13 with 8
+repo: **LBS 22000 Sonos Player** v1.1.11 with 25 inputs / 28 outputs
+and one retentive store, **LBS 22001 Sonos Admin** v1.1.14 with 8
 inputs / 8 outputs (envelope store `PersistedRegistry` +
-`PersistedSounds`), and **LBS 22002 Sonos Sound Enhancement** v1.1.7
+`PersistedSounds`), and **LBS 22002 Sonos Sound Enhancement** v1.1.8
 (optional companion) with 16 inputs / 20 outputs and no persistent
 state.
 
@@ -228,7 +228,7 @@ change in the UI saves again.
 
 | Function | Location | Notes |
 | --- | --- | --- |
-| `UNREACHABLE` mapping | `_soap` catches `requests.exceptions.RequestException` | Written to `LastError` |
+| `UNREACHABLE` mapping | `_soap` gets no answer within the total time limit (refused, timed out, cut off, too large) | Written to `LastError` |
 | SOAP fault parsing | `extract_soap_fault_code` pulls `<errorCode>` | UPnP code written as `LastError` |
 | Metadata rejection fallback | `_action_start_radio` retries on codes 714 / 716 / 402 / 501 / 800 | Cloud-bound presets skip the fallback (the music-service binding would be lost) |
 | Worker-thread exceptions | `_run_safely` wraps every action | Logs + writes `LastError = EXCEPTION: …` |
@@ -239,7 +239,7 @@ change in the UI saves again.
 
 The Admin module brings a runtime web UI into HSL3 without an external
 process. Python's `http.server` runs on a daemon thread inside the HSL3
-process, using the bundled `requests` / `threading` / `socket`
+process, using the standard `http.server` / `threading` / `socket`
 primitives.
 
 | Function | API route | Implementation |

@@ -85,8 +85,8 @@ context (SDK rule). On_calc and on_timer run **in** node context, but
 HTTP work would block all HSL3 nodes that share the context if done
 inline. So:
 
-- Worker threads handle every HTTP request (`requests.post`,
-  `requests.request` for custom UPnP methods).
+- Worker threads handle every HTTP request (SOAP, and SUBSCRIBE /
+  UNSUBSCRIBE for events), each with a total time limit (section 17).
 - Output writes are marshalled back via
   `self.fw.run_in_context(callback, params)` — the SDK guarantees the
   callback runs in node context.
@@ -231,12 +231,14 @@ but functional on every Sonos generation.
 The sound bytes are served by the Admin's HTTP listener at
 `/sounds/<id>/<filename>`. No external file hosting needed.
 
-## 12. No external dependencies beyond `requests`
+## 12. No external dependencies beyond the standard library
 
 The GiraHSL skill documents `requests`, `websockets`, `beautifulsoup4`,
 `pytz`, `python-dateutil`, and `pymodbus` as bundled on the HomeServer.
-This integration only needs `requests`. Avoiding the others keeps the
-dependency footprint minimal and the module portable across firmware
+Everything that talks to the speakers uses Python's own `http.client`
+(see section 17: `requests` has no total time limit). Only the Admin's
+optional Sonos Cloud sign-in still uses `requests`. This keeps the
+dependency footprint minimal and the modules portable across firmware
 revisions.
 
 ## 13. Speed — fewer round trips, no keep-alive
@@ -264,7 +266,7 @@ revisions.
   Through the HS forwarding (`/sonos/`) it is sent uncompressed for
   now, because it is not verified that the HS passes `Content-Encoding`
   through; a dropped header would show the page as garbage.
-- HTTP keep-alive (`requests.Session`) towards the players is
+- HTTP keep-alive towards the players is
   deliberately not used. It would save about 1 ms per command, but if a
   player writes headers and body in separate packets, Nagle plus
   delayed ACK can add about 40 ms instead, and an idle socket the player
@@ -453,11 +455,21 @@ of times. The earlier lazy patterns (`<item>(.*?)</item>`) rescanned the
 rest of the answer from every unclosed tag: a crafted 4 MB topology
 answer took hours of CPU, a 256 KB NOTIFY about half a minute.
 
-**Sizes.** Device descriptions (256 KB), topology (4 MB) and Browse
-pages (4 MB) are read with a cap on size and total time. A compressed
-answer is inflated here with the same cap on its output, and every
-request asks for an uncompressed answer: urllib3 inflates a whole read
-chunk at once, so 64 KB of "zip bomb" became 64 MB in memory first.
+**Calls to the speakers.** Every HTTP call to a device - SOAP
+commands, polls, subscriptions, device descriptions, topology, Browse -
+goes through one small helper on `http.client` with a limit on the
+*total* time (connect, headers and body; about twice the timeout plus a
+second) and on the size of the answer. The `requests` timeout only
+limits each single read: a device sending one byte a second held a
+poll, a block's command queue or the whole discovery scan for as long
+as it kept sending. One shared watchdog thread closes the socket of any
+call past its time; it exits when no call is open.
+
+**Sizes.** Answers are capped at 2 MB, device descriptions at 256 KB,
+topology and Browse pages at 4 MB. A compressed answer is inflated here
+with the same cap on its output, and every request asks for an
+uncompressed answer: urllib3 inflated a whole read chunk at once, so
+64 KB of "zip bomb" became 64 MB in memory first.
 
 **The web server.**
 - Request bodies are refused on their `Content-Length` before anything
@@ -487,3 +499,48 @@ chunk at once, so 64 KB of "zip bomb" became 64 MB in memory first.
   pages stay embeddable.
 - A whole top-level domain (`.nl`) is refused as an extra host name: it
   would let every web site in that domain past the DNS-rebinding guard.
+
+## 18. Recovering by itself
+
+The blocks have to run for months without anybody restarting them. The
+following was found by driving them against speakers and registries
+that misbehave, and each case now heals without a restart:
+
+- **Stale commands.** A command that waited more than 30 s in a block's
+  queue (behind a speaker that hung) is dropped instead of carried out:
+  after a minute's hang, twenty presses (pause, volume, next) used to
+  run one after the other. The Sound block keeps its queue: it holds at
+  most one value per input, and the newest value is still the wanted
+  one.
+- **Speaker gone from the registry.** When the Admin no longer has an
+  address for the Host name / UUID / MAC on two ticks in a row, the
+  block goes offline with `NO_HOST_CONFIGURED` instead of polling the
+  last address and showing whatever stands there now. A Host given as
+  an IP address is never cleared this way.
+- **Addresses swapped.** A confirmed address is checked again every
+  10 minutes (one device description read): two speakers that swap DHCP
+  leases between two polls never look unreachable, so the check after
+  an outage did not catch it.
+- **Subscriptions.** Resubscribe cancels the old subscriptions on the
+  speaker before making new ones; each press used to leave one more
+  pair sending events until it expired. A renewal answered with a
+  server error (5xx: busy) keeps the subscription and tries again on
+  the next tick; only "unknown subscription" (412), or failing until it
+  expired, makes a fresh one.
+- **Speaker restarted between two polls.** It forgot our subscriptions,
+  which looked valid here for up to half an hour: the room ran on polls
+  only. When a poll sees a change in state, volume or mute that no event
+  reported, that subscription is renewed at once (a restarted speaker
+  answers 412 and gets a new one).
+- **Sound clips.** One worker per block plays the newest PlaySound
+  request; a request made while a clip plays replaces any other waiting
+  one and ends the waiting clip early. Sixty doorbell presses used to
+  start sixty threads that each sent their clip. If the newest request
+  then plays nothing (unknown sound), the source that played before is
+  restored.
+- **NaN and infinity.** A DPT 14 telegram can carry them. They are
+  ignored on value inputs (volume, bass, group volume, ...); `int()` of
+  them raised in `on_calc` - for VolStep on every later telegram - and
+  on Sound inputs they became 0, so a bad telegram on SetGroupVolume
+  silenced the room. Number inputs of the Admin fall back to their
+  default.

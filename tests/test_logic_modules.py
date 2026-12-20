@@ -1467,6 +1467,8 @@ class _StreamResp:
             body = body.encode("utf-8")
         self.status_code = status_code
         self.text = body.decode("utf-8", "replace")
+        self.content = body
+        self.headers = {}
         self._buf = body
         self.raw = self
         self.closed = False
@@ -1773,13 +1775,13 @@ class TestSonosAdmin(unittest.TestCase):
         esc = state.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
         body = "<s:Envelope><ZoneGroupState>" + esc + "</ZoneGroupState></s:Envelope>"
-        orig = self.mod.requests.post
-        self.mod.requests.post = lambda *a, **k: _StreamResp(body)
+        orig = self.mod._http
+        self.mod._http = lambda *a, **k: _StreamResp(body)
         try:
             self.assertEqual(self.mod._fetch_hidden_uuids("10.0.0.1"),
                              {"RINCON_SUB", "RINCON_R", "RINCON_BOOST"})
         finally:
-            self.mod.requests.post = orig
+            self.mod._http = orig
 
     def test_player_preset_rename_keeps_metadata(self):
         lm = self._players_abc()
@@ -2228,19 +2230,19 @@ class TestSonosAdmin(unittest.TestCase):
         """The new _fetch_device_info helper extracts both <roomName> and
         <modelName> from a Sonos device description XML — needed so the
         Admin UI can show 'Living Room' instead of just an IP."""
-        # Stub requests.get to return a synthetic XML.
-        original = self.mod.requests.get
+        # Stub the HTTP call to return a synthetic XML.
+        original = self.mod._http
         body = ("<?xml version='1.0'?><root>"
                 "<device><modelName>PLAY:5</modelName>"
                 "<roomName>Living Room</roomName>"
                 "<UDN>uuid:RINCON_AA</UDN></device></root>")
         try:
-            self.mod.requests.get = lambda *a, **kw: _StreamResp(body)
+            self.mod._http = lambda *a, **kw: _StreamResp(body)
             info = self.mod._fetch_device_info("http://10.0.0.1:1400/xml/device_description.xml")
             self.assertEqual(info["model"], "PLAY:5")
             self.assertEqual(info["zoneName"], "Living Room")
         finally:
-            self.mod.requests.get = original
+            self.mod._http = original
 
     def test_get_station_uri_by_name(self):
         with self.mod._registry_lock:
@@ -3183,19 +3185,14 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
             }
         lm = adm.LogicModule(StubFramework())
         orig_info = adm._fetch_device_info
-        orig_get = adm.requests.get
         orig_mac = adm._resolve_mac_for_ip
-
-        class _Resp:
-            text = "<UDN>uuid:RINCON_AA</UDN>"
-        adm._fetch_device_info = lambda url: {"model": "One", "zoneName": "Kitchen"}
-        adm.requests.get = lambda *a, **k: _Resp()
+        adm._fetch_device_info = lambda url: {"model": "One", "zoneName": "Kitchen",
+                                              "uuid": "RINCON_AA"}
         adm._resolve_mac_for_ip = lambda ip: ""
         try:
             resp = lm.api_add_player({"ip": "10.0.0.99"})
         finally:
             adm._fetch_device_info = orig_info
-            adm.requests.get = orig_get
             adm._resolve_mac_for_ip = orig_mac
         self.assertTrue(resp["ok"])
         with adm._registry_lock:
@@ -5509,12 +5506,12 @@ class TestPlayerHostResolution(unittest.TestCase):
             "<root><device><UDN>uuid:RINCON_BBBB</UDN></device></root>"
         )
         posted = []
-        orig_post = self.player.requests.post
-        self.player.requests.post = lambda *a, **kw: posted.append(a) or None
+        orig_http = self.player._http
+        self.player._http = lambda *a, **kw: posted.append(a) or None
         try:
             ok, _body, err = lm._soap("AVTransport", "Play", self.player.ENV_PLAY)
         finally:
-            self.player.requests.post = orig_post
+            self.player._http = orig_http
         self.assertFalse(ok)
         self.assertEqual(err, "HOST_IDENTITY_MISMATCH")
         self.assertEqual(posted, [])
@@ -5801,15 +5798,14 @@ class TestSonosSoundLogicModule(unittest.TestCase):
             status_code = 200
             text = ('<Data name="Level">80</Data>'
                     '<Data name="PowerSource">SONOS_CHARGING_RING</Data>')
-        req = self.mod.requests
-        orig = req.get
-        req.get = lambda *a, **k: _Resp()
+        orig = self.mod._http
+        self.mod._http = lambda *a, **k: _Resp()
         try:
             self.assertEqual(lm._fetch_battery_status(), (80, True))
             _Resp.text = _Resp.text.replace("SONOS_CHARGING_RING", "BATTERY")
             self.assertEqual(lm._fetch_battery_status(), (80, False))
         finally:
-            req.get = orig
+            self.mod._http = orig
 
     def test_sound_seteq_error_is_not_always_unsupported(self):
         fw, lm = self._make()
@@ -5871,14 +5867,12 @@ class TestSonosSoundLogicModule(unittest.TestCase):
         class _Resp:
             text = "<root><UDN>uuid:RINCON_BB</UDN></root>"
             status_code = 200
-        req = self.mod.requests
-        orig_get, orig_post = req.get, req.post
-        req.get = lambda *a, **k: _Resp()
-        req.post = lambda *a, **k: posted.append(a) or _Resp()
+        orig = self.mod._http
+        self.mod._http = lambda m, *a, **k: _Resp() if m == "GET" else (posted.append(a) or _Resp())
         try:
             ok, _b, err = lm._soap("RenderingControl", "SetBass", "<x/>")
         finally:
-            req.get, req.post = orig_get, orig_post
+            self.mod._http = orig
         self.assertFalse(ok)
         self.assertEqual(err, "HOST_IDENTITY_MISMATCH")
         self.assertEqual(posted, [])
@@ -5892,15 +5886,13 @@ class TestSonosSoundLogicModule(unittest.TestCase):
         class _Resp:
             text = "<root><UDN>uuid:RINCON_AA</UDN></root>"
             status_code = 200
-        req = self.mod.requests
-        orig_get, orig_post = req.get, req.post
-        req.get = lambda *a, **k: gets.append(a) or _Resp()
-        req.post = lambda *a, **k: _Resp()
+        orig = self.mod._http
+        self.mod._http = lambda m, *a, **k: (gets.append(a) or _Resp()) if m == "GET" else _Resp()
         try:
             self.assertTrue(lm._soap("RenderingControl", "SetBass", "<x/>")[0])
             self.assertTrue(lm._soap("RenderingControl", "SetBass", "<x/>")[0])
         finally:
-            req.get, req.post = orig_get, orig_post
+            self.mod._http = orig
         self.assertEqual(len(gets), 1)
         self.assertEqual(lm._last_verified_host, "10.0.0.5")
 
@@ -6264,10 +6256,10 @@ class TestSonosSoundLogicModule(unittest.TestCase):
             def __init__(self, status, body):
                 self.status_code = status
                 self.text = body
-        # Stub requests.get to return a Move-style response.
-        orig = self.mod.requests.get
+        # Stub the HTTP call to return a Move-style response.
+        orig = self.mod._http
         try:
-            self.mod.requests.get = lambda *a, **kw: _R(200,
+            self.mod._http = lambda *a, **kw: _R(200,
                 '<ZPSupportInfo><LocalBatteryStatus>'
                 '<Data name="Health">GREEN</Data>'
                 '<Data name="Level">73</Data>'
@@ -6277,7 +6269,7 @@ class TestSonosSoundLogicModule(unittest.TestCase):
             self.assertEqual(pct, 73)
             self.assertTrue(charging)
             # PowerSource=BATTERY → not charging
-            self.mod.requests.get = lambda *a, **kw: _R(200,
+            self.mod._http = lambda *a, **kw: _R(200,
                 '<ZPSupportInfo><LocalBatteryStatus>'
                 '<Data name="Level">42</Data>'
                 '<Data name="PowerSource">BATTERY</Data>'
@@ -6286,12 +6278,12 @@ class TestSonosSoundLogicModule(unittest.TestCase):
             self.assertEqual(pct, 42)
             self.assertFalse(charging)
             # 404 → (None, None) — non-portable hardware
-            self.mod.requests.get = lambda *a, **kw: _R(404, "")
+            self.mod._http = lambda *a, **kw: _R(404, "")
             pct, charging = lm._fetch_battery_status()
             self.assertIsNone(pct)
             self.assertIsNone(charging)
         finally:
-            self.mod.requests.get = orig
+            self.mod._http = orig
 
     def test_no_host_writes_error_without_soap(self):
         fw, lm = self._make()
@@ -6611,9 +6603,9 @@ class TestScaleAndRobustness(unittest.TestCase):
         class _R:
             status_code = 404
             text = ""
-        req = self.sound.requests
-        orig = req.get
-        req.get = lambda *a, **k: gets.append(a) or _R()
+        S = self.sound
+        orig = S._http
+        S._http = lambda *a, **k: gets.append(a) or _R()
         try:
             lm._poll_no = 1
             self.assertEqual(lm._fetch_battery_status(), (None, None))
@@ -6629,7 +6621,7 @@ class TestScaleAndRobustness(unittest.TestCase):
             lm._fetch_battery_status()
             self.assertEqual(len(gets), 3)
         finally:
-            req.get = orig
+            S._http = orig
 
     def test_sound_host_change_drops_the_old_rooms_poll(self):
         """Room selector on the Host input: a poll still running for
@@ -6687,13 +6679,13 @@ class TestScaleAndRobustness(unittest.TestCase):
         class _R:
             status_code = 404
             text = ""
-        req = self.sound.requests
-        orig = req.get
-        req.get = lambda *a, **k: _R()
+        S = self.sound
+        orig = S._http
+        S._http = lambda *a, **k: _R()
         try:
             lm._fetch_battery_status()
         finally:
-            req.get = orig
+            S._http = orig
         self.assertEqual(fw.outputs["BatteryPercent"], 0.0)
         self.assertEqual(fw.outputs["BatteryCharging"], 0)
 
@@ -6871,13 +6863,13 @@ class TestScaleAndRobustness(unittest.TestCase):
         esc = state.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
         body = "<s:Envelope><ZoneGroupState>" + esc + "</ZoneGroupState></s:Envelope>"
-        orig = adm.requests.post
-        adm.requests.post = lambda *a, **k: _StreamResp(body)
+        orig = adm._http
+        adm._http = lambda *a, **k: _StreamResp(body)
         try:
             topo = adm._fetch_topology("10.2.0.5")
             hidden = adm._fetch_hidden_uuids("10.2.0.5")
         finally:
-            adm.requests.post = orig
+            adm._http = orig
         self.assertEqual(topo["RINCON_A"], {"ip": "10.2.0.5", "zoneName": "Aula & Hal", "hidden": False})
         self.assertEqual(topo["RINCON_SUB"]["ip"], "10.2.0.6")
         self.assertTrue(topo["RINCON_SUB"]["hidden"])
@@ -6956,33 +6948,6 @@ class TestScaleAndRobustness(unittest.TestCase):
         self.assertEqual(p["RINCON_N"]["zoneName"], "Gym")
         self.assertNotIn("RINCON_S", p)                         # hidden: not added
 
-    def test_slow_reply_is_cut_off_by_total_deadline(self):
-        """A device that trickles its reply must not hold the scan
-        thread: requests' timeout is per read only."""
-        adm = self.admin
-
-        class _Drip:
-            closed = False
-
-            def __init__(self):
-                self.raw = self
-
-            def read(self, n, decode_content=False):
-                if self.closed:
-                    raise OSError("closed")
-                time.sleep(0.05)
-                return b"x"
-
-            def close(self):
-                self.closed = True
-        resp = _Drip()
-        t0 = time.monotonic()
-        self.assertIsNone(adm._read_capped(resp, 10 ** 6, 0.4))
-        self.assertLess(time.monotonic() - t0, 2.0)
-        self.assertTrue(resp.closed)
-        self.assertIsNone(adm._read_capped(_StreamResp(b"y" * 100), 50, 5))
-        self.assertEqual(adm._read_capped(_StreamResp(b"y" * 100), 100, 5), b"y" * 100)
-
     def test_topology_asks_last_good_speakers_first(self):
         adm = self.admin
         orig_sources = list(adm._topology_sources)
@@ -7040,13 +7005,13 @@ class TestScaleAndRobustness(unittest.TestCase):
             snap = json.loads(lm._persist_snapshot()[0])
             self.assertEqual(snap["ignored"], ["RINCON_A", "RINCON_V"])
             # Added back by hand: found by scans again.
-            orig_get, orig_mac = adm.requests.get, adm._resolve_mac_for_ip
-            adm.requests.get = lambda *a, **k: _StreamResp("<UDN>uuid:RINCON_A</UDN>")
+            orig_get, orig_mac = adm._http, adm._resolve_mac_for_ip
+            adm._http = lambda *a, **k: _StreamResp("<UDN>uuid:RINCON_A</UDN>")
             adm._resolve_mac_for_ip = lambda ip: ""
             try:
                 lm.api_add_player({"ip": "10.0.0.1"})
             finally:
-                adm.requests.get, adm._resolve_mac_for_ip = orig_get, orig_mac
+                adm._http, adm._resolve_mac_for_ip = orig_get, orig_mac
             self.assertNotIn("RINCON_A", adm._ignored)
             self.assertIn("RINCON_V", adm._ignored)
         finally:
@@ -7459,25 +7424,20 @@ class TestLifecycleAndUiFixes(unittest.TestCase):
                 "</Result><NumberReturned>1</NumberReturned><TotalMatches>1</TotalMatches>"
                 "</u:BrowseResponse></s:Body></s:Envelope>")
 
-        class _Resp(_StreamResp):
-            headers = {"Content-Type": "text/xml"}
-
-            def __init__(self, data):
-                _StreamResp.__init__(self, data)
-                self.content = data.encode("utf-8")
-                # What requests makes of it without a charset.
-                self.text = self.content.decode("iso-8859-1")
         fw = StubFramework()
         lm = P.LogicModule(fw)
         lm._host = "10.0.0.5"
         lm._gate_host = lambda h: True
-        orig_p, orig_a = P.requests.post, A.requests.post
-        P.requests.post = A.requests.post = lambda *a, **k: _Resp(body)
+        orig_p, orig_a = P._http, A._http
+        P._http = lambda *a, **k: P._HttpAnswer(200, {"Content-Type": "text/xml"},
+                                                 body.encode("utf-8"))
+        A._http = lambda *a, **k: A._HttpAnswer(200, {"Content-Type": "text/xml"},
+                                                 body.encode("utf-8"))
         try:
             ok, got, _err = lm._soap("AVTransport", "GetPositionInfo", "<x/>")
             page = A._browse_page("10.0.0.5", "FV:2", 0, 100, 5)
         finally:
-            P.requests.post, A.requests.post = orig_p, orig_a
+            P._http, A._http = orig_p, orig_a
         self.assertTrue(ok)
         self.assertIn("Radio \u00c9\u00e9n", got)
         self.assertEqual(page[0][0]["title"], "Radio \u00c9\u00e9n")
@@ -7485,24 +7445,19 @@ class TestLifecycleAndUiFixes(unittest.TestCase):
     def test_zone_name_without_admin_is_decoded(self):
         P = self.player
 
-        class _Resp:
-            headers = {"Content-Type": "text/xml"}
-            content = "<roomName>K\u00fcche &amp;amp; Bad</roomName>".encode("utf-8")
-
-            @property
-            def text(self):
-                return self.content.decode("iso-8859-1")
         fw = StubFramework()
         lm = P.LogicModule(fw)
         lm._host = "10.0.0.5"
         lm._host_spec = "10.0.0.5"
-        orig_get, orig_rec = P.requests.get, P._admin_player_record
-        P.requests.get = lambda *a, **k: _Resp()
+        orig_get, orig_rec = P._http, P._admin_player_record
+        P._http = lambda *a, **k: P._HttpAnswer(
+            200, {"Content-Type": "text/xml"},
+            "<roomName>K\u00fcche &amp;amp; Bad</roomName>".encode("utf-8"))
         P._admin_player_record = lambda spec: None
         try:
             self.assertEqual(lm._fetch_zone_name(), "K\u00fcche &amp; Bad")
         finally:
-            P.requests.get, P._admin_player_record = orig_get, orig_rec
+            P._http, P._admin_player_record = orig_get, orig_rec
 
 
 class TestHostileLanInput(unittest.TestCase):
@@ -7530,22 +7485,22 @@ class TestHostileLanInput(unittest.TestCase):
             '<ZoneGroupMember UUID="RINCON_1" ' + "a" * 400000 + ">",
             "<ZoneGroupMember " + 'x="' * 100000,
         ]
-        orig = A.requests.post
+        orig = A._http
         try:
             for body in bodies:
-                A.requests.post = lambda *a, **k: _StreamResp(body)
+                A._http = lambda *a, **k: _StreamResp(body)
                 out = self._timed(A._fetch_topology, "10.0.0.5")
                 self.assertIsInstance(out, dict)
         finally:
-            A.requests.post = orig
+            A._http = orig
         good = ('<ZoneGroupMember UUID="RINCON_A" Location="http://10.0.0.7:1400/x.xml" '
                 'ZoneName="Keuken" /><Satellite UUID="RINCON_B" Invisible="1" '
                 'Location="http://10.0.0.8:1400/x.xml" ZoneName="Keuken"/>')
         try:
-            A.requests.post = lambda *a, **k: _StreamResp(good)
+            A._http = lambda *a, **k: _StreamResp(good)
             out = A._fetch_topology("10.0.0.5")
         finally:
-            A.requests.post = orig
+            A._http = orig
         self.assertEqual(out["RINCON_A"]["ip"], "10.0.0.7")
         self.assertEqual(out["RINCON_A"]["zoneName"], "Keuken")
         self.assertTrue(out["RINCON_B"]["hidden"])
@@ -7583,58 +7538,6 @@ class TestHostileLanInput(unittest.TestCase):
               "&lt;TransportState val=&quot;PLAYING&quot;/&gt;&lt;/InstanceID&gt;&lt;/Event&gt;"
               "</LastChange></e:propertyset>")
         self.assertEqual(P.parse_notify(ok).get("state"), "PLAYING")
-
-    def test_compressed_answers_are_inflated_within_the_cap(self):
-        import gzip
-        import zlib
-        A = self.admin
-
-        class _Gz(_StreamResp):
-            def __init__(self, data, enc):
-                _StreamResp.__init__(self, data)
-                self.headers = {"Content-Encoding": enc}
-        bomb = gzip.compress(b"\0" * (64 * 1024 * 1024))
-        self.assertLess(len(bomb), 1024 * 1024)
-        self.assertIsNone(A._read_capped(_Gz(bomb, "gzip"), 4 * 1024 * 1024, 5))
-        self.assertEqual(A._read_capped(_Gz(gzip.compress(b"<a/>"), "gzip"), 1000, 5), b"<a/>")
-        self.assertEqual(A._read_capped(_Gz(zlib.compress(b"<b/>"), "deflate"), 1000, 5), b"<b/>")
-        raw_deflate = zlib.compressobj(6, zlib.DEFLATED, -15)
-        data = raw_deflate.compress(b"<c/>") + raw_deflate.flush()
-        self.assertEqual(A._read_capped(_Gz(data, "deflate"), 1000, 5), b"<c/>")
-        self.assertIsNone(A._read_capped(_Gz(b"x", "br"), 1000, 5))
-        self.assertIsNone(A._read_capped(_Gz(b"not gzip", "gzip"), 1000, 5))
-
-    def test_device_reads_ask_for_uncompressed_answers(self):
-        A = self.admin
-        seen = []
-
-        def post(*a, **k):
-            seen.append(k)
-            return _StreamResp("<x/>", status_code=500)
-        orig_p, orig_g = A.requests.post, A.requests.get
-        A.requests.post = post
-        A.requests.get = post
-        try:
-            A._fetch_topology("10.0.0.5")
-            A._browse_page("10.0.0.5", "FV:2", 0, 100, 5)
-            A._fetch_device_info("http://10.0.0.5:1400/xml/device_description.xml")
-        finally:
-            A.requests.post, A.requests.get = orig_p, orig_g
-        self.assertEqual(len(seen), 3)
-        for k in seen:
-            self.assertTrue(k.get("stream"))
-            self.assertEqual(k["headers"].get("Accept-Encoding"), "identity")
-
-    def test_browse_answer_is_capped(self):
-        A = self.admin
-        body = ("<Result>" + "x" * (A.BROWSE_MAX_BYTES + 10) + "</Result>"
-                "<NumberReturned>0</NumberReturned>")
-        orig = A.requests.post
-        A.requests.post = lambda *a, **k: _StreamResp(body)
-        try:
-            self.assertIsNone(A._browse_page("10.0.0.5", "FV:2", 0, 100, 5))
-        finally:
-            A.requests.post = orig
 
 
 class TestWebServerHardening(unittest.TestCase):
@@ -7926,6 +7829,632 @@ class TestWebServerHardening(unittest.TestCase):
         while time.monotonic() < deadline and srv._per_ip:
             time.sleep(0.02)
         self.assertEqual(srv._per_ip, {})
+
+
+class _RawHttpServer:
+    """A TCP server that runs ``script(conn, request_bytes)`` for every
+    connection - for answers no real web server would send (trickled
+    headers, endless bodies, zip bombs)."""
+
+    def __init__(self, script):
+        import socket as _socket
+        self.script = script
+        self.requests = []
+        self.sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        self.sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+        self.stopped = False
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def url(self, path="/x"):
+        return "http://127.0.0.1:{}{}".format(self.port, path)
+
+    def _accept(self):
+        while not self.stopped:
+            try:
+                conn, _addr = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        try:
+            conn.settimeout(5)
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                data += chunk
+            head, _sep, rest = data.partition(b"\r\n\r\n")
+            length = 0
+            for line in head.split(b"\r\n")[1:]:
+                k, _c, v = line.partition(b":")
+                if k.strip().lower() == b"content-length":
+                    length = int(v.strip())
+            while len(rest) < length:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                rest += chunk
+            self.requests.append(head.decode("latin-1"))
+            self.script(conn, head)
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close(self):
+        self.stopped = True
+        self.sock.close()
+
+
+def _answer_bytes(body, status="200 OK", headers=()):
+    head = "HTTP/1.1 {}\r\nContent-Length: {}\r\n".format(status, len(body))
+    for k, v in headers:
+        head += "{}: {}\r\n".format(k, v)
+    return head.encode("latin-1") + b"\r\n" + body
+
+
+class TestHttpDeadline(unittest.TestCase):
+    """Calls to the speakers have a total deadline - connect, headers
+    and body - and a size cap. requests' timeout is per read only: a
+    device sending a byte a second held a poll, the command queue or
+    the discovery scan for as long as it kept sending."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.modules.setdefault("requests", _make_requests_stub())
+        cls.player = load_module(PLAYER_PY, "sonos_player_22000_http")
+        cls.admin = load_module(ADMIN_PY, "sonos_admin_22001_http")
+        cls.sound = load_module(SOUND_PY, "sonos_sound_22002_http")
+        cls.mods = (cls.player, cls.admin, cls.sound)
+
+    def _serve(self, script):
+        srv = _RawHttpServer(script)
+        self.addCleanup(srv.close)
+        return srv
+
+    def test_normal_answer(self):
+        body = "<roomName>K\u00fcche</roomName>".encode("utf-8")
+        srv = self._serve(lambda c, h: c.sendall(_answer_bytes(
+            body, headers=[("Content-Type", "text/xml"), ("SID", "uuid:1")])))
+        for mod in self.mods:
+            r = mod._http("POST", srv.url("/MediaRenderer/x"), b"<e/>",
+                          {"SOAPACTION": '"a#b"'}, timeout=2)
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.text, "<roomName>K\u00fcche</roomName>")
+            self.assertEqual(r.headers.get("sid"), "uuid:1")     # any case
+        head = srv.requests[-1].lower()
+        self.assertTrue(head.startswith("post /mediarenderer/x http/1.1"))
+        self.assertIn("accept-encoding: identity", head)
+        self.assertIn("soapaction: \"a#b\"", head)
+        self.assertIn("content-length: 4", head)
+
+    def test_trickled_headers_are_cut_at_the_deadline(self):
+        def trickle(conn, head):
+            conn.sendall(b"HTTP/1.1 200 OK\r\n")
+            for _ in range(400):
+                conn.sendall(b"X")
+                time.sleep(0.02)
+        srv = self._serve(trickle)
+        for mod in self.mods:
+            t0 = time.monotonic()
+            self.assertIsNone(mod._http("GET", srv.url(), timeout=0.5, deadline_s=0.8))
+            self.assertLess(time.monotonic() - t0, 2.0)
+
+    def test_trickled_body_is_cut_at_the_deadline(self):
+        def trickle(conn, head):
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
+            for _ in range(400):
+                conn.sendall(b"x")
+                time.sleep(0.02)
+        srv = self._serve(trickle)
+        for mod in self.mods:
+            t0 = time.monotonic()
+            self.assertIsNone(mod._http("GET", srv.url(), timeout=0.5, deadline_s=0.8))
+            self.assertLess(time.monotonic() - t0, 2.0)
+
+    def test_answer_without_length_that_never_ends_is_cut(self):
+        def endless(conn, head):
+            conn.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+            for _ in range(400):
+                conn.sendall(b"x" * 100)
+                time.sleep(0.02)
+        srv = self._serve(endless)
+        t0 = time.monotonic()
+        # Cut mid-body: never returned as if it were the whole answer.
+        self.assertIsNone(self.player._http("GET", srv.url(), timeout=0.5, deadline_s=0.8))
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+    def test_oversized_and_compressed_answers(self):
+        import gzip
+        big = b"y" * (300 * 1024)
+        bomb = gzip.compress(b"\0" * (64 * 1024 * 1024))
+        small = gzip.compress(b"<a/>")
+        answers = {
+            "/big": _answer_bytes(big),
+            "/bomb": _answer_bytes(bomb, headers=[("Content-Encoding", "gzip")]),
+            "/small": _answer_bytes(small, headers=[("Content-Encoding", "gzip")]),
+            "/br": _answer_bytes(b"x", headers=[("Content-Encoding", "br")]),
+        }
+
+        def script(conn, head):
+            path = head.split(b" ")[1].decode()
+            conn.sendall(answers[path])
+        srv = self._serve(script)
+        for mod in self.mods:
+            self.assertIsNone(mod._http("GET", srv.url("/big"), max_bytes=256 * 1024))
+            self.assertEqual(len(mod._http("GET", srv.url("/big")).content), len(big))
+            self.assertIsNone(mod._http("GET", srv.url("/bomb"), max_bytes=4 * 1024 * 1024))
+            self.assertEqual(mod._http("GET", srv.url("/small")).content, b"<a/>")
+            self.assertIsNone(mod._http("GET", srv.url("/br")))
+
+    def test_refused_and_bad_addresses(self):
+        import socket as _socket
+        s = _socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()                       # nothing listens there now
+        for mod in self.mods:
+            self.assertIsNone(mod._http("GET", "http://127.0.0.1:{}/".format(port), timeout=1))
+            self.assertIsNone(mod._http("GET", "https://127.0.0.1/"))
+            self.assertIsNone(mod._http("GET", "http:///nohost"))
+            self.assertIsNone(mod._http("GET", "http://[::1/"))
+
+    def test_watchdog_cuts_and_then_goes_idle(self):
+        P = self.player
+        wd = P._HttpWatchdog()
+        wd.IDLE_EXIT_S = 0.3
+        shut = []
+
+        class _Sock:
+            def shutdown(self, how):
+                shut.append(how)
+
+        token = wd.watch(_Sock(), time.monotonic() + 0.05)
+        kept = wd.watch(_Sock(), time.monotonic() + 30)
+        time.sleep(0.3)
+        self.assertTrue(wd.done(token))         # was cut
+        self.assertFalse(wd.done(kept))         # finished in time
+        self.assertEqual(len(shut), 1)
+        deadline = time.monotonic() + 3
+        while wd._thread is not None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertIsNone(wd._thread)           # no thread while idle
+        token = wd.watch(_Sock(), time.monotonic() + 0.05)
+        time.sleep(0.3)
+        self.assertTrue(wd.done(token))         # started again
+        self.assertEqual(wd.cut_count, 2)
+
+    def test_player_soap_and_subscribe_survive_a_trickling_speaker(self):
+        P = self.player
+
+        def trickle(conn, head):
+            conn.sendall(b"HTTP/1.1 200 OK\r\n")
+            for _ in range(400):
+                conn.sendall(b"X")
+                time.sleep(0.02)
+        srv = self._serve(trickle)
+        fw = StubFramework()
+        lm = P.LogicModule(fw)
+        lm._host = "127.0.0.1"
+        lm._gate_host = lambda h: True
+        lm._http_timeout_s = 0.4
+        orig = P.SERVICE_PATHS["AVTransport"]
+        url_port = srv.port
+        orig_http = P._http
+        # The speaker's port is 1400; point the call at the test server.
+        P._http = lambda m, url, *a, **k: orig_http(
+            m, url.replace(":1400", ":{}".format(url_port)), *a, **k)
+        try:
+            t0 = time.monotonic()
+            ok, _b, err = lm._soap("AVTransport", "Play", P.ENV_PLAY)
+            status, hdrs = lm._upnp("SUBSCRIBE", "/MediaRenderer/AVTransport/Event", {})
+            self.assertLess(time.monotonic() - t0, 5.0)
+        finally:
+            P._http = orig_http
+            P.SERVICE_PATHS["AVTransport"] = orig
+        self.assertFalse(ok)
+        self.assertEqual(err, "UNREACHABLE")
+        self.assertIsNone(status)
+
+
+
+class TestChaosRecovery(unittest.TestCase):
+    """Found by driving the blocks against misbehaving speakers and
+    registries: each must recover by itself, without a restart."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.modules.setdefault("requests", _make_requests_stub())
+        cls.admin = load_module(ADMIN_PY, "sonos_admin_22001_chaos")
+        cls.player = load_module(PLAYER_PY, "sonos_player_22000_chaos")
+        cls.sound = load_module(SOUND_PY, "sonos_sound_22002_chaos")
+
+    def setUp(self):
+        with self.admin._registry_lock:
+            self.admin._players.clear()
+        self.addCleanup(self._clear_registry)
+
+    def _clear_registry(self):
+        with self.admin._registry_lock:
+            self.admin._players.clear()
+
+    def _register(self, name, ip, uuid=""):
+        with self.admin._registry_lock:
+            self.admin._players[name] = {
+                "id": name, "name": name, "ip": ip, "mac": "", "uuid": uuid,
+                "model": "", "source": "manual",
+            }
+
+    def _player(self):
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        return fw, lm
+
+    # ----- Command queue ----------------------------------------------
+
+    def test_command_that_waited_too_long_is_dropped(self):
+        """A speaker that hung for a minute must not get twenty stale
+        presses carried out one after the other once it answers."""
+        drops = []
+        r = self.player._SerialRunner(lambda fn: fn(), "chaos-runner",
+                                      on_drop=lambda: drops.append(1))
+        r.MAX_WAIT_S = 0.2
+        gate = threading.Event()
+        done = []
+        r.submit(lambda: gate.wait(5))
+        time.sleep(0.05)
+        r.submit(lambda: done.append("pause"))
+        r.submit(lambda: done.append("vol"), key="volume")
+        time.sleep(0.35)
+        gate.set()
+        end = time.monotonic() + 3
+        while r.pending() and time.monotonic() < end:
+            time.sleep(0.01)
+        time.sleep(0.05)
+        self.assertEqual(done, [])
+        self.assertEqual(r.dropped, 2)
+        self.assertEqual(len(drops), 2)
+        # A fresh command runs normally afterwards.
+        r.submit(lambda: done.append("play"))
+        end = time.monotonic() + 3
+        while not done and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertEqual(done, ["play"])
+
+    # ----- Host no longer in the registry -----------------------------
+
+    def test_player_host_removed_from_admin_goes_offline(self):
+        """Speaker removed / renamed in the Admin: the block kept
+        polling its last IP and showed whatever stands there now."""
+        fw, lm = self._player()
+        self._register("studio", "10.0.0.99")
+        lm._host_spec = "studio"
+        lm._host = "10.0.0.99"
+        lm._callback_auto = False
+        gated = []
+        lm._gate_host = lambda h: gated.append(h) or True
+        lm._fetch_zone_name = lambda: ""
+        lm._soap = lambda *a, **k: (False, "", "UNREACHABLE")
+        lm._tick_work()
+        self.assertEqual(lm._host, "10.0.0.99")
+        self._clear_registry()
+        # One miss is tolerated (a registry being reloaded) ...
+        lm._tick_work()
+        self.assertEqual(lm._host, "10.0.0.99")
+        # ... two in a row mean it is gone.
+        lm._tick_work()
+        self.assertEqual(lm._host, "")
+        self.assertEqual(fw.outputs["LastError"], b"NO_HOST_CONFIGURED")
+        self.assertEqual(fw.outputs["Online"], 0)
+        self.assertEqual(len(gated), 2)
+        # Back in the registry: it resumes.
+        self._register("studio", "10.0.0.98")
+        lm._tick_work()
+        self.assertEqual(lm._host, "10.0.0.98")
+        self.assertEqual(lm._unresolved_ticks, 0)
+
+    def test_player_ip_host_is_never_cleared(self):
+        fw, lm = self._player()
+        lm._host_spec = "10.0.0.7"
+        lm._host = "10.0.0.7"
+        lm._callback_auto = False
+        lm._gate_host = lambda h: True
+        lm._fetch_zone_name = lambda: ""
+        lm._soap = lambda *a, **k: (False, "", "UNREACHABLE")
+        for _ in range(3):
+            lm._tick_work()
+        self.assertEqual(lm._host, "10.0.0.7")
+
+    def test_sound_host_removed_from_admin_goes_offline(self):
+        fw = StubFramework()
+        lm = self.sound.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        self._register("tv", "10.0.0.77")
+        lm._host_spec = "tv"
+        lm._host = "10.0.0.77"
+        lm._online = True
+        posted = []
+        lm._soap = lambda *a, **k: posted.append(a) or (False, "", "UNREACHABLE")
+        lm._tick_work()
+        self._clear_registry()
+        lm._tick_work()
+        self.assertEqual(lm._host, "10.0.0.77")
+        lm._tick_work()
+        self.assertEqual(lm._host, "")
+        self.assertEqual(fw.outputs["LastError"], b"NO_HOST_CONFIGURED")
+        self.assertEqual(fw.outputs["Online"], 0)
+        self.assertEqual(len(posted), 2)
+
+    # ----- Identity re-check ------------------------------------------
+
+    def test_player_rechecks_a_verified_address_after_a_while(self):
+        """Two speakers swapping DHCP leases between two polls never
+        look unreachable: the address must be checked again now and
+        then, not only after an outage."""
+        fw, lm = self._player()
+        lm._host_spec = "RINCON_AAAA"
+        lm._host = "10.0.0.50"
+        udn = ["RINCON_AAAA"]
+        fetched = []
+
+        def fetch(*a):
+            fetched.append(1)
+            return "<root><UDN>uuid:{}</UDN></root>".format(udn[0])
+        lm._fetch_device_xml = fetch
+        self.assertTrue(lm._gate_host("10.0.0.50"))
+        self.assertTrue(lm._gate_host("10.0.0.50"))
+        self.assertEqual(len(fetched), 1)
+        udn[0] = "RINCON_BBBB"
+        lm._verified_at -= lm.REVERIFY_S + 1
+        self.assertFalse(lm._gate_host("10.0.0.50"))
+        self.assertEqual(len(fetched), 2)
+
+    def test_sound_rechecks_a_verified_address_after_a_while(self):
+        fw = StubFramework()
+        lm = self.sound.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._host_spec = "RINCON_AAAA"
+        lm._host = "10.0.0.51"
+        udn = ["RINCON_AAAA"]
+        fetched = []
+        lm._fetch_udn = lambda h: fetched.append(h) or udn[0]
+        posts = []
+        lm._post = lambda *a: posts.append(a[2]) or (True, "", "")
+        self.assertTrue(lm._soap("RenderingControl", "GetBass", "")[0])
+        self.assertTrue(lm._soap("RenderingControl", "GetBass", "")[0])
+        self.assertEqual(len(fetched), 1)
+        udn[0] = "RINCON_BBBB"
+        lm._verified_at -= lm.REVERIFY_S + 1
+        ok, _b, err = lm._soap("RenderingControl", "SetBass", "")
+        self.assertFalse(ok)
+        self.assertEqual(err, "HOST_IDENTITY_MISMATCH")
+        self.assertEqual(posts, ["GetBass", "GetBass"])
+        self.assertEqual(lm._host, "")
+
+    # ----- Event subscriptions ----------------------------------------
+
+    def _gena_player(self, answers):
+        fw, lm = self._player()
+        lm._host_spec = "RINCON_AAAA"
+        lm._host = "10.0.0.60"
+        lm._callback_base = "http://10.0.0.2:8081"
+        lm._sub_callback_base = lm._callback_base
+        calls = []
+
+        def upnp(method, path, headers):
+            calls.append((method, path, dict(headers)))
+            return answers(method, headers)
+        lm._upnp = upnp
+        return fw, lm, calls
+
+    def test_resubscribe_cancels_the_old_subscriptions(self):
+        """Each Resubscribe press left one more pair of subscriptions
+        on the speaker, sending events into the void until expiry."""
+        n = [0]
+
+        def answers(method, headers):
+            if method == "UNSUBSCRIBE":
+                return 200, {}
+            n[0] += 1
+            return 200, {"sid": "uuid:new-{}".format(n[0]), "timeout": "Second-1800"}
+        fw, lm, calls = self._gena_player(answers)
+        self._register("studio", "10.0.0.60", uuid="RINCON_AAAA")
+        lm._sid_av, lm._sid_rc = "uuid:old-av", "uuid:old-rc"
+        lm._sub_av_exp = lm._sub_rc_exp = time.monotonic() + 1000
+        detached = []
+        lm._run_detached = detached.append
+        lm.on_calc(make_player_inputs(host="RINCON_AAAA",
+                                      Resubscribe=StubSlot(1, changed=True)))
+        self.assertEqual(len(detached), 1)
+        detached[0]()
+        unsub = [c[2]["SID"] for c in calls if c[0] == "UNSUBSCRIBE"]
+        self.assertEqual(sorted(unsub), ["uuid:old-av", "uuid:old-rc"])
+        self.assertEqual({lm._sid_av, lm._sid_rc}, {"uuid:new-1", "uuid:new-2"})
+        fresh = [c for c in calls if c[0] == "SUBSCRIBE"]
+        self.assertTrue(all("CALLBACK" in c[2] for c in fresh))
+
+    def test_renewal_server_error_keeps_the_subscription(self):
+        """A busy speaker (5xx) does not say the SID is unknown: a
+        fresh SUBSCRIBE there left one more live subscription per
+        failed renewal."""
+        status = [503]
+
+        def answers(method, headers):
+            if "SID" in headers:
+                return status[0], {}
+            return 200, {"sid": "uuid:fresh", "timeout": "Second-1800"}
+        fw, lm, calls = self._gena_player(answers)
+        lm._sid_av = "uuid:keep"
+        lm._sub_av_exp = time.monotonic() + 30      # renewal due, not expired
+        lm._subscribe_or_renew("av", "AVTransport", "http://cb/av")
+        self.assertEqual(lm._sid_av, "uuid:keep")
+        self.assertEqual([c[0] for c in calls], ["SUBSCRIBE"])
+        self.assertIn("SID", calls[0][2])
+        # Still failing once it has expired: give up on it.
+        lm._sub_av_exp = time.monotonic() - 1
+        lm._subscribe_or_renew("av", "AVTransport", "http://cb/av")
+        self.assertEqual(lm._sid_av, "uuid:fresh")
+        # 412 (SID unknown, speaker rebooted): fresh one at once.
+        status[0] = 412
+        lm._sid_av = "uuid:gone"
+        lm._sub_av_exp = time.monotonic() + 30
+        lm._subscribe_or_renew("av", "AVTransport", "http://cb/av")
+        self.assertEqual(lm._sid_av, "uuid:fresh")
+
+    def test_poll_change_without_event_forces_a_renewal(self):
+        """A speaker that rebooted between two polls forgot our
+        subscriptions, while they looked valid here for up to half an
+        hour: the room ran on polls only."""
+        fw, lm = self._player()
+        lm._sid_av, lm._sid_rc = "uuid:av", "uuid:rc"
+        far = time.monotonic() + 1000
+        lm._sub_av_exp = lm._sub_rc_exp = far
+        t0 = time.monotonic()
+        lm._check_events_alive("PLAYING", 20, False, t0)
+        # Events reported the changes: nothing to do.
+        lm._notify_av_at = lm._notify_rc_at = t0 + 1
+        lm._check_events_alive("STOPPED", 25, False, t0 + 2)
+        self.assertEqual((lm._sub_av_exp, lm._sub_rc_exp), (far, far))
+        # Unchanged state, no events: nothing to do either.
+        lm._check_events_alive("STOPPED", 25, False, t0 + 4)
+        self.assertEqual((lm._sub_av_exp, lm._sub_rc_exp), (far, far))
+        # Volume changed without an rc event: only rc is renewed.
+        lm._check_events_alive("STOPPED", 30, False, t0 + 6)
+        self.assertEqual(lm._sub_av_exp, far)
+        self.assertEqual(lm._sub_rc_exp, 0.0)
+        # State changed without an av event: av renewed too.
+        lm._check_events_alive("PLAYING", 30, False, t0 + 8)
+        self.assertEqual(lm._sub_av_exp, 0.0)
+
+    def test_event_from_our_subscription_marks_it_alive(self):
+        fw, lm = self._player()
+        lm._sid_av = "uuid:av"
+        lm._host = "10.0.0.60"
+        lm._dispatch_notify("av", "<e:propertyset/>", sid="uuid:other")
+        self.assertEqual(lm._notify_av_at, 0.0)
+        lm._dispatch_notify("av", "<e:propertyset/>", sid="uuid:av")
+        self.assertGreater(lm._notify_av_at, 0.0)
+
+    # ----- PlaySound spam ---------------------------------------------
+
+    def test_play_sound_requests_share_one_worker_latest_wins(self):
+        """60 doorbell presses started 60 threads that each sent their
+        clip; now one worker plays the newest request."""
+        fw, lm = self._player()
+        started = []
+        lm._run_detached = started.append
+        played = []
+        lm._action_play_sound = played.append
+        for i in range(1, 61):
+            lm._request_sound(i)
+        self.assertEqual(len(started), 1)
+        started[0]()
+        self.assertEqual(played, [60])
+        self.assertFalse(lm._sound_worker_busy)
+        # Idle again: the next press starts a worker.
+        lm._request_sound(3)
+        self.assertEqual(len(started), 2)
+
+    def test_superseded_clip_sends_nothing_and_snapshot_is_restored(self):
+        fw, lm = self._player()
+        lm._host = "10.0.0.61"
+        sent = []
+
+        def soap(svc, action, env):
+            sent.append(action)
+            if action == "LoadAudioClip":
+                return False, "", "UPnPError 401"
+            return True, "", ""
+        lm._soap = soap
+        lm._snapshot_transport = lambda: {"currentUri": "x-rincon-mp3radio://r"}
+        orig = self.player._admin_sound_record
+        self.player._admin_sound_record = lambda *a, **k: {
+            "url": "http://10.0.0.2/bell.mp3", "name": "bell"}
+        self.addCleanup(setattr, self.player, "_admin_sound_record", orig)
+        # A newer press is already waiting while this clip starts.
+        lm._sound_request = 7
+        lm._action_play_sound(1)
+        self.assertEqual(sent, ["LoadAudioClip"])
+        self.assertIsNotNone(lm._sound_snapshot)
+        # The newer request then plays nothing (unknown sound): the
+        # worker puts the radio back.
+        restored = []
+        lm._restore_transport = lambda snap, abort=None: restored.append(snap)
+        lm._sound_request = None
+        lm._sound_worker_busy = True
+        lm._sound_worker()
+        self.assertEqual(restored, [{"currentUri": "x-rincon-mp3radio://r"}])
+        self.assertIsNone(lm._sound_snapshot)
+        self.assertFalse(lm._sound_worker_busy)
+
+    # ----- NaN / infinity telegrams -----------------------------------
+
+    def test_player_ignores_nan_and_infinity(self):
+        fw, lm = self._player()
+        lm._host = "10.0.0.1"
+        lm._last_volume = 30
+        queued = []
+        lm._run_control_threaded = lambda fn, key=None: queued.append(key)
+        merged = []
+        lm._run_merged = lambda key, amount, make_fn: merged.append(amount)
+        nan, inf = float("nan"), float("inf")
+        lm.on_calc(make_player_inputs(SetVolume=StubSlot(nan, changed=True)))
+        lm.on_calc(make_player_inputs(SetVolume=StubSlot(inf, changed=True)))
+        self.assertEqual(queued, [])
+        # A NaN VolStep must not break every later telegram.
+        lm.on_calc(make_player_inputs(VolStep=StubSlot(nan, changed=True)))
+        lm.on_calc(make_player_inputs(VolStep=StubSlot(nan),
+                                      VolUp=StubSlot(1, changed=True)))
+        lm.on_calc(make_player_inputs(VolStep=StubSlot(-inf),
+                                      VolDown=StubSlot(1, changed=True)))
+        self.assertEqual(merged, [2, -2])
+        for name in ("StartRadio", "GroupPreset", "PlaySound"):
+            lm.on_calc(make_player_inputs(**{name: StubSlot(nan, changed=True)}))
+            lm.on_calc(make_player_inputs(**{name: StubSlot(inf, changed=True)}))
+        lm.on_calc(make_player_inputs(SetVolume=StubSlot(40, changed=True)))
+        self.assertEqual(queued, ["volume"])
+
+    def test_sound_ignores_nan_and_infinity(self):
+        fw = StubFramework()
+        lm = self.sound.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._host = "10.0.0.5"
+        queued = []
+        lm._run_serial = lambda key, fn: queued.append(key)
+        nan, inf = float("nan"), float("inf")
+        for name in ("SetBass", "SetTreble", "SetGroupVolume",
+                     "SetSurroundLevel", "SetSubGain"):
+            lm.on_calc(make_sound_inputs(host="10.0.0.5",
+                                         **{name: StubSlot(nan, changed=True)}))
+            lm.on_calc(make_sound_inputs(host="10.0.0.5",
+                                         **{name: StubSlot(-inf, changed=True)}))
+        self.assertEqual(queued, [])
+        # Sleep timer: infinity is no timer, not an exception.
+        lm.on_calc(make_sound_inputs(host="10.0.0.5",
+                                     SetSleepTimer=StubSlot(inf, changed=True)))
+        self.assertEqual(queued, ["SetSleepTimer"])
+        self.assertEqual(self.sound.minutes_to_duration(inf), "")
+        lm.on_calc(make_sound_inputs(host="10.0.0.5",
+                                     SetBass=StubSlot(3, changed=True)))
+        self.assertEqual(queued, ["SetSleepTimer", "SetBass"])
+
+    def test_admin_number_inputs_survive_nan_and_infinity(self):
+        f = self.admin._int_input
+        self.assertEqual(f(float("nan"), 300), 300)
+        self.assertEqual(f(float("inf"), 300), 300)
+        self.assertEqual(f(None, 4), 4)
+        self.assertEqual(f(0, 4), 4)
+        self.assertEqual(f("x", 4), 4)
+        self.assertEqual(f(600.7, 300), 600)
 
 
 if __name__ == "__main__":

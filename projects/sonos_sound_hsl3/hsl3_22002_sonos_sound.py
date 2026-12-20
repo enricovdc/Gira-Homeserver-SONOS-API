@@ -14,13 +14,16 @@ avoids a second NOTIFY listener on top of the one LBS 22000 already
 runs.
 """
 
+import http.client
+import math
 import random
 import re
+import socket
 import sys
 import threading
 import time
-
-import requests
+import urllib.parse
+import zlib
 
 
 # ---------------------------------------------------------------------------
@@ -264,9 +267,201 @@ def _xml_text(resp):
     return resp.text
 
 
+# ---------------------------------------------------------------------------
+# HTTP to the speakers: a total deadline per call
+# ---------------------------------------------------------------------------
+# requests' timeout applies to each read only: a device that sent its
+# answer - or just its headers - a byte a second held the call, and the
+# poll, the command queue or the scan behind it, for as long as it liked.
+# Calls to the speakers therefore use http.client, and one watchdog
+# thread cuts the connection of a call that runs past its deadline.
+
+HTTP_MAX_BYTES = 2 * 1024 * 1024   # a SOAP answer is a few KB to ~100 KB
+
+
+class _HttpAnswer(object):
+    """The parts of a requests.Response the callers use."""
+    __slots__ = ("status_code", "headers", "content")
+
+    def __init__(self, status_code, headers, content):
+        self.status_code = status_code
+        self.headers = headers          # case-insensitive .get()
+        self.content = content
+
+    @property
+    def text(self):
+        # A Sonos sends UTF-8, often without a charset in Content-Type.
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        m = re.search(r'charset\s*=\s*"?([a-z0-9._-]+)', ctype)
+        try:
+            return self.content.decode(m.group(1) if m else "utf-8", "replace")
+        except LookupError:
+            return self.content.decode("utf-8", "replace")
+
+
+class _HttpWatchdog(object):
+    """Cuts the connection of every call past its deadline. One thread
+    for all calls of this module copy; it ends after a minute without
+    calls and is started again by the next one."""
+    IDLE_EXIT_S = 60.0
+
+    def __init__(self):
+        self._cv = threading.Condition()
+        self._calls = {}        # token -> (deadline, socket)
+        self._cut = set()
+        self._seq = 0
+        self._thread = None
+        self.cut_count = 0
+
+    def watch(self, sock, deadline):
+        # The socket, not the HTTPConnection: http.client drops
+        # conn.sock once the answer has no length (read until close).
+        with self._cv:
+            self._seq += 1
+            token = self._seq
+            self._calls[token] = (deadline, sock)
+            if self._thread is None:
+                self._thread = threading.Thread(
+                    target=self._loop, name="sonos-http-deadline", daemon=True)
+                self._thread.start()
+            self._cv.notify()
+            return token
+
+    def done(self, token):
+        """Forget the call; True when it was cut."""
+        with self._cv:
+            self._calls.pop(token, None)
+            self._cv.notify()       # may be idle now
+            if token in self._cut:
+                self._cut.discard(token)
+                return True
+            return False
+
+    def _loop(self):
+        while True:
+            expired = []
+            with self._cv:
+                now = time.monotonic()
+                for token, (deadline, sock) in list(self._calls.items()):
+                    if deadline <= now:
+                        del self._calls[token]
+                        self._cut.add(token)
+                        expired.append(sock)
+                if not expired:
+                    if self._calls:
+                        wait = min(d for d, _s in self._calls.values()) - now
+                        self._cv.wait(max(0.01, wait))
+                        continue
+                    self._cv.wait(self.IDLE_EXIT_S)
+                    if not self._calls:
+                        self._thread = None
+                        return
+                    continue
+            for sock in expired:
+                self.cut_count += 1
+                try:
+                    # Wakes the reading thread: its recv returns. A
+                    # socket already closed raises (its fd is -1).
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+
+_http_watchdog = _HttpWatchdog()
+
+
+def _http(method, url, body=None, headers=None, timeout=5.0, deadline_s=None,
+          max_bytes=HTTP_MAX_BYTES):
+    """One HTTP call to a device on the LAN. Returns an _HttpAnswer, or
+    None when it failed, took longer than ``deadline_s`` in total
+    (connect, headers and body; default 2 x timeout + 1 s) or was
+    larger than ``max_bytes``. ``timeout``: seconds, or a (connect,
+    read) pair as in requests."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host, port = parts.hostname, parts.port or 80
+    except ValueError:
+        return None
+    if parts.scheme != "http" or not host:
+        return None
+    path = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+    if isinstance(timeout, (tuple, list)):
+        connect_t, read_t = float(timeout[0]), float(timeout[1])
+    else:
+        connect_t = read_t = float(timeout)
+    if deadline_s is None:
+        deadline_s = connect_t + 2.0 * read_t + 1.0
+    deadline = time.monotonic() + deadline_s
+    conn = http.client.HTTPConnection(host, port, timeout=connect_t)
+    try:
+        conn.connect()          # bounded by its own (single) timeout
+    except (OSError, http.client.HTTPException, ValueError):
+        conn.close()
+        return None
+    conn.sock.settimeout(read_t)
+    token = _http_watchdog.watch(conn.sock, deadline)
+    answer = None
+    try:
+        sent = {"Connection": "close"}
+        sent.update(headers or {})
+        conn.request(method, path, body=body, headers=sent)
+        resp = conn.getresponse()
+        chunks, total = [], 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+        content = _inflate_capped(b"".join(chunks),
+                                  (resp.msg.get("Content-Encoding") or "").strip().lower(),
+                                  max_bytes)
+        if content is not None:
+            answer = _HttpAnswer(resp.status, resp.msg, content)
+    except (OSError, http.client.HTTPException, ValueError, AttributeError):
+        return None
+    finally:
+        cut = _http_watchdog.done(token)
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return None if cut else answer
+
+
+def _inflate_capped(raw, encoding, limit):
+    """``raw`` as sent (Content-Encoding ``encoding``) decoded, or None
+    when it is not readable or inflates past ``limit`` bytes."""
+    if encoding in ("", "identity"):
+        return raw
+    if encoding not in ("gzip", "x-gzip", "deflate"):
+        return None
+    # 47 = auto-detect a gzip or zlib header; -15 = raw deflate.
+    for wbits in ((47,) if encoding != "deflate" else (47, -15)):
+        try:
+            out = zlib.decompressobj(wbits).decompress(raw, limit + 1)
+        except zlib.error:
+            continue
+        return out if len(out) <= limit else None
+    return None
+
+
 def extract_soap_fault_code(body):
     m = re.search(r"<errorCode>(\d+)</errorCode>", body)
     return m.group(1) if m else None
+
+
+def _number(value):
+    """An input value as a float, or None for NaN, infinity or a
+    non-number. A DPT 14 telegram can carry NaN or infinity, and int()
+    of them raised in on_calc - for VolStep on every later telegram."""
+    try:
+        f = float(value if value is not None else 0)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
 
 
 def minutes_to_duration(minutes):
@@ -274,7 +469,7 @@ def minutes_to_duration(minutes):
     string cancels the sleep timer per the AVTransport contract."""
     try:
         m = int(minutes)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return ""
     if m <= 0:
         return ""
@@ -577,6 +772,9 @@ class LogicModule:
         self._poll_no = 0
         # IP whose UDN was last confirmed to be this block's speaker.
         self._last_verified_host = ""
+        self._verified_at = 0.0
+        # Ticks in a row the Admin had no address for the Host spec.
+        self._unresolved_ticks = 0
         # Input name -> value requested but not yet confirmed. Echo
         # suppression compares against this first: Bass 0 -> 5 -> 0
         # while the 5 is still queued must send the 0 as well.
@@ -631,11 +829,17 @@ class LogicModule:
                     self._ctx(self._command_done, (key, v))
             self._run_serial(key, run)
 
-        if inputs["SetBass"].changed:
+        def changed_num(key):
+            # NaN / infinity (a DPT 14 telegram can carry them) is no
+            # value: clamp() made it 0, so a bad telegram on
+            # SetGroupVolume silenced the room.
+            return inputs[key].changed and _number(inputs[key].value) is not None
+
+        if changed_num("SetBass"):
             val = clamp(inputs["SetBass"].value, -10, 10)
             if want("SetBass", val, self._last_bass):
                 send("SetBass", val, self._action_set_bass)
-        if inputs["SetTreble"].changed:
+        if changed_num("SetTreble"):
             val = clamp(inputs["SetTreble"].value, -10, 10)
             if want("SetTreble", val, self._last_treble):
                 send("SetTreble", val, self._action_set_treble)
@@ -661,7 +865,7 @@ class LogicModule:
             # Sleep timer doesn't have a directly-matching status
             # output (SleepTimerRemaining is seconds, input is
             # minutes), so we always dispatch — no loop risk.
-            mins = int(inputs["SetSleepTimer"].value or 0)
+            mins = int(_number(inputs["SetSleepTimer"].value) or 0)
             self._run_serial("SetSleepTimer", lambda m=mins: self._action_set_sleep_timer(m))
         # TV input — rising edge only. Engaging the soundbar's
         # physical TV input is a "now" action; reverting to music is
@@ -672,7 +876,7 @@ class LogicModule:
             on = 1 if inputs["SetLED"].value else 0
             if want("SetLED", on, self._last_led):
                 send("SetLED", on, self._action_set_led)
-        if inputs["SetGroupVolume"].changed:
+        if changed_num("SetGroupVolume"):
             v = clamp(inputs["SetGroupVolume"].value, 0, 100)
             if want("SetGroupVolume", v, self._last_group_volume):
                 send("SetGroupVolume", v, self._action_set_group_volume)
@@ -681,7 +885,7 @@ class LogicModule:
             if want("SetSurroundEnable", on, self._last_surround_enable):
                 send("SetSurroundEnable", on, lambda v:
                      self._action_set_eq("SurroundEnable", v, "SURROUND_UNSUPPORTED"))
-        if inputs["SetSurroundLevel"].changed:
+        if changed_num("SetSurroundLevel"):
             v = clamp(inputs["SetSurroundLevel"].value, -15, 15)
             if want("SetSurroundLevel", v, self._last_surround_level):
                 send("SetSurroundLevel", v, lambda x:
@@ -691,7 +895,7 @@ class LogicModule:
             if want("SetSubEnable", on, self._last_sub_enable):
                 send("SetSubEnable", on, lambda v:
                      self._action_set_eq("SubEnable", v, "SUB_UNSUPPORTED"))
-        if inputs["SetSubGain"].changed:
+        if changed_num("SetSubGain"):
             v = clamp(inputs["SetSubGain"].value, -15, 15)
             if want("SetSubGain", v, self._last_sub_gain):
                 send("SetSubGain", v, lambda x:
@@ -761,6 +965,7 @@ class LogicModule:
         self._repoll = True
         self._uuid = ""
         self._last_verified_host = ""
+        self._unresolved_ticks = 0
         self._group_master = ""
         self._no_battery = None
         self._eq_unsupported = {}
@@ -848,6 +1053,11 @@ class LogicModule:
                 pass
             self._ctx(self._write_error, ("EXCEPTION: {}".format(exc),))
 
+    # A verified address is checked again after this long: another
+    # speaker can take it over without the old one ever going offline
+    # (two speakers swapping DHCP leases between two polls).
+    REVERIFY_S = 600.0
+
     def _verify_host_identity(self, host):
         """Same contract as LBS 22000: True = confirmed or nothing to
         compare, None = could not check, False = positive mismatch (the
@@ -869,13 +1079,9 @@ class LogicModule:
 
     def _fetch_udn(self, host):
         """RINCON_... from the speaker's device description, or ""."""
-        try:
-            xml = requests.get(
-                "http://{}:1400/xml/device_description.xml".format(host),
-                timeout=self._http_timeout_s,
-            ).text
-        except Exception:
-            return ""
+        resp = _http("GET", "http://{}:1400/xml/device_description.xml".format(host),
+                     timeout=self._http_timeout_s, max_bytes=256 * 1024)
+        xml = resp.text if resp is not None and resp.status_code == 200 else ""
         m = re.search(r"<UDN>uuid:([A-Za-z0-9_-]+)</UDN>", xml or "")
         return m.group(1) if m else ""
 
@@ -888,15 +1094,19 @@ class LogicModule:
             # _coordinator_host.
             return self._post(host, service, action, envelope)
         host = self._host
-        if host and host != self._last_verified_host:
+        now = time.monotonic()
+        if host and (host != self._last_verified_host
+                     or now - self._verified_at >= self.REVERIFY_S):
             verdict = self._verify_host_identity(host)
             if verdict is False:
                 # Never send bass/night mode/TV input to the wrong room.
                 if self._host == host:
                     self._host = ""
+                self._last_verified_host = ""
                 return False, "", "HOST_IDENTITY_MISMATCH"
             if verdict is True:
                 self._last_verified_host = host
+                self._verified_at = now
         return self._post(host, service, action, envelope)
 
     def _post(self, host, service, action, envelope):
@@ -905,10 +1115,9 @@ class LogicModule:
             "Content-Type": 'text/xml; charset="utf-8"',
             "SOAPACTION": '"{}#{}"'.format(SERVICE_TYPES[service], action),
         }
-        try:
-            resp = requests.post(url, data=envelope.encode("utf-8"),
-                                 headers=headers, timeout=self._http_timeout_s)
-        except requests.exceptions.RequestException:
+        resp = _http("POST", url, envelope.encode("utf-8"), headers,
+                     timeout=self._http_timeout_s)
+        if resp is None:
             return False, "", "UNREACHABLE"
         body = _xml_text(resp)
         if 200 <= resp.status_code < 300:
@@ -1149,6 +1358,19 @@ class LogicModule:
                 if resolved != self._host:
                     self._last_verified_host = ""
                 self._host = resolved
+                self._unresolved_ticks = 0
+            elif (not resolved and self._host and not self._stale()
+                    and _admin_modules(self._host_spec)):
+                # The Admin no longer knows this name / UUID / MAC (the
+                # speaker was removed or renamed, or another one took
+                # its address): polling the old address would show
+                # whatever stands there now. Twice in a row, so a
+                # registry being reloaded does not make it flicker.
+                self._unresolved_ticks += 1
+                if self._unresolved_ticks >= 2:
+                    self._host = ""
+                    self._last_verified_host = ""
+                    self._ctx(self._write_error, ("NO_HOST_CONFIGURED",))
         if not self._host:
             # Renamed / removed in Admin, or Admin gone: show offline
             # instead of freezing every output at its last value.
@@ -1389,12 +1611,9 @@ class LogicModule:
         if self._no_battery is not None \
                 and self._poll_no - self._no_battery < self.EQ_RETRY_POLLS:
             return None, None
-        try:
-            resp = requests.get(
-                "http://{}:1400/status/batterystatus".format(self._host),
-                timeout=self._http_timeout_s,
-            )
-        except requests.exceptions.RequestException:
+        resp = _http("GET", "http://{}:1400/status/batterystatus".format(self._host),
+                     timeout=self._http_timeout_s, max_bytes=256 * 1024)
+        if resp is None:
             return None, None
         if self._stale():
             return None, None

@@ -48,7 +48,8 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
   rotation cannot cause one speaker's data to overwrite another's),
   the `resolve_host` lookup prefers UUID over name, and every Player
   block re-verifies its speaker's `<UDN>` against the expected UUID
-  whenever the resolved IP changes under it — a mismatch writes
+  whenever the resolved IP changes under it, and every 10 minutes
+  besides (two speakers can swap leases unnoticed) — a mismatch writes
   `HOST_IDENTITY_MISMATCH` to `Last error` and takes the player
   offline rather than silently controlling the wrong room.
 - **Designed for months/years of uptime without a restart.** Both the
@@ -68,7 +69,12 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
   presets pointing at a vanished player; uploaded sounds are kept in a
   separate store so a large clip can never block that write. Debug
   fields `Notify rebinds` and `Notify last crash` surface the
-  watchdog's health at a glance.
+  watchdog's health at a glance. Every call to a speaker has a limit on
+  its *total* time and on the size of the answer, so a hung or
+  trickling device can't hold a block; commands that waited longer
+  than 30 s behind such a speaker are dropped instead of replayed; and
+  subscriptions a restarted speaker forgot are renewed by themselves
+  (see section 18 of `docs/DESIGN-DECISIONS.md`).
 - **Group presets.** Predefine master + members in the Admin UI;
   trigger `GroupPreset` on any Player block to form the group.
   Every speaker is verified by its `<UDN>` before it joins; failures
@@ -138,14 +144,14 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
   project-wide *Player Defaults* plus optional per-player *Advanced
   overrides* on each player card. One place to tune, no input wires
   to maintain.
-- **348 unit tests** with a stubbed `Hsl3Framework`, runnable in CI.
+- **367 unit tests** with a stubbed `Hsl3Framework`, runnable in CI.
 
 ## Repository layout
 
 ```
 .
 ├── README.md                    this file
-├── requirements.txt             runtime deps (just `requests`, bundled by Gira)
+├── requirements.txt             runtime deps (just `requests`, bundled by Gira; Admin cloud sign-in only)
 ├── docs/                        design / wire-format / commissioning reference
 ├── help/                        EN + DE help pages and SDK style.css
 │   ├── en/log22000.html         English help, F1 in Experte
@@ -162,7 +168,7 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
 ├── scripts/
 │   └── build_hslz.py            packager → dist/*.hslz
 ├── tests/
-│   └── test_logic_modules.py    348 unit tests with a stubbed framework
+│   └── test_logic_modules.py    367 unit tests with a stubbed framework
 └── dist/
     ├── 22000_sonos_player.hslz  deployable archive (committed)
     ├── 22001_sonos_admin.hslz
@@ -214,7 +220,7 @@ on a machine that has the SDK.
 python3 tests/test_logic_modules.py
 ```
 
-348 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
+367 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
 URI normalisation, play-mode composition, transport-actions parsing,
 iso-8859-15 encoding), the
 `LogicModule` IO contract (string outputs are bytes, numeric outputs
@@ -222,7 +228,9 @@ are float/int), Admin registry CRUD + persistence round-trip, group
 preset dispatch, container playback (queue-and-play), and the
 Admin-default fallback for Player tunables, and hostile input from the
 network (crafted speaker answers, oversized or trickled requests,
-login guessing). No HomeServer needed —
+login guessing), and recovery from misbehaving speakers (hung or
+trickling answers, lost subscriptions, removed or swapped addresses,
+NaN telegrams). No HomeServer needed —
 the `StubFramework` mirrors the real `Hsl3Framework` surface.
 
 ## Documentation

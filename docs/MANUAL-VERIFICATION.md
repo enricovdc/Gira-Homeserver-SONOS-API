@@ -2,7 +2,7 @@
 
 Run through this list against real Sonos hardware when commissioning
 the HSL3 modules, after a Sonos firmware update, or after network
-changes. The 348 unit tests under `tests/test_logic_modules.py` cover
+changes. The 367 unit tests under `tests/test_logic_modules.py` cover
 the pure logic against a stubbed framework; this checklist is for
 hardware-in-the-loop validation.
 
@@ -415,9 +415,11 @@ LBS 22002 onto the canvas.
       blocks pick it up on their next Tick, without an input telegram.
       The same applies when the Admin block starts after the Player /
       Sound blocks.
-- [ ] Rename a player in the Admin so a Player/Sound block's `Host`
-      no longer resolves: `Online` drops to 0 on the next Tick (it used
-      to stay at its last value).
+- [ ] Rename or remove a player in the Admin so a Player/Sound block's
+      `Host` no longer resolves: within two Ticks `Online` drops to 0
+      and `LastError` reads `NO_HOST_CONFIGURED` (it used to keep
+      polling the last IP and show whatever stands there now). Rename
+      it back: the block resumes on the next Tick.
 - [ ] Admin start with port 8080 still taken: the UI binds 8090,
       8091, 8092 or else a free OS port (`ListenPort` shows which),
       the debug page shows `PORT MISMATCH`, and the registry is still
@@ -431,7 +433,19 @@ LBS 22002 onto the canvas.
 - [ ] Unplug a speaker and keep pressing its buttons: the debug page
       shows `Commands dropped` rising once more than 20 commands are
       waiting, and `Ticks skipped` if a poll is still hanging when the
-      next one is due — the block never stacks up threads.
+      next one is due — the block never stacks up threads. Plug it back
+      in: presses older than 30 s are not carried out afterwards.
+- [ ] Press `Resubscribe` five times, then change the volume in the
+      Sonos app a few times: on the Player's debug page
+      `Notifies ignored (old SID)` stays where it was (the old
+      subscriptions were cancelled on the speaker; each press used to
+      leave one more pair sending events until it expired).
+- [ ] Restart a speaker (power cycle, ~1 min) while its Player block
+      keeps running, then change its volume in the Sonos app: within
+      about one PollInterval `Notifies received` counts again (the poll
+      saw a change no event reported and renewed the subscription).
+- [ ] Press `PlaySound` 20 times quickly: one clip plays (the newest
+      request), and on an S1 speaker the radio comes back afterwards.
 
 ## Firmware compatibility
 

@@ -11,7 +11,9 @@ for players that reject our SetAVTransportURI payload.
 Inputs / outputs / store / timer keys must match config.json.
 """
 
+import http.client
 import json
+import math
 import random
 import re
 import socket
@@ -20,9 +22,9 @@ import types
 import threading
 import time
 import urllib.parse
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import requests
 
 
 # ---------------------------------------------------------------------------
@@ -694,6 +696,17 @@ def _num_entity_char(m):
         return m.group(0)
 
 
+def _number(value):
+    """An input value as a float, or None for NaN, infinity or a
+    non-number. A DPT 14 telegram can carry NaN or infinity, and int()
+    of them raised in on_calc - for VolStep on every later telegram."""
+    try:
+        f = float(value if value is not None else 0)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def _xml_text(resp):
     """Body of an XML answer as text. A Sonos sends UTF-8, but the
     device description comes as text/xml without a charset, which
@@ -710,6 +723,187 @@ def _xml_text(resp):
         except Exception:  # noqa: BLE001
             pass
     return resp.text
+
+
+# ---------------------------------------------------------------------------
+# HTTP to the speakers: a total deadline per call
+# ---------------------------------------------------------------------------
+# requests' timeout applies to each read only: a device that sent its
+# answer - or just its headers - a byte a second held the call, and the
+# poll, the command queue or the scan behind it, for as long as it liked.
+# Calls to the speakers therefore use http.client, and one watchdog
+# thread cuts the connection of a call that runs past its deadline.
+
+HTTP_MAX_BYTES = 2 * 1024 * 1024   # a SOAP answer is a few KB to ~100 KB
+
+
+class _HttpAnswer(object):
+    """The parts of a requests.Response the callers use."""
+    __slots__ = ("status_code", "headers", "content")
+
+    def __init__(self, status_code, headers, content):
+        self.status_code = status_code
+        self.headers = headers          # case-insensitive .get()
+        self.content = content
+
+    @property
+    def text(self):
+        # A Sonos sends UTF-8, often without a charset in Content-Type.
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        m = re.search(r'charset\s*=\s*"?([a-z0-9._-]+)', ctype)
+        try:
+            return self.content.decode(m.group(1) if m else "utf-8", "replace")
+        except LookupError:
+            return self.content.decode("utf-8", "replace")
+
+
+class _HttpWatchdog(object):
+    """Cuts the connection of every call past its deadline. One thread
+    for all calls of this module copy; it ends after a minute without
+    calls and is started again by the next one."""
+    IDLE_EXIT_S = 60.0
+
+    def __init__(self):
+        self._cv = threading.Condition()
+        self._calls = {}        # token -> (deadline, socket)
+        self._cut = set()
+        self._seq = 0
+        self._thread = None
+        self.cut_count = 0
+
+    def watch(self, sock, deadline):
+        # The socket, not the HTTPConnection: http.client drops
+        # conn.sock once the answer has no length (read until close).
+        with self._cv:
+            self._seq += 1
+            token = self._seq
+            self._calls[token] = (deadline, sock)
+            if self._thread is None:
+                self._thread = threading.Thread(
+                    target=self._loop, name="sonos-http-deadline", daemon=True)
+                self._thread.start()
+            self._cv.notify()
+            return token
+
+    def done(self, token):
+        """Forget the call; True when it was cut."""
+        with self._cv:
+            self._calls.pop(token, None)
+            self._cv.notify()       # may be idle now
+            if token in self._cut:
+                self._cut.discard(token)
+                return True
+            return False
+
+    def _loop(self):
+        while True:
+            expired = []
+            with self._cv:
+                now = time.monotonic()
+                for token, (deadline, sock) in list(self._calls.items()):
+                    if deadline <= now:
+                        del self._calls[token]
+                        self._cut.add(token)
+                        expired.append(sock)
+                if not expired:
+                    if self._calls:
+                        wait = min(d for d, _s in self._calls.values()) - now
+                        self._cv.wait(max(0.01, wait))
+                        continue
+                    self._cv.wait(self.IDLE_EXIT_S)
+                    if not self._calls:
+                        self._thread = None
+                        return
+                    continue
+            for sock in expired:
+                self.cut_count += 1
+                try:
+                    # Wakes the reading thread: its recv returns. A
+                    # socket already closed raises (its fd is -1).
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+
+_http_watchdog = _HttpWatchdog()
+
+
+def _http(method, url, body=None, headers=None, timeout=5.0, deadline_s=None,
+          max_bytes=HTTP_MAX_BYTES):
+    """One HTTP call to a device on the LAN. Returns an _HttpAnswer, or
+    None when it failed, took longer than ``deadline_s`` in total
+    (connect, headers and body; default 2 x timeout + 1 s) or was
+    larger than ``max_bytes``. ``timeout``: seconds, or a (connect,
+    read) pair as in requests."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host, port = parts.hostname, parts.port or 80
+    except ValueError:
+        return None
+    if parts.scheme != "http" or not host:
+        return None
+    path = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+    if isinstance(timeout, (tuple, list)):
+        connect_t, read_t = float(timeout[0]), float(timeout[1])
+    else:
+        connect_t = read_t = float(timeout)
+    if deadline_s is None:
+        deadline_s = connect_t + 2.0 * read_t + 1.0
+    deadline = time.monotonic() + deadline_s
+    conn = http.client.HTTPConnection(host, port, timeout=connect_t)
+    try:
+        conn.connect()          # bounded by its own (single) timeout
+    except (OSError, http.client.HTTPException, ValueError):
+        conn.close()
+        return None
+    conn.sock.settimeout(read_t)
+    token = _http_watchdog.watch(conn.sock, deadline)
+    answer = None
+    try:
+        sent = {"Connection": "close"}
+        sent.update(headers or {})
+        conn.request(method, path, body=body, headers=sent)
+        resp = conn.getresponse()
+        chunks, total = [], 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+        content = _inflate_capped(b"".join(chunks),
+                                  (resp.msg.get("Content-Encoding") or "").strip().lower(),
+                                  max_bytes)
+        if content is not None:
+            answer = _HttpAnswer(resp.status, resp.msg, content)
+    except (OSError, http.client.HTTPException, ValueError, AttributeError):
+        return None
+    finally:
+        cut = _http_watchdog.done(token)
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return None if cut else answer
+
+
+def _inflate_capped(raw, encoding, limit):
+    """``raw`` as sent (Content-Encoding ``encoding``) decoded, or None
+    when it is not readable or inflates past ``limit`` bytes."""
+    if encoding in ("", "identity"):
+        return raw
+    if encoding not in ("gzip", "x-gzip", "deflate"):
+        return None
+    # 47 = auto-detect a gzip or zlib header; -15 = raw deflate.
+    for wbits in ((47,) if encoding != "deflate" else (47, -15)):
+        try:
+            out = zlib.decompressobj(wbits).decompress(raw, limit + 1)
+        except zlib.error:
+            continue
+        return out if len(out) <= limit else None
+    return None
 
 
 def unescape_xml(s):
@@ -1235,11 +1429,15 @@ class _SerialRunner:
       line, so the order relative to other commands stays as given.
     - At most MAX_PENDING commands wait; beyond that the oldest is
       dropped (an offline speaker can't absorb a flood anyway).
+    - A command that waited longer than MAX_WAIT_S is dropped instead
+      of run: after a speaker hung for a minute, twenty stale presses
+      (pause, volume) used to be carried out one after the other.
     - The worker exits after IDLE_EXIT_S without work and is restarted
       on the next command, so idle blocks hold no thread.
     """
 
     MAX_PENDING = 20
+    MAX_WAIT_S = 30.0
     IDLE_EXIT_S = 60.0
 
     def __init__(self, run, name, on_drop=None):
@@ -1247,7 +1445,7 @@ class _SerialRunner:
         self._name = name
         self._on_drop = on_drop
         self._cv = threading.Condition()
-        self._q = []          # [(key, fn, merge bucket or None)]
+        self._q = []          # [(key, fn, merge bucket or None, queued at)]
         self._thread = None
         self.dropped = 0
 
@@ -1258,6 +1456,8 @@ class _SerialRunner:
             if merge is not None:
                 if self._q and self._q[-1][0] == key and self._q[-1][2] is not None:
                     self._q[-1][2][0] += merge[0]
+                    # The newest press counts for how long it waited.
+                    self._q[-1] = self._q[-1][:3] + (time.monotonic(),)
                     return
                 bucket = [merge[0]]
                 fn = merge[1](bucket)
@@ -1267,7 +1467,7 @@ class _SerialRunner:
                 self._q.pop(0)
                 self.dropped += 1
                 dropped = True
-            self._q.append((key, fn, bucket))
+            self._q.append((key, fn, bucket, time.monotonic()))
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(
                     target=self._loop, name=self._name, daemon=True)
@@ -1300,7 +1500,17 @@ class _SerialRunner:
                             self._thread = None
                         return
                     self._cv.wait(remaining)
-                fn = self._q.pop(0)[1]
+                _key, fn, _bucket, queued_at = self._q.pop(0)
+                stale = time.monotonic() - queued_at > self.MAX_WAIT_S
+                if stale:
+                    self.dropped += 1
+            if stale:
+                if self._on_drop is not None:
+                    try:
+                        self._on_drop()
+                    except Exception:
+                        pass
+                continue
             try:
                 self._run(fn)
             except Exception:
@@ -1344,6 +1554,13 @@ class LogicModule:
         # it so a DHCP IP-swap can't cause the block to start acting on
         # a different speaker. See _verify_host_identity.
         self._last_verified_host = ""
+        self._verified_at = 0.0
+        self._unresolved_ticks = 0
+        # Events alive? When the last event of each subscription came
+        # in, and what the previous poll saw (see _check_events_alive).
+        self._notify_av_at = 0.0
+        self._notify_rc_at = 0.0
+        self._prev_poll = None
         self._error_at = 0.0  # monotonic time LastError was last set; 0 = clear
         # Preset-dispatch generation counter. on_calc bumps it for
         # each new preset request (StartRadio / StartRadioName /
@@ -1365,7 +1582,12 @@ class LogicModule:
         # clip doesn't snapshot (and later "restore") the first clip.
         self._sound_gen = 0
         self._sound_snapshot = None
+        self._sound_snapshot_ver = 0
         self._sound_lock = threading.Lock()
+        # One sound worker per block; the newest PlaySound request waits
+        # in _sound_request (latest wins) - see _request_sound.
+        self._sound_request = None
+        self._sound_worker_busy = False
         # Marquee scroll state for the long text outputs. Keyed by
         # output name. Each entry has the full text, the current
         # scroll position, and the last view actually emitted (SBC
@@ -1544,9 +1766,10 @@ class LogicModule:
         if inputs["SetVolume"].changed:
             # Rounded: DPT 5.001 delivers 32.94 for the 33 this block
             # sent out; truncated it came back as a command for 32.
-            level = max(0, min(100, int(round(float(inputs["SetVolume"].value or 0)))))
+            num = _number(inputs["SetVolume"].value)
+            level = max(0, min(100, int(round(num)))) if num is not None else None
             ref = self._want_volume if self._want_volume is not None else self._last_volume
-            if level != ref:
+            if level is not None and level != ref:
                 self._want_volume = level
                 self._run_wanted("volume", level, lambda v=level: self._action_set_volume(v))
 
@@ -1608,7 +1831,7 @@ class LogicModule:
         # each dispatch a strictly-monotonic generation tag. The
         # worker bails if its tag is no longer the latest.
         if inputs["StartRadio"].changed:
-            idx = int(inputs["StartRadio"].value or 0)
+            idx = int(_number(inputs["StartRadio"].value) or 0)
             if idx > 0:
                 self._pending_steps = 0
                 self._step_burst = False
@@ -1630,7 +1853,7 @@ class LogicModule:
 
         # Group presets — dispatch by index or name.
         if inputs["GroupPreset"].changed:
-            idx = int(inputs["GroupPreset"].value or 0)
+            idx = int(_number(inputs["GroupPreset"].value) or 0)
             if idx > 0:
                 self._run_control_threaded(lambda i=idx: self._action_group_form(i))
         if inputs["GroupPresetName"].changed:
@@ -1643,11 +1866,12 @@ class LogicModule:
             self._run_control_threaded(self._action_ungroup)
 
         if inputs["Resubscribe"].changed and inputs["Resubscribe"].value != 0:
-            self._sid_av = ""
-            self._sid_rc = ""
-            self._sub_av_exp = 0.0
-            self._sub_rc_exp = 0.0
-            self._run_detached(self._resubscribe_guarded)
+            # The old subscriptions are cancelled on the speaker first:
+            # dropping them only here left each press one more pair
+            # sending events into the void until they expired.
+            old = (self._sid_av, self._sid_rc)
+            self._drop_subscriptions()
+            self._run_detached(lambda o=old: self._resubscribe_guarded(o))
 
         # Value-driven toggles. Unlike the rising-edge Play / Pause /
         # Next / Prev / StartRadio inputs above, these dispatch on
@@ -1692,11 +1916,9 @@ class LogicModule:
         # then restores whatever was playing before (preset / queue /
         # radio, position, volume, mute, transport state).
         if inputs["PlaySound"].changed:
-            idx = int(inputs["PlaySound"].value or 0)
+            idx = int(_number(inputs["PlaySound"].value) or 0)
             if idx > 0:
-                # Detached: the S1 fallback waits up to 2 min for the
-                # clip to end; buttons must keep working meanwhile.
-                self._run_detached(lambda i=idx: self._action_play_sound(i))
+                self._request_sound(idx)
 
     def on_timer(self, timer):
         if timer["Tick"].changed:
@@ -1745,6 +1967,10 @@ class LogicModule:
             if self.debug is not None:
                 self.fw.run_in_context(self._note_foreign_notify, ())
             return
+        if service == "av":
+            self._notify_av_at = time.monotonic()
+        elif service == "rc":
+            self._notify_rc_at = time.monotonic()
         parsed = parse_notify(body)
         if not parsed:
             return
@@ -1823,7 +2049,7 @@ class LogicModule:
         # looks like an IP (admin not present).
         resolved = resolve_host_spec(self._host_spec)
         self._host = resolved or (self._host_spec if _is_ip_literal(self._host_spec) else "")
-        self._vol_step = max(1, int(inputs["VolStep"].value or 2))
+        self._vol_step = max(1, min(100, int(_number(inputs["VolStep"].value) or 2)))
         self._reload_tunables()
 
     def _reload_tunables(self, compute_auto=True):
@@ -1899,13 +2125,16 @@ class LogicModule:
         t = threading.Thread(target=self._run_safely, args=(fn,), daemon=True)
         t.start()
 
-    def _resubscribe_guarded(self):
+    def _resubscribe_guarded(self, old=("", "")):
         # Shares the tick's lock: a tick renewing at the same moment
         # would otherwise create a second pair of subscriptions, one of
         # which is then orphaned on the speaker.
         if not self._tick_lock.acquire(timeout=60):
             return      # the next tick subscribes (SIDs are cleared)
         try:
+            for short, sid in zip(("av", "rc"), old):
+                if sid:
+                    self._upnp("UNSUBSCRIBE", EVENT_PATHS[short], {"SID": sid})
             self._maintain_subscriptions()
         finally:
             self._tick_lock.release()
@@ -2022,10 +2251,9 @@ class LogicModule:
             "Content-Type": 'text/xml; charset="utf-8"',
             "SOAPACTION": '"{}#{}"'.format(SERVICE_TYPES[service], action),
         }
-        try:
-            resp = requests.post(url, data=envelope.encode("utf-8"),
-                                 headers=headers, timeout=self._http_timeout_s)
-        except requests.exceptions.RequestException:
+        resp = _http("POST", url, envelope.encode("utf-8"), headers,
+                     timeout=self._http_timeout_s)
+        if resp is None:
             return False, "", "UNREACHABLE"
         body = _xml_text(resp)
         if 200 <= resp.status_code < 300:
@@ -2034,13 +2262,10 @@ class LogicModule:
         return False, body, code
 
     def _upnp(self, method, path, headers):
-        """SUBSCRIBE / UNSUBSCRIBE need a custom HTTP method that `requests`
-        supports via the lower-level Session.request() call."""
+        """SUBSCRIBE / UNSUBSCRIBE (custom HTTP methods)."""
         url = "http://{}:1400{}".format(self._host, path)
-        try:
-            resp = requests.request(method, url, headers=headers,
-                                    timeout=self._http_timeout_s)
-        except requests.exceptions.RequestException:
+        resp = _http(method, url, None, headers, timeout=self._http_timeout_s)
+        if resp is None:
             return None, {}
         return resp.status_code, {k.lower(): v for k, v in resp.headers.items()}
 
@@ -2685,6 +2910,52 @@ class LogicModule:
 
     # ----- Sound notifications ---------------------------------------------
 
+    def _request_sound(self, idx):
+        """Play sound ``idx`` on this block's sound worker. Detached:
+        the S1 fallback waits up to 2 min for the clip to end, and
+        buttons must keep working meanwhile. Latest wins: a request made
+        while the worker is busy replaces any other waiting one and
+        cuts the clip that plays short (60 presses of a doorbell used
+        to start 60 threads that each sent their clip)."""
+        with self._sound_lock:
+            self._sound_request = idx
+            if self._sound_worker_busy:
+                return
+            self._sound_worker_busy = True
+        self._run_detached(self._sound_worker)
+
+    def _sound_worker(self):
+        try:
+            while True:
+                leftover = None
+                with self._sound_lock:
+                    idx, self._sound_request = self._sound_request, None
+                    if idx is None:
+                        leftover = self._sound_snapshot
+                        if leftover is None:
+                            self._sound_worker_busy = False
+                            return
+                        ver = self._sound_snapshot_ver
+                if idx is not None:
+                    self._action_play_sound(idx)
+                    continue
+                # A clip left its restore to a newer request that then
+                # did not play (unknown sound, speaker gone): restore now,
+                # unless a preset was started meanwhile.
+                if self._preset_still_current(ver):
+                    self._restore_transport(
+                        leftover, abort=lambda: self._sound_request is not None)
+                with self._sound_lock:
+                    if self._sound_snapshot is leftover and self._sound_request is None:
+                        self._sound_snapshot = None
+        finally:
+            with self._sound_lock:
+                if self._sound_worker_busy and self._sound_request is None:
+                    self._sound_worker_busy = False
+                elif self._sound_worker_busy:
+                    # Raised with a request waiting: hand it on.
+                    self._run_detached(self._sound_worker)
+
     def _action_play_sound(self, spec):
         """Play a notification clip from the Admin sounds library —
         equivalent to Home Assistant's Sonos ``announce: true``.
@@ -2747,23 +3018,30 @@ class LogicModule:
             gen = self._sound_gen
             if self._sound_snapshot is None:
                 self._sound_snapshot = self._snapshot_transport()
+                self._sound_snapshot_ver = preset_ver
             snapshot = self._sound_snapshot
 
         def superseded():
             return (gen != self._sound_gen
+                    or self._sound_request is not None
                     or not self._preset_still_current(preset_ver))
 
-        env_set = ENV_SET_URI.replace("{uri}", _xml_escape(url)).replace("{meta}", "")
-        ok, _b, err = self._soap("AVTransport", "SetAVTransportURI", env_set)
-        if ok:
-            ok, _b, err = self._soap("AVTransport", "Play", ENV_PLAY)
-            if not ok:
-                err = err or "SOUND_PLAY_FAILED"
-        else:
-            err = err or "SOUND_SETURI_FAILED"
+        # A newer request or preset may already have come in while the
+        # snapshot was taken: send nothing for this clip then.
+        ok, err = False, ""
+        if not superseded():
+            env_set = ENV_SET_URI.replace("{uri}", _xml_escape(url)).replace("{meta}", "")
+            ok, _b, err = self._soap("AVTransport", "SetAVTransportURI", env_set)
+            if ok and not superseded():
+                ok, _b, err = self._soap("AVTransport", "Play", ENV_PLAY)
+                if not ok:
+                    err = err or "SOUND_PLAY_FAILED"
+            elif not ok:
+                err = err or "SOUND_SETURI_FAILED"
         if not ok:
-            self.fw.run_in_context(self._write_error, (err,))
-        else:
+            if err:
+                self.fw.run_in_context(self._write_error, (err,))
+        elif not superseded():
             # Sonos transitions to STOPPED at end-of-file for
             # SetAVTransportURI'd clips.
             self._wait_until_stopped(timeout_s=120, abort=superseded)
@@ -2774,7 +3052,9 @@ class LogicModule:
         (it inherits the snapshot and restores when IT ends) or a
         preset was started meanwhile (the user's newer choice wins)."""
         with self._sound_lock:
-            if gen != self._sound_gen:
+            if gen != self._sound_gen or self._sound_request is not None:
+                # A newer clip takes over and reuses the snapshot (if
+                # it never plays, the sound worker restores it).
                 return
         if self._preset_still_current(preset_ver):
             # The snapshot stays set while restoring: a clip that comes
@@ -2921,14 +3201,11 @@ class LogicModule:
         host = host or self._host
         if not host:
             return ""
-        try:
-            resp = requests.get(
-                "http://{}:1400/xml/device_description.xml".format(host),
-                timeout=self._http_timeout_s,
-            )
-            return _xml_text(resp)
-        except Exception:
+        resp = _http("GET", "http://{}:1400/xml/device_description.xml".format(host),
+                     timeout=self._http_timeout_s, max_bytes=256 * 1024)
+        if resp is None or resp.status_code != 200:
             return ""
+        return _xml_text(resp)
 
     def _fetch_zone_name(self):
         """Return the player's Sonos Zone Name ("Living Room"). Tries the
@@ -2998,16 +3275,26 @@ class LogicModule:
             return None  # Non-Sonos reply or truncated — don't guess.
         return m.group(1) == expected
 
+    # A verified address is checked again after this long: another
+    # speaker can take it over without the old one ever going offline
+    # (two speakers swapping DHCP leases while neither is noticed).
+    REVERIFY_S = 600.0
+
     def _gate_host(self, host):
         """Run the identity check for ``host`` unless it is already
         verified. Returns False only on a positive mismatch."""
-        if not host or host == self._last_verified_host:
+        if not host:
+            return True
+        now = time.monotonic()
+        if host == self._last_verified_host \
+                and now - self._verified_at < self.REVERIFY_S:
             return True
         result = self._verify_host_identity(host)
         if result is False:
             return False
         if result is True:
             self._last_verified_host = host
+            self._verified_at = now
         return True
 
     def _tick_work(self):
@@ -3043,6 +3330,20 @@ class LogicModule:
                 self._last_verified_host = ""
             elif resolved:
                 self._host = resolved
+            if resolved:
+                self._unresolved_ticks = 0
+            elif self._host and _admin_modules(self._host_spec):
+                # The Admin no longer has an address for this name /
+                # UUID / MAC: the speaker was removed or renamed, or
+                # another speaker took its address. Polling the old
+                # address showed whatever stands there now as Online.
+                # Twice in a row, so a registry being reloaded does not
+                # make it flicker.
+                self._unresolved_ticks += 1
+                if self._unresolved_ticks >= 2:
+                    self._host = ""
+                    self._last_verified_host = ""
+                    self.fw.run_in_context(self._write_error, ("NO_HOST_CONFIGURED",))
         if not self._host:
             self._go_offline()
             return
@@ -3122,6 +3423,7 @@ class LogicModule:
                 (True, state, vol, mute, title, artist, album, album_art,
                  play_mode, track_uri, actions, stream_content, poll_started),
             )
+            self._check_events_alive(state, vol, mute, poll_started)
         else:
             self.fw.run_in_context(
                 self._apply_status_poll,
@@ -3147,6 +3449,26 @@ class LogicModule:
             # left sending events until it expires).
             self._sub_av_exp = self._sub_rc_exp = 0.0
         self._maintain_subscriptions()
+
+    def _check_events_alive(self, state, vol, mute, now):
+        """A speaker that rebooted between two polls has forgotten our
+        subscriptions, yet they look valid here until their renewal is
+        due (up to half an hour): the room ran on polls only. When the
+        poll sees a change that no event reported since the previous
+        poll, renew that subscription now - a rebooted speaker answers
+        412 and gets a fresh SUBSCRIBE; otherwise it costs one renewal."""
+        prev, self._prev_poll = self._prev_poll, (now, state, vol, mute)
+        if prev is None:
+            return
+        since = prev[0]
+
+        def changed(a, b):
+            return a is not None and b is not None and a != b and a != -1 and b != -1
+        if self._sid_av and changed(state, prev[1]) and self._notify_av_at < since:
+            self._sub_av_exp = 0.0
+        if self._sid_rc and (changed(vol, prev[2]) or changed(mute, prev[3])) \
+                and self._notify_rc_at < since:
+            self._sub_rc_exp = 0.0
 
     def _go_offline(self):
         """No usable speaker this tick (unresolvable Host, identity
@@ -3218,7 +3540,15 @@ class LogicModule:
                 # fresh SUBSCRIBE now would leave the old one running
                 # on the speaker if it was only a short dropout.
                 return
+            if status >= 500 and getattr(self, exp_attr) > time.monotonic():
+                # The speaker is busy, not saying the SID is unknown:
+                # keep it and renew again next tick. A fresh SUBSCRIBE
+                # here left one more live subscription on the speaker
+                # for every failed renewal.
+                return
             if status >= 400:
+                # 412: the speaker no longer knows the SID (rebooted,
+                # expired) - or it kept failing until the SID expired.
                 setattr(self, sid_attr, "")
                 setattr(self, exp_attr, 0.0)
                 existing_sid = ""

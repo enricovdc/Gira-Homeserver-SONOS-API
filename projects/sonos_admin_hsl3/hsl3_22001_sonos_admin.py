@@ -31,7 +31,9 @@ input is the new ``DiscoveryTimeout``.
 """
 
 import html as _html
+import http.client
 import json
+import math
 import random
 import re
 import socket
@@ -675,21 +677,6 @@ def _same_speaker(rec, uuid, mac, ip):
     return not rec.get("ip") or not ip or rec.get("ip") == ip
 
 
-def _xml_text(resp, raw):
-    """``raw`` (the body of an XML answer) as text. A Sonos sends UTF-8;
-    an answer without a charset in its Content-Type was decoded as
-    Latin-1 by requests, which garbled every accented letter."""
-    try:
-        ctype = (resp.headers.get("Content-Type") or "").lower()
-    except Exception:  # noqa: BLE001
-        ctype = ""
-    m = re.search(r'charset\s*=\s*"?([a-z0-9._-]+)', ctype)
-    try:
-        return raw.decode(m.group(1) if m else "utf-8", "replace")
-    except LookupError:
-        return raw.decode("utf-8", "replace")
-
-
 def _new_id(prefix, registry):
     """Unique record id. A bare millisecond timestamp collides when two
     requests land in the same ms on the threaded HTTP server — the
@@ -1170,53 +1157,6 @@ def _parallel_map(fn, items, deadline_s):
         return dict(res)
 
 
-def _read_capped(resp, limit, deadline_s):
-    """Body of a streamed requests response, or None when it is larger
-    than ``limit`` or takes longer than ``deadline_s`` in total.
-    requests' timeout applies per read: a device sending a byte every
-    second would otherwise hold the (single) scan thread for hours.
-
-    The body is read undecoded and a gzip/deflate body is inflated here
-    with the same cap on its output: urllib3 inflates each read chunk
-    in one go, so a 64 KiB "zip bomb" from a rogue device on the LAN
-    became 64 MB in memory before any limit was checked."""
-    timer = threading.Timer(deadline_s, resp.close)
-    timer.daemon = True
-    timer.start()
-    end = time.monotonic() + deadline_s
-    chunks, total = [], 0
-    try:
-        while True:
-            chunk = resp.raw.read(65536, decode_content=False)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > limit or time.monotonic() > end:
-                return None
-            chunks.append(chunk)
-    except Exception:
-        return None
-    finally:
-        timer.cancel()
-        try:
-            resp.close()
-        except Exception:
-            pass
-    return _inflate_capped(b"".join(chunks), _content_encoding(resp), limit)
-
-
-# Asked of every device read: a Sonos answers uncompressed anyway.
-_NO_COMPRESSION = {"Accept-Encoding": "identity"}
-
-
-def _content_encoding(resp):
-    try:
-        return ((getattr(resp, "headers", None) or {}).get("Content-Encoding")
-                or "").strip().lower()
-    except Exception:  # noqa: BLE001
-        return ""
-
-
 def _inflate_capped(raw, encoding, limit):
     """``raw`` as sent (Content-Encoding ``encoding``) decoded, or None
     when it is not readable or inflates past ``limit`` bytes."""
@@ -1233,6 +1173,170 @@ def _inflate_capped(raw, encoding, limit):
             continue
         return out if len(out) <= limit else None
     return None
+
+
+# ---------------------------------------------------------------------------
+# HTTP to the speakers: a total deadline per call
+# ---------------------------------------------------------------------------
+# requests' timeout applies to each read only: a device that sent its
+# answer - or just its headers - a byte a second held the call, and the
+# poll, the command queue or the scan behind it, for as long as it liked.
+# Calls to the speakers therefore use http.client, and one watchdog
+# thread cuts the connection of a call that runs past its deadline.
+
+HTTP_MAX_BYTES = 2 * 1024 * 1024   # a SOAP answer is a few KB to ~100 KB
+
+
+class _HttpAnswer(object):
+    """The parts of a requests.Response the callers use."""
+    __slots__ = ("status_code", "headers", "content")
+
+    def __init__(self, status_code, headers, content):
+        self.status_code = status_code
+        self.headers = headers          # case-insensitive .get()
+        self.content = content
+
+    @property
+    def text(self):
+        # A Sonos sends UTF-8, often without a charset in Content-Type.
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        m = re.search(r'charset\s*=\s*"?([a-z0-9._-]+)', ctype)
+        try:
+            return self.content.decode(m.group(1) if m else "utf-8", "replace")
+        except LookupError:
+            return self.content.decode("utf-8", "replace")
+
+
+class _HttpWatchdog(object):
+    """Cuts the connection of every call past its deadline. One thread
+    for all calls of this module copy; it ends after a minute without
+    calls and is started again by the next one."""
+    IDLE_EXIT_S = 60.0
+
+    def __init__(self):
+        self._cv = threading.Condition()
+        self._calls = {}        # token -> (deadline, socket)
+        self._cut = set()
+        self._seq = 0
+        self._thread = None
+        self.cut_count = 0
+
+    def watch(self, sock, deadline):
+        # The socket, not the HTTPConnection: http.client drops
+        # conn.sock once the answer has no length (read until close).
+        with self._cv:
+            self._seq += 1
+            token = self._seq
+            self._calls[token] = (deadline, sock)
+            if self._thread is None:
+                self._thread = threading.Thread(
+                    target=self._loop, name="sonos-http-deadline", daemon=True)
+                self._thread.start()
+            self._cv.notify()
+            return token
+
+    def done(self, token):
+        """Forget the call; True when it was cut."""
+        with self._cv:
+            self._calls.pop(token, None)
+            self._cv.notify()       # may be idle now
+            if token in self._cut:
+                self._cut.discard(token)
+                return True
+            return False
+
+    def _loop(self):
+        while True:
+            expired = []
+            with self._cv:
+                now = time.monotonic()
+                for token, (deadline, sock) in list(self._calls.items()):
+                    if deadline <= now:
+                        del self._calls[token]
+                        self._cut.add(token)
+                        expired.append(sock)
+                if not expired:
+                    if self._calls:
+                        wait = min(d for d, _s in self._calls.values()) - now
+                        self._cv.wait(max(0.01, wait))
+                        continue
+                    self._cv.wait(self.IDLE_EXIT_S)
+                    if not self._calls:
+                        self._thread = None
+                        return
+                    continue
+            for sock in expired:
+                self.cut_count += 1
+                try:
+                    # Wakes the reading thread: its recv returns. A
+                    # socket already closed raises (its fd is -1).
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+
+_http_watchdog = _HttpWatchdog()
+
+
+def _http(method, url, body=None, headers=None, timeout=5.0, deadline_s=None,
+          max_bytes=HTTP_MAX_BYTES):
+    """One HTTP call to a device on the LAN. Returns an _HttpAnswer, or
+    None when it failed, took longer than ``deadline_s`` in total
+    (connect, headers and body; default 2 x timeout + 1 s) or was
+    larger than ``max_bytes``. ``timeout``: seconds, or a (connect,
+    read) pair as in requests."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host, port = parts.hostname, parts.port or 80
+    except ValueError:
+        return None
+    if parts.scheme != "http" or not host:
+        return None
+    path = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+    if isinstance(timeout, (tuple, list)):
+        connect_t, read_t = float(timeout[0]), float(timeout[1])
+    else:
+        connect_t = read_t = float(timeout)
+    if deadline_s is None:
+        deadline_s = connect_t + 2.0 * read_t + 1.0
+    deadline = time.monotonic() + deadline_s
+    conn = http.client.HTTPConnection(host, port, timeout=connect_t)
+    try:
+        conn.connect()          # bounded by its own (single) timeout
+    except (OSError, http.client.HTTPException, ValueError):
+        conn.close()
+        return None
+    conn.sock.settimeout(read_t)
+    token = _http_watchdog.watch(conn.sock, deadline)
+    answer = None
+    try:
+        sent = {"Connection": "close"}
+        sent.update(headers or {})
+        conn.request(method, path, body=body, headers=sent)
+        resp = conn.getresponse()
+        chunks, total = [], 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+        content = _inflate_capped(b"".join(chunks),
+                                  (resp.msg.get("Content-Encoding") or "").strip().lower(),
+                                  max_bytes)
+        if content is not None:
+            answer = _HttpAnswer(resp.status, resp.msg, content)
+    except (OSError, http.client.HTTPException, ValueError, AttributeError):
+        return None
+    finally:
+        cut = _http_watchdog.done(token)
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return None if cut else answer
 
 
 def _ssdp_scan(timeout_sec=4, known=None):
@@ -1336,15 +1440,11 @@ def _fetch_device_info(location):
     description XML. The Sonos app's "Zone name" is exposed as
     <roomName>...</roomName> in /xml/device_description.xml. Returns an
     empty dict on failure so discovery still works for offline players."""
-    try:
-        resp = requests.get(location, timeout=(1.5, 2), stream=True,
-                            headers=_NO_COMPRESSION)
-        raw = _read_capped(resp, DESCRIPTION_MAX_BYTES, 4.0)
-        if raw is None:
-            return {"model": "", "zoneName": "", "uuid": ""}
-        text = raw.decode("utf-8", "replace")
-    except Exception:
+    resp = _http("GET", location, timeout=(1.5, 2), deadline_s=4.0,
+                 max_bytes=DESCRIPTION_MAX_BYTES)
+    if resp is None or resp.status_code != 200:
         return {"model": "", "zoneName": "", "uuid": ""}
+    text = resp.content.decode("utf-8", "replace")
     model_m = re.search(r"<modelName>([^<]+)</modelName>", text)
     room_m = re.search(r"<roomName>([^<]+)</roomName>", text)
     # First UDN is the root (ZonePlayer) device; embedded ones follow.
@@ -1383,31 +1483,20 @@ def _fetch_topology(ip, timeout=3, deadline_s=8.0):
     One call covers every speaker of that Sonos household, including
     those in other subnets/VLANs where SSDP does not reach — which is
     how their new address is found after a DHCP change. Size and
-    total time are capped (see _read_capped)."""
-    try:
-        resp = requests.post(
-            "http://{}:1400/ZoneGroupTopology/Control".format(ip),
-            data=_ZGT_ENV.encode("utf-8"),
-            headers={"Content-Type": 'text/xml; charset="utf-8"',
-                     "SOAPACTION": '"urn:schemas-upnp-org:service:ZoneGroupTopology:1#GetZoneGroupState"',
-                     "Accept-Encoding": "identity"},
-            # Short connect timeout: a switched-off speaker (holidays,
-            # nights) must not eat the scan's time budget.
-            timeout=(1.5, timeout),
-            stream=True,
-        )
-    except Exception:
+    total time - headers included - are capped (see _http): a speaker
+    trickling its answer held the scan, and every scan after it."""
+    resp = _http(
+        "POST", "http://{}:1400/ZoneGroupTopology/Control".format(ip),
+        _ZGT_ENV.encode("utf-8"),
+        {"Content-Type": 'text/xml; charset="utf-8"',
+         "SOAPACTION": '"urn:schemas-upnp-org:service:ZoneGroupTopology:1#GetZoneGroupState"'},
+        # Short connect timeout: a switched-off speaker (holidays,
+        # nights) must not eat the scan's time budget.
+        timeout=(1.5, timeout), deadline_s=max(2.0, deadline_s),
+        max_bytes=TOPOLOGY_MAX_BYTES)
+    if resp is None or not (200 <= resp.status_code < 300):
         return None
-    if not (200 <= resp.status_code < 300):
-        try:
-            resp.close()
-        except Exception:
-            pass
-        return None
-    raw = _read_capped(resp, TOPOLOGY_MAX_BYTES, max(1.0, deadline_s))
-    if raw is None:
-        return None
-    state = _unescape_xml(raw.decode("utf-8", "replace"))
+    state = _unescape_xml(resp.content.decode("utf-8", "replace"))
     out = {}
     # [^<>]* and the \b keep both patterns linear: "<Satellite " a
     # million times without a closing ">" made [^>]* rescan the rest of
@@ -1941,32 +2030,17 @@ def _browse_page(host, object_id, start, count, timeout):
     headers = {
         "Content-Type": 'text/xml; charset="utf-8"',
         "SOAPACTION": '"urn:schemas-upnp-org:service:ContentDirectory:1#Browse"',
-        "Accept-Encoding": "identity",
     }
     envelope = ENV_BROWSE.format(object_id=object_id, start=start, count=count)
-    try:
-        resp = requests.post(
-            "http://{}:1400/MediaServer/ContentDirectory/Control".format(host),
-            data=envelope.encode("utf-8"),
-            headers=headers,
-            timeout=timeout,
-            stream=True,
-        )
-    except requests.exceptions.RequestException:
-        return None
-    if resp.status_code != 200:
-        try:
-            resp.close()
-        except Exception:  # noqa: BLE001
-            pass
-        return None
     # Capped like the topology read: a page of 100 favourites is a few
     # hundred KB; anything far beyond that is not a Sonos answer.
-    raw = _read_capped(resp, BROWSE_MAX_BYTES, max(2.0, 2.0 * timeout))
-    if raw is None:
+    resp = _http("POST", "http://{}:1400/MediaServer/ContentDirectory/Control".format(host),
+                 envelope.encode("utf-8"), headers, timeout=timeout,
+                 deadline_s=max(2.0, 2.0 * timeout), max_bytes=BROWSE_MAX_BYTES)
+    if resp is None or resp.status_code != 200:
         return None
     # The response Result is XML-escaped DIDL-Lite text wrapped in <Result>.
-    body = _xml_text(resp, raw)
+    body = resp.text
     result = None
     for _attrs, inner in _iter_blocks(body, "Result"):
         result = inner
@@ -3645,6 +3719,19 @@ def _tile_page(base_url):
     )
 
 
+def _int_input(value, default):
+    """A number input as int; ``default`` for 0, a non-number, NaN or
+    infinity. int() of a NaN / infinity telegram (DPT 14) raised in
+    on_calc - and in on_init it would have stopped the Admin."""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(f) or int(f) == 0:
+        return default
+    return int(f)
+
+
 class _BoundedHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer with a cap on concurrent handler threads.
     Each slow request (favorites browse against a hung speaker, a
@@ -4540,13 +4627,13 @@ class LogicModule:
         self.debug.set("HS start page tile", "-")
 
         # Read configuration inputs.
-        port = int(inputs["HttpPort"].value or ADMIN_PORT_DEFAULT)
+        port = _int_input(inputs["HttpPort"].value, ADMIN_PORT_DEFAULT)
         # E2 is also the HS forwarding target (type destination_port).
         self.web_dest_port = port
         self.web_base_path = self._read_base_path(inputs)
         self._lan_ip = _get_local_lan_ip() or ""
-        self._auto_discover_s = max(60, int(inputs["AutoDiscoverInterval"].value or DEFAULT_AUTO_DISCOVER_S))
-        self._discovery_timeout = max(1, int(inputs["DiscoveryTimeout"].value or 4))
+        self._auto_discover_s = max(60, _int_input(inputs["AutoDiscoverInterval"].value, DEFAULT_AUTO_DISCOVER_S))
+        self._discovery_timeout = max(1, _int_input(inputs["DiscoveryTimeout"].value, 4))
         cloud_inputs = {
             "clientId": self._decode(inputs["CloudClientId"].value).strip(),
             "clientSecret": self._decode(inputs["CloudClientSecret"].value).strip(),
@@ -4614,8 +4701,8 @@ class LogicModule:
                 self._publish_remote_status()
         except KeyError:
             pass
-        self._auto_discover_s = max(60, int(inputs["AutoDiscoverInterval"].value or DEFAULT_AUTO_DISCOVER_S))
-        self._discovery_timeout = max(1, int(inputs["DiscoveryTimeout"].value or 4))
+        self._auto_discover_s = max(60, _int_input(inputs["AutoDiscoverInterval"].value, DEFAULT_AUTO_DISCOVER_S))
+        self._discovery_timeout = max(1, _int_input(inputs["DiscoveryTimeout"].value, 4))
         if inputs["TriggerDiscovery"].changed and inputs["TriggerDiscovery"].value:
             self._spawn_discovery()
 
@@ -5634,13 +5721,7 @@ class LogicModule:
             model = info.get("model", "")
             zone_name = info.get("zoneName", "")
             # UUID is in the same XML as <UDN>uuid:RINCON_xxx</UDN>.
-            try:
-                resp = requests.get("http://{}:1400/xml/device_description.xml".format(ip), timeout=2)
-                m = re.search(r"<UDN>uuid:([A-Za-z0-9_-]+)</UDN>", resp.text)
-                if m:
-                    uuid = m.group(1)
-            except Exception:
-                pass
+            uuid = info.get("uuid", "")
         new_id = uuid or mac or ip
         with _registry_lock:
             # Added by hand: scans may find it again.
