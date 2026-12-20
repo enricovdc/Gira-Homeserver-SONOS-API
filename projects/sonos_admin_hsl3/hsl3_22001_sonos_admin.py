@@ -34,8 +34,10 @@ import json
 import random
 import re
 import socket
+import sys
 import threading
 import time
+import types
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -131,7 +133,60 @@ _player_defaults = {
     # narrow text field still shows the whole content.
     "marqueeMaxLength":  0,
 }
+# One token per execution of this file. Servers live in a process-wide
+# namespace (below) so a newer copy of the module - an LBS update loaded
+# without a HomeServer restart - can stop the ones an older copy left
+# running instead of sitting next to them on a fallback port.
+_MODULE_TOKEN = object()
+
+
+def _shared_servers():
+    """role -> (module token, server), kept in sys.modules so it
+    outlives a re-execution of this file."""
+    ns = sys.modules.get("_sonos_lbs_shared")
+    if ns is None:
+        ns = sys.modules.setdefault("_sonos_lbs_shared",
+                                    types.ModuleType("_sonos_lbs_shared"))
+    servers = getattr(ns, "servers", None)
+    if servers is None:
+        servers = ns.servers = {}
+    return servers
+
+
+def _retire_foreign_server(role):
+    """Stop a server of ``role`` that an older copy of this module left
+    running: it runs the old code against the old copy's data, and it
+    holds the port the new copy should be on. Returns True when one was
+    stopped."""
+    servers = _shared_servers()
+    entry = servers.get(role)
+    if not entry or entry[0] is _MODULE_TOKEN:
+        return False
+    servers.pop(role, None)
+    srv = entry[1]
+
+    def stop():
+        try:
+            srv.shutdown()      # waits for the accept loop (<= 0.5 s)
+        except Exception:  # noqa: BLE001
+            pass
+    t = threading.Thread(target=stop, name="sonos-retire", daemon=True)
+    t.start()
+    t.join(2.0)
+    try:
+        srv.server_close()
+    except Exception:  # noqa: BLE001
+        pass
+    return True
+
+
+def _register_server(role, server):
+    _shared_servers()[role] = (_MODULE_TOKEN, server)
+
+
 _admin_instance_ref = {"instance": None}   # Wrapped in dict so swap is atomic.
+# id(instance) -> its last two Tick times; finds a second Admin block.
+_admin_beats = {}
 # Stores of the pre-envelope layout; read once for migration only.
 _LEGACY_STORES = ("PersistedPlayers", "PersistedStations", "PersistedGroups",
                   "PersistedCloud", "PersistedPlayerDefaults")
@@ -398,6 +453,10 @@ def get_player_tunables(spec):
             v = 0
         if v > 0:
             out[key] = v
+    # Max text length: an explicit 0 on the player switches the marquee
+    # off for that player even when the project default turns it on.
+    if rec.get("marqueeMaxLength") == 0:
+        out["marqueeMaxLength"] = 0
     # Callback URL — empty string also means "no override".
     cb = rec.get("callbackBase")
     if isinstance(cb, str) and cb.strip():
@@ -553,6 +612,16 @@ def resolve_host(spec):
     return ""
 
 
+def _same_speaker(rec, uuid, mac, ip):
+    """Could ``rec`` be the speaker identified by uuid / mac / ip?
+    The strongest identity both sides know decides."""
+    if uuid and rec.get("uuid"):
+        return rec.get("uuid") == uuid
+    if mac and rec.get("mac"):
+        return _norm_mac(rec.get("mac") or "") == mac
+    return not rec.get("ip") or not ip or rec.get("ip") == ip
+
+
 def _new_id(prefix, registry):
     """Unique record id. A bare millisecond timestamp collides when two
     requests land in the same ms on the threaded HTTP server — the
@@ -607,8 +676,10 @@ def _max_num(registry):
     return max((r["num"] for r in registry.values()), default=0)
 
 
-def _set_num(registry, rec, value):
-    """Renumber ``rec`` (from the admin UI). Caller holds _registry_lock."""
+def _set_num(registry, rec, value, shown_offset=0):
+    """Renumber ``rec`` (from the admin UI). Caller holds _registry_lock.
+    ``shown_offset``: what the UI adds to ``num`` (global presets are
+    shown from 11), so an error names the number the user typed."""
     try:
         n = int(value)
     except (TypeError, ValueError):
@@ -618,7 +689,7 @@ def _set_num(registry, rec, value):
     for other in registry.values():
         if other is not rec and other.get("num") == n:
             raise ValueError("number {} is already used by '{}'".format(
-                n, other.get("name", "")))
+                n + shown_offset, other.get("name", "")))
     rec["num"] = n
 
 
@@ -1811,6 +1882,10 @@ th, td { text-align: left; padding: 8px 6px; vertical-align: middle; }
 th { background: #f5f5f5; font-weight: 400; border-bottom: 1px solid #c0c0c0;
      color: #505050; }
 tr:not(:last-child) > td { border-bottom: 1px solid #e8e8e8; }
+/* Wide tables scroll sideways in their own box. The page itself clips
+   (.content overflow-x hidden), which on a phone left the last columns -
+   the Add / x / Edit buttons - out of reach. */
+.tscroll { overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%; }
 
 /* Form controls */
 input[type=text], input[type=url], input[type=number] {
@@ -1907,6 +1982,9 @@ code { background: #f5f5f5; padding: 1px 6px; border: 1px solid #e8e8e8;
 @media only screen and (max-width: 720px) {
   .player-card .pc-grid { grid-template-columns: 1fr 1fr; }
   .player-card .pc-actions { grid-column: 1 / -1; justify-content: flex-end; }
+  /* Favourite title on its own line, buttons below it. */
+  .fav-row { grid-template-columns: 1fr; gap: 4px; }
+  .fav-actions { flex-wrap: wrap; }
 }
 /* Group preset editor */
 details.group-add { margin-top: 12px; padding: 8px 12px; background: #f5f5f5; border: 1px solid #e0e0e0; }
@@ -1971,6 +2049,18 @@ input.num { width: 64px; font-weight: bold; }
 <div class="header">
   <h1>Sonos Admin</h1>
 </div>
+<div id="stale-warn" class="block" style="display:none;border:2px solid #c0392b;padding:12px">
+  <strong>The Sonos Admin block is not running.</strong>
+  This page still shows the last state, but changes cannot be saved. The
+  block was removed from the project or failed to start: check it in the
+  GPA, or restart the HomeServer.
+</div>
+<div id="dup-warn" class="block" style="display:none;border:2px solid #c0392b;padding:12px">
+  <strong>There is more than one Sonos Admin block in the project.</strong>
+  They share one player list but save it separately, so after a restart
+  older settings can come back. Keep one Sonos Admin block and remove the
+  others.
+</div>
 <div id="persist-warn" class="block" style="display:none;border:2px solid #c0392b;padding:12px">
   <strong>The saved configuration could not be read.</strong>
   It has been left untouched and this page starts empty. The first change
@@ -2014,7 +2104,7 @@ input.num { width: 64px; font-weight: bold; }
       never shifts it. Edit the <strong>#</strong> to move a preset to
       a specific number.
     </p>
-    <table id="stations">
+    <div class="tscroll"><table id="stations">
       <thead><tr>
         <th style="width:5%">#</th>
         <th style="width:9%">Type</th>
@@ -2023,7 +2113,7 @@ input.num { width: 64px; font-weight: bold; }
         <th style="width:7%">Meta</th>
         <th style="width:8%">Actions</th>
       </tr></thead><tbody></tbody>
-    </table>
+    </table></div>
     <div class="row">
       <input id="ns-name" placeholder="name" style="max-width: 200px">
       <input id="ns-uri"  placeholder="stream URL: http://... or x-rincon-mp3radio://...">
@@ -2054,7 +2144,7 @@ input.num { width: 64px; font-weight: bold; }
       demand. Write <code>Ungroup = 1</code> on a player to make it
       stand alone again.
     </p>
-    <table id="groups">
+    <div class="tscroll"><table id="groups">
       <thead><tr>
         <th style="width:6%">#</th>
         <th style="width:22%">Name</th>
@@ -2062,7 +2152,7 @@ input.num { width: 64px; font-weight: bold; }
         <th>Members</th>
         <th style="width:10%">Actions</th>
       </tr></thead><tbody></tbody>
-    </table>
+    </table></div>
     <details class="group-add">
       <summary>Add group preset</summary>
       <div class="row">
@@ -2085,7 +2175,7 @@ input.num { width: 64px; font-weight: bold; }
   <section>
     <h2>Sounds</h2>
     <p class="muted">Notification clips (doorbell, alarm, …) the Sonos Player block can play via the <code>PlaySound</code> input. Upload an MP3/WAV/AAC/OGG/FLAC, write the row&apos;s <strong>#</strong> into <code>PlaySound</code> on a Player block — the player snapshots its current state, plays the clip, then restores what was playing (preset, queue position, volume, mute). Library starts empty; the file lives in HomeServer retentive storage.</p>
-    <table id="sounds">
+    <div class="tscroll"><table id="sounds">
       <thead><tr>
         <th style="width:5%">#</th>
         <th style="width:32%">Name</th>
@@ -2093,7 +2183,7 @@ input.num { width: 64px; font-weight: bold; }
         <th style="width:10%">Size</th>
         <th style="width:8%">Actions</th>
       </tr></thead><tbody></tbody>
-    </table>
+    </table></div>
     <div class="row">
       <input id="snd-name" placeholder="name (e.g. Doorbell)" style="max-width: 220px">
       <input id="snd-file" type="file" accept="audio/*" style="max-width: 280px">
@@ -2275,7 +2365,7 @@ function renderPlayerPresets(p) {
     }
   }
   return (
-    '<table class="pp-table">' +
+    '<div class="tscroll"><table class="pp-table">' +
       '<thead><tr>' +
         '<th style="width:5%">#</th>' +
         '<th style="width:9%">Type</th>' +
@@ -2283,7 +2373,7 @@ function renderPlayerPresets(p) {
         '<th>URI</th>' +
         '<th style="width:8%">Actions</th>' +
       '</tr></thead><tbody>' + rows + '</tbody>' +
-    '</table>'
+    '</table></div>'
   );
 }
 
@@ -2306,9 +2396,15 @@ async function refreshPlayers() {
   for (const c of list.querySelectorAll('.player-card[data-pid]')) {
     const tun = c.querySelector('details.pc-tunables');
     const pre = c.querySelector('details.pc-presets');
+    // Typed into an empty slot but not added yet (Add on another slot
+    // re-renders the card and emptied these fields).
+    const typed = {};
+    for (const i of c.querySelectorAll('input[data-pp-new]')) {
+      if (i.value) typed[i.dataset.slot + '|' + i.dataset.field] = i.value;
+    }
     prevOpen[c.dataset.pid] = {
       tun: !!(tun && tun.open), pre: !!(pre && pre.open),
-      favs: c.querySelector('.pc-favs'),
+      favs: c.querySelector('.pc-favs'), typed,
     };
   }
   list.innerHTML = '';
@@ -2381,7 +2477,8 @@ async function refreshPlayers() {
           '<div class="pc-field">' +
             '<label>Max text length</label>' +
             '<input type="number" min="0"  data-edit="' + esc(p.id) + '" data-field="marqueeMaxLength" ' +
-                   'value="' + esc(p.marqueeMaxLength || '') + '" placeholder="default" title="0 disables marquee">' +
+                   'value="' + esc(p.marqueeMaxLength == null ? '' : p.marqueeMaxLength) + '" placeholder="default" ' +
+                   'title="0 = no marquee on this player; empty = project default">' +
           '</div>' +
           '<div class="pc-field" style="grid-column:1 / -1">' +
             '<label>Callback base URL</label>' +
@@ -2413,6 +2510,10 @@ async function refreshPlayers() {
       if (prev.pre) card.querySelector('details.pc-presets').open = true;
       if (prev.favs && prev.favs.childNodes.length) {
         card.querySelector('.pc-favs').replaceWith(prev.favs);
+      }
+      for (const i of card.querySelectorAll('input[data-pp-new]')) {
+        const v = prev.typed[i.dataset.slot + '|' + i.dataset.field];
+        if (v) i.value = v;
       }
     }
     list.appendChild(card);
@@ -2460,7 +2561,7 @@ async function refreshStations() {
 const _dirty = new Set();
 function _markDirty(e) {
   const id = e.target && e.target.id;
-  if (id && /^(pd-|c-)/.test(id)) _dirty.add(id);
+  if (id && /^(pd-|c-|ra-hosts$)/.test(id)) _dirty.add(id);
 }
 document.addEventListener('input', _markDirty);
 document.addEventListener('change', _markDirty);
@@ -2517,8 +2618,9 @@ async function refreshRemote() {
   const r = await api('GET', '/api/remote-access');
   document.getElementById('ra-url').textContent = r.url || '(off: base path E1 is empty)';
   document.getElementById('ra-status').textContent = r.status;
-  const hostsEl = document.getElementById('ra-hosts');
-  if (document.activeElement !== hostsEl) hostsEl.value = r.allowedHosts || '';
+  if (document.activeElement !== document.getElementById('ra-hosts')) {
+    setField('ra-hosts', r.allowedHosts || '');
+  }
   const b = r.blockedHost || {};
   document.getElementById('ra-blocked').innerHTML = b.host
     ? 'Last refused name: <code>' + esc(b.host) + '</code> (' + esc(b.at || '') + ')' : '';
@@ -2529,22 +2631,22 @@ async function refreshRemote() {
           (l.forwardHeaders ? ' [' + l.forwardHeaders + ']' : '')) + '</code>'
     : 'No request has come in through the HomeServer forwarding yet.';
 }
-document.getElementById('ra-save').addEventListener('click', async () => {
+document.getElementById('ra-save').addEventListener('click', guarded(async () => {
   const pw = document.getElementById('ra-pw').value;
   try { await api('PUT', '/api/remote-access', { password: pw });
         document.getElementById('ra-pw').value = ''; toast('Password set'); refreshRemote(); }
   catch (e) { toast(e.message, true); }
-});
-document.getElementById('ra-hosts-save').addEventListener('click', async () => {
+}));
+document.getElementById('ra-hosts-save').addEventListener('click', guarded(async () => {
   try { await api('PUT', '/api/remote-access', { allowedHosts: document.getElementById('ra-hosts').value });
-        toast('Host names saved'); refreshRemote(); }
+        clearDirty('ra-hosts'); toast('Host names saved'); refreshRemote(); }
   catch (e) { toast(e.message, true); }
-});
-document.getElementById('ra-clear').addEventListener('click', async () => {
+}));
+document.getElementById('ra-clear').addEventListener('click', guarded(async () => {
   if (!confirm('Remove the password? Remote access through the HomeServer is then locked.')) return;
   try { await api('PUT', '/api/remote-access', { clear: true }); toast('Remote access locked'); refreshRemote(); }
   catch (e) { toast(e.message, true); }
-});
+}));
 document.getElementById('ra-logout').addEventListener('click', async () => {
   try { await fetch(BASE + '/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' } }); }
   finally { location.href = BASE + '/'; }
@@ -2554,6 +2656,8 @@ async function refreshDiag() {
   document.getElementById('ra-logout').style.display = r.remote ? '' : 'none';
   const warn = document.getElementById('persist-warn');
   warn.style.display = r.persistCorrupt ? '' : 'none';
+  document.getElementById('stale-warn').style.display = r.notRunning ? '' : 'none';
+  document.getElementById('dup-warn').style.display = r.duplicateAdmin ? '' : 'none';
   document.getElementById('diag').innerHTML =
     'Listener port: <code>' + r.listenPort + '</code> &middot; ' +
     'Players: <code>' + r.playerCount + '</code> &middot; ' +
@@ -2590,10 +2694,32 @@ function renderMemberChips(container, checked, masterId) {
   }).join('');
 }
 
+// A double click on Add / Upload sent two requests and created two
+// records. While a button's action runs the button is disabled (a
+// disabled button gets no clicks); ``fn`` gets the button.
+function guarded(fn) {
+  return async function (ev) {
+    const b = ev.currentTarget;
+    if (b.disabled) return;
+    b.disabled = true;
+    try { await fn(b, ev); } finally { b.disabled = false; }
+  };
+}
+// The same for the buttons in the tables (one delegated handler).
+async function withButton(t, fn) {
+  const b = t.closest && t.closest('button');
+  if (!b) return fn();
+  if (b.disabled) return;
+  b.disabled = true;
+  try { return await fn(); } finally { b.disabled = false; }
+}
+
 function chipsCheckedSet(container) {
   const set = new Set();
   if (!container) return set;
-  for (const i of container.querySelectorAll('input:checked')) set.add(i.value);
+  // Not the master's box: it is ticked and locked, and after a change of
+  // master the old master would otherwise turn into a member.
+  for (const i of container.querySelectorAll('input:checked:not(:disabled)')) set.add(i.value);
   return set;
 }
 
@@ -2610,30 +2736,37 @@ async function refreshGroups() {
   for (const p of players) {
     _playerIndex[p.id] = (p.zoneName || p.name || p.ip || p.id);
   }
+  // Rebuilding the pickers must keep what the user already chose in the
+  // Add forms (a scan or the periodic refresh reset them).
   const masterSel = document.getElementById('ng-master');
+  const keepMaster = masterSel.value;
+  const keepChips = chipsCheckedSet(document.getElementById('ng-members'));
   masterSel.innerHTML = '<option value="">(pick a master)</option>' +
     players.map(p => '<option value="' + esc(p.id) + '">' + esc(_playerIndex[p.id]) + '</option>').join('');
+  if (keepMaster && _playerIndex[keepMaster]) masterSel.value = keepMaster;
   // The "Add join preset" dropdown keys off the player's UUID rather
   // than its id — the URI we build (x-rincon:RINCON_...) is the UUID
   // verbatim, and only players with a known UUID can act as a master.
   const njSel = document.getElementById('nj-master');
   if (njSel) {
+    const keepNj = njSel.value;
     const haveUuid = players.filter(p => p.uuid);
     njSel.innerHTML = '<option value="">(pick a master speaker)</option>' +
       haveUuid.map(p =>
         '<option value="' + esc(p.uuid) + '">' +
         esc(p.zoneName || p.name || p.ip || p.uuid) + '</option>'
       ).join('');
+    if (keepNj && haveUuid.some(p => p.uuid === keepNj)) njSel.value = keepNj;
   }
-  // Render the "Add" form's member chips with no master selected yet;
-  // the change-handler on #ng-master will re-render with the master
-  // chip locked + tagged whenever the user picks one.
+  // The "Add" form's member chips, with the master locked + tagged and
+  // the members the user already ticked still ticked.
   renderMemberChips(document.getElementById('ng-members'),
-                    new Set(),
-                    document.getElementById('ng-master').value);
+                    keepChips, masterSel.value);
 
-  // Now the table itself.
+  // Now the table itself - unless a member editor is open: rebuilding
+  // closed it and threw away the ticks. Save / Cancel refresh it.
   const tbody = document.querySelector('#groups tbody');
+  if (tbody.querySelector('tr[data-open="1"]')) return;
   tbody.innerHTML = '';
   const sorted = r.groups;
   sorted.forEach((g) => {
@@ -2666,7 +2799,7 @@ async function refreshGroups() {
   }
 }
 
-document.addEventListener('click', async (ev) => {
+document.addEventListener('click', (ev) => withButton(ev.target, async () => {
   const t = ev.target;
   try {
     if (t.dataset.delGroup) {
@@ -2679,6 +2812,7 @@ document.addEventListener('click', async (ev) => {
       if (!editTr) return;
       if (editTr.style.display !== 'none') {
         editTr.style.display = 'none';
+        editTr.dataset.open = '0';
         return;
       }
       const r = (await api('GET', '/api/groups')).groups;
@@ -2697,6 +2831,7 @@ document.addEventListener('click', async (ev) => {
         '<div class="row"><button class="small" data-gsave="' + esc(g.id) + '">Save</button>' +
           '<button class="small secondary" data-gcancel="' + esc(g.id) + '">Cancel</button></div>';
       editTr.style.display = '';
+      editTr.dataset.open = '1';
       // Render chips through the shared helper so the master is shown
       // tagged + locked. Re-renders on master-select change below.
       renderMemberChips(cell.querySelector('[data-gemembers]'),
@@ -2705,16 +2840,17 @@ document.addEventListener('click', async (ev) => {
     }
     if (t.dataset.gcancel) {
       const editTr = document.getElementById('gedit-' + t.dataset.gcancel);
-      if (editTr) editTr.style.display = 'none';
+      if (editTr) { editTr.style.display = 'none'; editTr.dataset.open = '0'; }
     }
     if (t.dataset.gsave) {
       const gid = t.dataset.gsave;
       const editTr = document.getElementById('gedit-' + gid);
       const master = editTr.querySelector('select[data-gemaster]').value;
-      const members = [...editTr.querySelectorAll('div[data-gemembers] input:checked')].map(i => i.value);
+      const members = [...editTr.querySelectorAll('div[data-gemembers] input:checked:not(:disabled)')].map(i => i.value);
       await api('PATCH', '/api/groups/' + encodeURIComponent(gid), { master, members });
       toast('Group saved');
       editTr.style.display = 'none';
+      editTr.dataset.open = '0';
       refreshGroups();
     }
     // Member-chip handling is done via the native <label><input> click
@@ -2722,7 +2858,7 @@ document.addEventListener('click', async (ev) => {
     // listener that syncs the .on class — no manual click toggling here,
     // otherwise we'd double-toggle and the chip looks unresponsive.
   } catch (e) { toast(e.message, true); }
-});
+}));
 
 // Sync the visual highlight on member chips whenever their hidden
 // checkbox changes — runs for clicks on either the label or the input.
@@ -2752,10 +2888,10 @@ document.addEventListener('change', (ev) => {
   }
 });
 
-document.getElementById('ng-add').addEventListener('click', async () => {
+document.getElementById('ng-add').addEventListener('click', guarded(async () => {
   const name = document.getElementById('ng-name').value.trim();
   const master = document.getElementById('ng-master').value;
-  const members = [...document.querySelectorAll('#ng-members input:checked')].map(i => i.value);
+  const members = [...document.querySelectorAll('#ng-members input:checked:not(:disabled)')].map(i => i.value);
   if (!name) return toast('Group name required', true);
   if (!master) return toast('Pick a master player', true);
   try {
@@ -2768,19 +2904,50 @@ document.getElementById('ng-add').addEventListener('click', async () => {
     toast('Group preset added');
     refreshGroups();
   } catch (e) { toast(e.message, true); }
-});
+}));
 
 // Sync group-name inline edits like presets do.
 document.addEventListener('change', async (ev) => {
   const t = ev.target;
   if (t.dataset && t.dataset.gedit && t.dataset.field) {
-    try { await api('PATCH', '/api/groups/' + encodeURIComponent(t.dataset.gedit),
-                    { [t.dataset.field]: t.value }); toast('Saved'); }
+    try { await save('PATCH', '/api/groups/' + encodeURIComponent(t.dataset.gedit),
+                     { [t.dataset.field]: t.value }); toast('Saved'); }
     catch (e) { toast(e.message, true); }
     // Re-sort after a renumber, or put the old number back on error.
-    if (t.dataset.field === 'index') await refreshGroups();
+    if (t.dataset.field === 'index') refreshWhenIdle('#groups', refreshGroups);
   }
 });
+
+// Saves still on their way: a re-sort waits for them, or it could show
+// the old value of a field that was changed a moment ago.
+const _saving = new Set();
+function save(method, path, body) {
+  const p = api(method, path, body);
+  _saving.add(p);
+  const done = () => _saving.delete(p);
+  p.then(done, done);
+  return p;
+}
+// Re-sort a table after a renumber - but not while the user is typing
+// in another of its rows (the rebuild threw away what they typed, and
+// only half of it was saved): wait until the focus leaves the table.
+function refreshWhenIdle(sel, fn) {
+  const table = document.querySelector(sel);
+  const run = async () => {
+    await Promise.allSettled(Array.from(_saving));
+    try { await fn(); } catch (e) { toast(e.message, true); }
+  };
+  const a = document.activeElement;
+  if (!table || !a || !table.contains(a) || !/^(INPUT|SELECT)$/.test(a.tagName)) return run();
+  if (table.dataset.resortPending === '1') return;
+  table.dataset.resortPending = '1';
+  table.addEventListener('focusout', function h(ev) {
+    if (ev.relatedTarget && table.contains(ev.relatedTarget)) return;
+    table.removeEventListener('focusout', h);
+    table.dataset.resortPending = '0';
+    setTimeout(run, 0);    // after the change event of the field left
+  });
+}
 
 async function refreshAll() {
   try { await refreshPlayers(); await refreshStations(); await refreshGroups();
@@ -2791,21 +2958,24 @@ async function refreshAll() {
 document.addEventListener('change', async (ev) => {
   const t = ev.target;
   if (t.dataset.edit) {
-    try { await api('PATCH', '/api/players/' + encodeURIComponent(t.dataset.edit),
-                    { [t.dataset.field]: t.value }); toast('Saved'); }
+    try { await save('PATCH', '/api/players/' + encodeURIComponent(t.dataset.edit),
+                     { [t.dataset.field]: t.value }); toast('Saved'); }
     catch (e) { toast(e.message, true); }
   }
   if (t.dataset.sedit) {
-    try { await api('PATCH', '/api/stations/' + encodeURIComponent(t.dataset.sedit),
-                    { [t.dataset.field]: t.value }); toast('Saved'); }
+    let ok = false;
+    try { await save('PATCH', '/api/stations/' + encodeURIComponent(t.dataset.sedit),
+                     { [t.dataset.field]: t.value }); toast('Saved'); ok = true; }
     catch (e) { toast(e.message, true); }
-    if (t.dataset.field === 'index') await refreshStations();
+    // Re-sort after a renumber; put the saved value back after an error.
+    if (t.dataset.field === 'index' || !ok) refreshWhenIdle('#stations', refreshStations);
   }
   if (t.dataset.sndEdit) {
-    try { await api('PATCH', '/api/sounds/' + encodeURIComponent(t.dataset.sndEdit),
-                    { [t.dataset.field]: t.value }); toast('Saved'); }
+    let ok = false;
+    try { await save('PATCH', '/api/sounds/' + encodeURIComponent(t.dataset.sndEdit),
+                     { [t.dataset.field]: t.value }); toast('Saved'); ok = true; }
     catch (e) { toast(e.message, true); }
-    if (t.dataset.field === 'index') await refreshSounds();
+    if (t.dataset.field === 'index' || !ok) refreshWhenIdle('#sounds', refreshSounds);
   }
   // Per-player preset inline edit: name OR uri changed on an already-
   // configured slot. Re-PUT the whole record (name + uri are both
@@ -2817,24 +2987,32 @@ document.addEventListener('change', async (ev) => {
     const row = t.closest('tr');
     const name = (row.querySelector('input[data-field="name"]').value || '').trim();
     const uri = (row.querySelector('input[data-field="uri"]').value || '').trim();
-    if (!name || !uri) return;  // server would error; keep silent on partial edits
+    if (!name || !uri) {
+      // Clearing a slot is the x button; an empty name or URI would only
+      // come back on the next refresh without a word.
+      toast(!name ? 'Name required (use x to clear the slot)' : 'URI required (use x to clear the slot)', true);
+      return;
+    }
     try {
-      await api('PUT', '/api/players/' + encodeURIComponent(pid) +
+      await save('PUT', '/api/players/' + encodeURIComponent(pid) +
                        '/presets/' + encodeURIComponent(slot),
                 { name, uri });
       toast('Saved');
     } catch (e) { toast(e.message, true); }
   }
 });
-document.addEventListener('click', async (ev) => {
+document.addEventListener('click', (ev) => withButton(ev.target, async () => {
   const t = ev.target;
   try {
     if (t.dataset.delPlayer) {
-      if (!confirm('Remove player? Scans will not add it again; to bring it back, add it by IP.')) return;
+      if (!confirm('Remove player? Scans will not add it again; to bring it back, add it by IP. ' +
+                   'Group presets it is master of get a new master, or are removed when no member is left.')) return;
       await api('DELETE', '/api/players/' + encodeURIComponent(t.dataset.delPlayer));
       refreshAll();
     }
     if (t.dataset.delStation) {
+      // Its music-service metadata cannot be typed back in by hand.
+      if (!confirm('Remove preset? KNX addresses that start it by number or name stop working.')) return;
       await api('DELETE', '/api/stations/' + encodeURIComponent(t.dataset.delStation));
       refreshAll();
     }
@@ -2906,7 +3084,7 @@ document.addEventListener('click', async (ev) => {
       refreshPlayers();
     }
   } catch (e) { toast(e.message, true); }
-});
+}));
 
 async function toggleFavorites(pid, btn) {
   const container = document.getElementById('favs-' + pid);
@@ -2986,7 +3164,7 @@ async function toggleFavorites(pid, btn) {
   }
   container.innerHTML = html;
 }
-document.getElementById('np-add').addEventListener('click', async () => {
+document.getElementById('np-add').addEventListener('click', guarded(async () => {
   const name = document.getElementById('np-name').value.trim();
   const ip = document.getElementById('np-ip').value.trim();
   const mac = document.getElementById('np-mac').value.trim();
@@ -2998,12 +3176,12 @@ document.getElementById('np-add').addEventListener('click', async () => {
     document.getElementById('np-mac').value = '';
     refreshAll();
   } catch (e) { toast(e.message, true); }
-});
-document.getElementById('np-scan').addEventListener('click', async () => {
+}));
+document.getElementById('np-scan').addEventListener('click', guarded(async () => {
   try { const r = await api('POST', '/api/players/discover'); toast('Found ' + r.discovered + ' players'); refreshAll(); }
   catch (e) { toast(e.message, true); }
-});
-document.getElementById('ns-add').addEventListener('click', async () => {
+}));
+document.getElementById('ns-add').addEventListener('click', guarded(async () => {
   const name = document.getElementById('ns-name').value.trim();
   const uri = document.getElementById('ns-uri').value.trim();
   if (!name || !uri) return toast('name and URI required', true);
@@ -3013,8 +3191,8 @@ document.getElementById('ns-add').addEventListener('click', async () => {
     document.getElementById('ns-uri').value = '';
     refreshAll();
   } catch (e) { toast(e.message, true); }
-});
-document.getElementById('nj-add').addEventListener('click', async () => {
+}));
+document.getElementById('nj-add').addEventListener('click', guarded(async () => {
   const name = document.getElementById('nj-name').value.trim();
   const sel = document.getElementById('nj-master');
   const masterUuid = sel.value;
@@ -3033,7 +3211,7 @@ document.getElementById('nj-add').addEventListener('click', async () => {
     document.getElementById('nj-name').value = '';
     refreshAll();
   } catch (e) { toast(e.message, true); }
-});
+}));
 // Read a File as base64 in a single non-blocking step. FileReader is
 // the only cross-browser way to get bytes out of a <input type="file">.
 let _soundMaxBytes = 0;
@@ -3050,7 +3228,7 @@ function fileToBase64(file) {
     r.readAsDataURL(file);
   });
 }
-document.getElementById('snd-upload').addEventListener('click', async () => {
+document.getElementById('snd-upload').addEventListener('click', guarded(async () => {
   const name = document.getElementById('snd-name').value.trim();
   const fileInput = document.getElementById('snd-file');
   const file = fileInput.files && fileInput.files[0];
@@ -3071,8 +3249,8 @@ document.getElementById('snd-upload').addEventListener('click', async () => {
     setTimeout(() => { stateEl.textContent = ''; }, 2000);
     refreshSounds();
   } catch (e) { stateEl.textContent = ''; toast(e.message, true); }
-});
-document.getElementById('pd-save').addEventListener('click', async () => {
+}));
+document.getElementById('pd-save').addEventListener('click', guarded(async () => {
   const body = {
     pollInterval: parseInt(document.getElementById('pd-poll').value, 10) || 0,
     subTimeout:   parseInt(document.getElementById('pd-sub').value,  10) || 0,
@@ -3087,8 +3265,8 @@ document.getElementById('pd-save').addEventListener('click', async () => {
     setTimeout(() => { document.getElementById('pd-state').textContent = ''; }, 2000);
     refreshPlayerDefaults();
   } catch (e) { toast(e.message, true); }
-});
-document.getElementById('c-save').addEventListener('click', async () => {
+}));
+document.getElementById('c-save').addEventListener('click', guarded(async () => {
   const body = {
     clientId: document.getElementById('c-id').value.trim(),
     redirectBase: document.getElementById('c-redirect').value.trim(),
@@ -3097,8 +3275,14 @@ document.getElementById('c-save').addEventListener('click', async () => {
   if (sec && sec !== '(set)') body.clientSecret = sec;
   try { await api('PUT', '/api/cloud', body); clearDirty('c-'); toast('Saved'); refreshAll(); }
   catch (e) { toast(e.message, true); }
-});
+}));
 document.getElementById('c-authorize').addEventListener('click', () => {
+  // Leaving the page with unsaved settings authorized with the old ones,
+  // and without a Client ID the user landed on a bare JSON error.
+  if (Array.from(_dirty).some(id => id.startsWith('c-')))
+    return toast('Save the cloud settings first', true);
+  if (!document.getElementById('c-id').value.trim())
+    return toast('Fill in and save the Client ID first', true);
   location.href = BASE + '/oauth/start';
 });
 
@@ -3615,9 +3799,24 @@ class _AdminHandler(BaseHTTPRequestHandler):
         # would otherwise surface as a 500 instead of a clear 400.
         return body if isinstance(body, dict) else None
 
+    def _refuse_if_not_running(self):
+        """The block behind this server stopped ticking: refuse changes
+        (they could not be saved) instead of accepting them silently."""
+        admin = self.server.admin
+        stale = getattr(admin, "_is_stale", None)
+        if callable(stale) and stale():
+            self._err(503, "ADMIN_NOT_RUNNING",
+                      "The Sonos Admin block is not running (removed from the "
+                      "project, or it failed to start): changes cannot be saved. "
+                      "Check the block in the GPA, or restart the HomeServer.")
+            return True
+        return False
+
     def _read_mutation_body(self):
         """Content-Type gate + JSON parse for POST/PUT/PATCH. Sends the
         error response itself and returns None on failure."""
+        if self._refuse_if_not_running():
+            return None
         if not self._json_content_type_ok():
             self._err(415, "UNSUPPORTED_MEDIA_TYPE",
                       "Content-Type must be application/json")
@@ -3808,6 +4007,8 @@ class _AdminHandler(BaseHTTPRequestHandler):
             path = self._prepare()
             if path is None:
                 return
+            if self._refuse_if_not_running():
+                return
             m = re.match(r"^/api/players/(.+)/presets/(\d+)$", path)
             if m:
                 pid = urllib.parse.unquote(m.group(1))
@@ -3985,6 +4186,9 @@ class LogicModule:
         self._legacy_to_clear = False
         self._has_error = False
         self._error_code = ""
+        # Last on_init / Tick of this block (monotonic); 0 = not started.
+        self._init_at = 0.0
+        self._alive_at = 0.0
         # HS HTTPS forwarding (inputs of type base_path/destination_port).
         self.web_base_path = WEB_BASE_PATH_DEFAULT
         self.web_dest_port = ADMIN_PORT_DEFAULT
@@ -4053,6 +4257,10 @@ class LogicModule:
         # Register this instance for cross-LBS access (Player / Sound
         # resolve their Host through it) — independent of the web UI.
         _admin_instance_ref["instance"] = self
+        # Should there ever be two Admin module copies, Player and Sound
+        # blocks ask the one that started last (see _admin_modules there).
+        _admin_instance_ref["at"] = time.monotonic()
+        self._init_at = self._alive_at = time.monotonic()
 
         # Arm the discovery tick in every case: it also runs the HTTP
         # watchdog, which retries a failed bind (port still held by the
@@ -4092,6 +4300,8 @@ class LogicModule:
     def on_timer(self, timer):
         if timer["Tick"].changed:
             self.fw.set_timer("Tick", self._auto_discover_s)
+            self._alive_at = time.monotonic()
+            self._check_duplicate_admin()
             self._spawn_discovery()
             # Watchdog: if the HTTP server thread died (BaseHTTPServer
             # can exit on certain socket errors — FD exhaustion, OOM
@@ -4319,6 +4529,44 @@ class LogicModule:
         self._publish_admin_url(bound)
         self._publish_remote_status()
 
+    def _is_stale(self):
+        """True when this block has stopped ticking (removed from the
+        project, or its new on_init failed) while the web server it
+        started is still answering. Changes made through it would only
+        live in memory and be gone after a reboot."""
+        alive = getattr(self, "_alive_at", 0.0)
+        if not alive:
+            return False        # never started (tests, early requests)
+        limit = max(900, 3 * int(getattr(self, "_auto_discover_s", 300) or 300))
+        return time.monotonic() - alive > limit
+
+    def _check_duplicate_admin(self):
+        """Two Sonos Admin blocks share one registry but each has its
+        own stores, so at a restart the one that loads last brings back
+        its older copy (renames revert, removed players return). Only
+        one Admin block belongs in a project. An instance counts as a
+        second block when it ticked at least twice since this one
+        started: the instance a project upload replaced does not tick
+        any more. Node context."""
+        now = time.monotonic()
+        beats = _admin_beats
+        mine = beats.setdefault(id(self), [])
+        mine.append(now)
+        del mine[:-2]
+        limit = 3 * max(60, int(self._auto_discover_s or 300)) + 60
+        others = 0
+        for key in list(beats):
+            stamps = beats[key]
+            if not stamps or now - stamps[-1] > limit:
+                beats.pop(key, None)
+                continue
+            if key != id(self) and len(stamps) >= 2 and stamps[-2] > self._init_at:
+                others += 1
+        if others:
+            self._write_error("DUPLICATE_ADMIN")
+        else:
+            self._clear_error("DUPLICATE_ADMIN")
+
     # ----- HTTP server lifecycle ------------------------------------------
 
     def _adopt_live_server(self):
@@ -4334,6 +4582,7 @@ class LogicModule:
         return _http_holder.get("port") or None
 
     def _start_server(self, preferred_port):
+        _retire_foreign_server("admin_http")
         adopted = self._adopt_live_server()
         if adopted:
             return adopted
@@ -4379,6 +4628,7 @@ class LogicModule:
         self.server_thread.start()
         bound = server.server_address[1] if port == 0 else port
         _http_holder.update(server=server, thread=self.server_thread, port=bound)
+        _register_server("admin_http", server)
         return bound
 
     def _reclaim_dest_port(self):
@@ -4446,6 +4696,7 @@ class LogicModule:
                 dead.server_close()
             except Exception:
                 pass
+        _retire_foreign_server("admin_tile")
         try:
             server = _BoundedHTTPServer(("0.0.0.0", HS_TILE_PORT), _TileRedirectHandler)
         except OSError:
@@ -4455,6 +4706,7 @@ class LogicModule:
                                   name="sonos-admin-tile", daemon=True)
         thread.start()
         _tile_holder.update(server=server, thread=thread)
+        _register_server("admin_tile", server)
         return "port {}".format(HS_TILE_PORT)
 
     def _publish_tile_state(self):
@@ -4528,8 +4780,8 @@ class LogicModule:
             self.debug.set("Discovered", float(n))
         # KNX-friendly outputs: newline-separated ip;uuid;model + count.
         text = "\n".join("{};{};{}".format(d["ip"], d["uuid"], d["model"]) for d in discovered)
-        self.fw.set_output("DiscoveredPlayers", text.encode("iso-8859-15", "replace"))
-        self.fw.set_output("LastDiscoveryCount", float(n))
+        self._set_out("DiscoveredPlayers", text.encode("iso-8859-15", "replace"))
+        self._set_out("LastDiscoveryCount", float(n))
         self._publish_counters()
         # Snapshot to retentive stores so a HomeServer restart inherits
         # the most recent discovery state. Discovery only ever adds /
@@ -4537,16 +4789,26 @@ class LogicModule:
         # safe to persist.
         self._persist()
 
+    def _set_out(self, key, value):
+        """Send-by-change (as the help promises): HSL3 itself sends every
+        set_output, and these were re-sent after each scan (every 5
+        minutes) and each change in the web UI. Node context only."""
+        cache = self.__dict__.setdefault("_out_cache", {})
+        if key in cache and cache[key] == value:
+            return
+        cache[key] = value
+        self.fw.set_output(key, value)
+
     def _publish_counters(self):
         with _registry_lock:
             np = len(_players)
             ns = len(_stations)
             ng = len(_groups)
             authed = _cloud_authorized()
-        self.fw.set_output("PlayerCount", float(np))
-        self.fw.set_output("StationCount", float(ns))
-        self.fw.set_output("GroupCount", float(ng))
-        self.fw.set_output("CloudAuthorized", 1 if authed else 0)
+        self._set_out("PlayerCount", float(np))
+        self._set_out("StationCount", float(ns))
+        self._set_out("GroupCount", float(ng))
+        self._set_out("CloudAuthorized", 1 if authed else 0)
         if self.debug is not None:
             self.debug.set("Players", float(np))
             self.debug.set("Presets", float(ns))
@@ -4843,6 +5105,7 @@ class LogicModule:
         if snap is None:
             return
         core_json, uploaded, sound_sig = snap
+        failed = ""
         if core_json != self._persisted_core:
             try:
                 self.fw.set_store(
@@ -4851,6 +5114,7 @@ class LogicModule:
                 )
                 self._persisted_core = core_json
             except Exception as exc:  # noqa: BLE001
+                failed = "registry"
                 try:
                     self.logger.warning("Persist set_store failed: %s", exc)
                 except Exception:
@@ -4876,10 +5140,26 @@ class LogicModule:
                 )
                 self._persisted_sound_sig = sound_sig
             except Exception as exc:  # noqa: BLE001
+                failed = failed or "sounds"
                 try:
                     self.logger.warning("Persist sounds failed: %s", exc)
                 except Exception:
                     pass
+        # A write that fails (store full, flash error) must not only go
+        # to the log: the UI keeps working from memory and everything
+        # since the last good write would be gone after a reboot. The
+        # next call retries (the saved signature did not move on) and
+        # clears the error once the write works.
+        if failed:
+            self._persist_failures = getattr(self, "_persist_failures", 0) + 1
+            self._write_error("PERSIST_FAILED: " + failed)
+            if self.debug is not None:
+                try:
+                    self.debug.set("Persist failures", float(self._persist_failures))
+                except Exception:  # noqa: BLE001
+                    pass
+        else:
+            self._clear_error("PERSIST_FAILED")
 
     def _sync_async(self):
         """Convenience for HTTP-thread mutations: re-publish counters AND
@@ -4890,20 +5170,49 @@ class LogicModule:
             self._persist(user_change=True)
         self.fw.run_in_context(_do, ())
 
+    # Which problem LastError shows when several are active: a registry
+    # that is not being saved outranks a port or a scan problem.
+    _ERROR_RANK = ("PERSIST_CORRUPT", "PERSIST_FAILED", "DUPLICATE_ADMIN",
+                   "PORT_BIND_FAILED", "DISCOVERY")
+
     def _write_error(self, msg):
-        self._has_error = True
-        self._error_code = msg
-        self.fw.set_output("LastError", msg.encode("iso-8859-15", "replace"))
+        """Node context. Every active problem is kept by its code (the
+        part before ':'); LastError shows the most important one. With a
+        single slot a scan error overwrote PERSIST_CORRUPT and the next
+        good scan cleared LastError while saving was still switched off."""
+        errs = self.__dict__.setdefault("_errors", {})
+        errs[msg.split(":", 1)[0].strip()] = msg
+        self._show_error()
 
     def _clear_error(self, source):
         """LastError is "empty when healthy" — cleared once the thing
         that failed works again. Only that thing may clear it: a good
         discovery scan says nothing about a port that is still taken or
         a saved registry that could not be read."""
-        if self._has_error and self._error_code.startswith(source):
+        errs = self.__dict__.setdefault("_errors", {})
+        if errs.pop(source, None) is not None:
+            self._show_error()
+
+    def _show_error(self):
+        errs = self.__dict__.setdefault("_errors", {})
+        rank = self._ERROR_RANK
+
+        def order(code):
+            return rank.index(code) if code in rank else len(rank)
+        if errs:
+            msg = errs[min(errs, key=order)]
+            self._has_error = True
+            self._error_code = msg
+        else:
+            msg = ""
             self._has_error = False
             self._error_code = ""
-            self.fw.set_output("LastError", b"")
+        self._set_out("LastError", msg.encode("iso-8859-15", "replace"))
+        if self.debug is not None:
+            try:
+                self.debug.set("Active errors", ", ".join(sorted(errs)) or "-")
+            except Exception:  # noqa: BLE001
+                pass
 
     def _decode(self, value):
         if value is None:
@@ -4924,6 +5233,8 @@ class LogicModule:
                 "groupCount": len(_groups),
                 "cloudAuthorized": _cloud_authorized(),
                 "persistCorrupt": bool(self._envelope_corrupt),
+                "notRunning": bool(self._is_stale()),
+                "duplicateAdmin": "DUPLICATE_ADMIN" in self.__dict__.get("_errors", {}),
                 "lastError": self._error_code if self._has_error else "",
                 "lastDiscoveryAt": (time.strftime("%Y-%m-%dT%H:%M:%S",
                                                   time.localtime(self._last_discovery_at))
@@ -5004,10 +5315,27 @@ class LogicModule:
             # silently wipe its per-player presets, custom name and
             # tunables.
             existing = _players.get(new_id)
+            if existing is not None and not _same_speaker(existing, uuid, mac, ip):
+                # The id is held by another speaker: an IP-keyed record
+                # (added while that speaker was off) whose speaker has
+                # moved to another address since. Updating it renamed
+                # and moved that speaker; add this one under its own id.
+                existing = None
+                base, n = new_id, 1
+                while new_id in _players:
+                    new_id = "{}_{}".format(base, n)
+                    n += 1
             if existing is None:
                 for r in _players.values():
                     if ((uuid and r.get("uuid") == uuid)
                             or (mac and _norm_mac(r.get("mac") or "") == mac)):
+                        existing = r
+                        break
+            if existing is None and ip and not uuid and not mac:
+                # Nothing to identify it by but the address: the record
+                # that has this address now is the same speaker.
+                for r in _players.values():
+                    if r.get("ip") == ip:
                         existing = r
                         break
             if existing is not None:
@@ -5090,11 +5418,18 @@ class LogicModule:
                                ("httpTimeout",      2),
                                ("marqueeMaxLength", 4)):
                 if key in body:
+                    raw = body[key]
                     try:
-                        v = int(body[key] or 0)
+                        v = int(raw or 0)
                     except (TypeError, ValueError):
                         raise ValueError("{} must be a number".format(key))
-                    if v <= 0:
+                    if (key == "marqueeMaxLength" and v == 0
+                            and str(raw).strip() not in ("", "None")):
+                        # Max text length: an explicit 0 = no marquee on
+                        # this player (the UI promises "0 disables");
+                        # an empty field = back to the project default.
+                        rec[key] = 0
+                    elif v <= 0:
                         rec.pop(key, None)
                     else:
                         rec[key] = max(floor, v)
@@ -5215,12 +5550,18 @@ class LogicModule:
             if cur is None:
                 raise ValueError("unknown station id")
             rec = dict(cur)      # validate on a copy, commit at the end
+            # Same rules as adding: a preset without a name or URI
+            # cannot be started (StartRadio would fail without a word).
             if "name" in body:
                 rec["name"] = (body["name"] or "").strip()
+                if not rec["name"]:
+                    raise ValueError("name cannot be empty")
             if "metadata" in body:
                 rec["metadata"] = body["metadata"] or ""
             if "uri" in body:
                 rec["uri"] = (body["uri"] or "").strip()
+                if not rec["uri"]:
+                    raise ValueError("URI cannot be empty")
             if "index" in body:
                 try:
                     idx = int(body["index"])
@@ -5229,7 +5570,8 @@ class LogicModule:
                 if idx <= PER_PLAYER_PRESET_SLOTS:
                     raise ValueError("global preset numbers start at {}".format(
                         PER_PLAYER_PRESET_SLOTS + 1))
-                _set_num(_stations, cur, idx - PER_PLAYER_PRESET_SLOTS)
+                _set_num(_stations, cur, idx - PER_PLAYER_PRESET_SLOTS,
+                         PER_PLAYER_PRESET_SLOTS)
                 rec["num"] = cur["num"]
             cur.clear()
             cur.update(rec)

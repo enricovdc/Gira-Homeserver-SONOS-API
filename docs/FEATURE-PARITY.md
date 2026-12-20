@@ -2,10 +2,10 @@
 
 Every user-facing function the integration exposes, and where it lives
 in the HSL3 modules. Refreshed against the modules shipped in this
-repo: **LBS 22000 Sonos Player** v1.1.8 with 25 inputs / 28 outputs
-and one retentive store, **LBS 22001 Sonos Admin** v1.1.11 with 8
+repo: **LBS 22000 Sonos Player** v1.1.9 with 25 inputs / 28 outputs
+and one retentive store, **LBS 22001 Sonos Admin** v1.1.12 with 8
 inputs / 8 outputs (envelope store `PersistedRegistry` +
-`PersistedSounds`), and **LBS 22002 Sonos Sound Enhancement** v1.1.5
+`PersistedSounds`), and **LBS 22002 Sonos Sound Enhancement** v1.1.6
 (optional companion) with 16 inputs / 20 outputs and no persistent
 state.
 
@@ -29,7 +29,7 @@ as in the Sonos app. Volume and mute stay on this player.
 | Set absolute volume | `SetVolume` (E9) | Numeric 0–100 |
 | Volume up by step | `VolUp` (E10) | One `SetRelativeVolume(+VolStep)` call; the player answers with the new volume. Older firmware that rejects it falls back to GetVolume + SetVolume |
 | Volume down by step | `VolDown` (E11) | Same, with `-VolStep`. Steps that arrive while the speaker is still busy are added up into one call (+2 +2 +2 → +6) |
-| DPT 1.008 Up/Down rocker | `VolUpDown` (E12) | Value-driven. 1 = volume up by `VolStep`, 0 = volume down. |
+| One-GA volume rocker (DPT 1.007 Step) | `VolUpDown` (E12) | Value-driven. 1 = volume up by `VolStep`, 0 = volume down. DPT 1.008 Up/Down is inverted (0 = up). |
 | Set mute (state) | `SetMute` (E13) | **Value-driven** 0/1 — pair with a KNX switch GA that carries the desired state. The Mute output mirrors the actual state. |
 | Mute toggle (button) | `MuteToggle` (E14) | **Rising-edge only** — each write of 1 reads the current mute state and flips it. For a KNX push button that always sends value 1 on press. Use `SetMute` instead for a regular switch that sends both 0 and 1. |
 | Set shuffle on / off | `SetShuffle` (E15) | Composed with `SetRepeat` into Sonos `PlayMode`; changing one input preserves the other |
@@ -197,7 +197,7 @@ overrides via the same `get_player_tunables(spec)` lookup.
 | Function | Location | Notes |
 | --- | --- | --- |
 | Initial SUBSCRIBE | `_subscribe_or_renew` called from `_maintain_subscriptions` | First Tick after `on_init` issues subscriptions for AVTransport + RenderingControl |
-| Auto-renew before timeout | Same | Renews when `(exp - now) < renew_threshold_s` (= `SubTimeout / 6`, min 30 s) |
+| Auto-renew before timeout | Same | Renews when `(exp - now) < renew_threshold_s` (= max(30 s, `SubTimeout / 6`, PollInterval + 2·HttpTimeout + 10 s)); SubTimeout is raised to at least 2 × that tick + 60 s |
 | Re-bootstrap on a failed renew (412 after player reboot, other ≥400, no answer) | Same | Discards SID, falls through to initial SUBSCRIBE. Subscriptions are also redone when a player becomes reachable again |
 | NOTIFY listener | Shared class-level HTTP server, default port 8081 | `_ensure_listener_started`; falls back to 8082, 8083, then an OS-assigned port; only if all fail it disables event push and continues polling-only |
 | NOTIFY routing by player | `_instances_by_host` registry keyed on the raw Host spec (typically a UUID) | DHCP renumbering doesn't break routing — the spec stays stable |

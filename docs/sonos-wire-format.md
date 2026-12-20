@@ -84,7 +84,9 @@ The error code is written to the `LastError` output as a string
 answer). Codes 714 / 716 / 402 / 501 / 800 indicate the player
 rejected our metadata format and trigger the metadata-fallback ladder
 in `_action_start_radio` (direct-stream presets without captured
-metadata only).
+metadata only). The ladder is silent: a rejected first attempt is not
+written to `LastError`; `RADIO_START_FAILED` appears only when both
+attempts fail.
 
 ## Status-poll responses
 
@@ -114,7 +116,9 @@ with tcpdump can be matched against `_maintain_subscriptions` /
 `<callbackBase>` is the Admin's *CallbackBase* setting, or by default
 `http://<HS LAN IP>:<notify port>` (port 8081 unless taken).
 `<host-spec>` is the block's URL-encoded `Host` input (typically the
-UUID). `<SubTimeout>` is the Admin's *SubTimeout* setting (default 1800).
+UUID). `<SubTimeout>` is the Admin's *SubTimeout* setting (default 1800),
+raised to at least 2 × tick + 60 s, where tick = PollInterval +
+2 × HttpTimeout + 10 s, so a subscription always outlives two ticks.
 
 ----------------------------------------------------------------
 1) Initial SUBSCRIBE — AVTransport
@@ -152,8 +156,9 @@ SID kept in `_sid_rc`.
 3) RENEW (on a Tick, shortly before expiry)
 ----------------------------------------------------------------
 
-Sent on the next Tick once less than SubTimeout / 6 (min 30 s) remains
-— with the default 1800 s that is roughly every 25 minutes. Same
+Sent on the next Tick once less than max(30 s, SubTimeout / 6, tick)
+remains (tick = PollInterval + 2 × HttpTimeout + 10 s) — with the
+defaults (1800 / 60 / 5) that is roughly every 25 minutes. Same
 Host/Port/Path as the initial SUBSCRIBE for the matching service, but
 instead of CALLBACK + NT:
 

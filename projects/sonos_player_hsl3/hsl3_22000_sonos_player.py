@@ -16,6 +16,7 @@ import random
 import re
 import socket
 import sys
+import types
 import threading
 import time
 import urllib.parse
@@ -426,24 +427,57 @@ def _xml_escape(s):
              .replace("'", "&apos;"))
 
 
+def _admin_modules(spec=None):
+    """The Sonos Admin module copies in sys.modules, best first. There is
+    normally one. Should there ever be more (an LBS update loaded next
+    to the old copy), the copy that knows this player comes first, then
+    the one whose block started last. Some lookups used to answer from
+    whichever copy came first (tunables, preset numbers) while others
+    skipped to a copy that knew the player, so one block could mix two
+    registries."""
+    found = []
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None:
+            continue
+        if "sonos_admin" in mod_name or "hsl3_22001" in mod_name:
+            found.append(mod)
+    if len(found) < 2:
+        return found
+
+    def score(mod):
+        knows = 0
+        if spec:
+            fn = getattr(mod, "get_player_record", None)
+            try:
+                knows = 1 if callable(fn) and fn(spec) else 0
+            except Exception:  # noqa: BLE001
+                knows = 0
+        try:
+            ref = getattr(mod, "_admin_instance_ref", None) or {}
+            live = 1 if ref.get("instance") is not None else 0
+            at = float(ref.get("at") or 0.0)
+        except Exception:  # noqa: BLE001
+            live, at = 0, 0.0
+        return (knows, live, at)
+    found.sort(key=score, reverse=True)     # stable: ties keep load order
+    return found
+
+
 def _admin_player_record(spec):
     """Ask the Admin LBS for the full registry record for a player
     identified by spec (IP / MAC / UUID / custom name). Returns None
     when Admin isn't loaded or doesn't know this player."""
     if not spec:
         return None
-    for mod_name, mod in list(sys.modules.items()):
-        if mod is None:
-            continue
-        if "sonos_admin" in mod_name or "hsl3_22001" in mod_name:
-            fn = getattr(mod, "get_player_record", None)
-            if callable(fn):
-                try:
-                    rec = fn(spec)
-                    if rec:
-                        return rec
-                except Exception:
-                    pass
+    for mod in _admin_modules(spec):
+        fn = getattr(mod, "get_player_record", None)
+        if callable(fn):
+            try:
+                rec = fn(spec)
+                if rec:
+                    return rec
+            except Exception:
+                pass
     return None
 
 
@@ -454,18 +488,15 @@ def _lookup_group_via_admin(spec):
     fires to look up which players form the group."""
     if spec is None:
         return None
-    for mod_name, mod in list(sys.modules.items()):
-        if mod is None:
-            continue
-        if "sonos_admin" in mod_name or "hsl3_22001" in mod_name:
-            fn = getattr(mod, "get_group", None)
-            if callable(fn):
-                try:
-                    rec = fn(spec)
-                    if rec:
-                        return rec
-                except Exception:
-                    pass
+    for mod in _admin_modules(None):
+        fn = getattr(mod, "get_group", None)
+        if callable(fn):
+            try:
+                rec = fn(spec)
+                if rec:
+                    return rec
+            except Exception:
+                pass
     return None
 
 
@@ -475,18 +506,15 @@ def _admin_player_tunables(spec):
     top of the project-wide defaults. Falls back to an empty dict
     when the Admin LBS isn't on the canvas — `_reload_config` then
     uses the hard-coded floors (60 / 1800 / 5)."""
-    for mod_name, mod in list(sys.modules.items()):
-        if mod is None:
-            continue
-        if "sonos_admin" in mod_name or "hsl3_22001" in mod_name:
-            fn = getattr(mod, "get_player_tunables", None)
-            if callable(fn):
-                try:
-                    d = fn(spec)
-                    if isinstance(d, dict):
-                        return d
-                except Exception:
-                    pass
+    for mod in _admin_modules(spec):
+        fn = getattr(mod, "get_player_tunables", None)
+        if callable(fn):
+            try:
+                d = fn(spec)
+                if isinstance(d, dict):
+                    return d
+            except Exception:
+                pass
     return {}
 
 
@@ -494,18 +522,15 @@ def _admin_player_defaults():
     """Pull the Admin LBS's project-wide player tunable defaults.
     Kept for tests that exercise the global-fallback layer directly;
     runtime configuration goes through ``_admin_player_tunables``."""
-    for mod_name, mod in list(sys.modules.items()):
-        if mod is None:
-            continue
-        if "sonos_admin" in mod_name or "hsl3_22001" in mod_name:
-            fn = getattr(mod, "get_player_defaults", None)
-            if callable(fn):
-                try:
-                    d = fn()
-                    if isinstance(d, dict):
-                        return d
-                except Exception:
-                    pass
+    for mod in _admin_modules(None):
+        fn = getattr(mod, "get_player_defaults", None)
+        if callable(fn):
+            try:
+                d = fn()
+                if isinstance(d, dict):
+                    return d
+            except Exception:
+                pass
     return {}
 
 
@@ -516,22 +541,19 @@ def _lookup_station_via_admin(idx_or_name, player_spec=None):
     ``player_spec`` is supplied per-player presets (slots 1..10) win
     over global library lookups; global presets shift to indices
     11..(10 + globalCount)."""
-    for mod_name, mod in list(sys.modules.items()):
-        if mod is None:
-            continue
-        if "sonos_admin" in mod_name or "hsl3_22001" in mod_name:
-            fn = getattr(mod, "get_station", None)
-            if callable(fn):
+    for mod in _admin_modules(player_spec):
+        fn = getattr(mod, "get_station", None)
+        if callable(fn):
+            try:
                 try:
-                    try:
-                        rec = fn(idx_or_name, player_spec)
-                    except TypeError:
-                        # Older Admin without per-player presets.
-                        rec = fn(idx_or_name)
-                    if rec and rec.get("uri"):
-                        return rec
-                except Exception:
-                    pass
+                    rec = fn(idx_or_name, player_spec)
+                except TypeError:
+                    # Older Admin without per-player presets.
+                    rec = fn(idx_or_name)
+                if rec and rec.get("uri"):
+                    return rec
+            except Exception:
+                pass
     return None
 
 
@@ -541,28 +563,25 @@ def _admin_sound_record(idx_or_name, speaker_ip=None):
     the StreamUrl and a display Name) without two Admin calls. Returns
     None when Admin isn't loaded, the sound doesn't exist, or the
     Admin HTTP server hasn't bound a port yet."""
-    for mod_name, mod in list(sys.modules.items()):
-        if mod is None:
+    for mod in _admin_modules(None):
+        get_url = getattr(mod, "get_sound_url", None)
+        get_rec = getattr(mod, "get_sound", None)
+        ref = getattr(mod, "_admin_instance_ref", None)
+        if not (callable(get_url) and callable(get_rec) and ref):
             continue
-        if "sonos_admin" in mod_name or "hsl3_22001" in mod_name:
-            get_url = getattr(mod, "get_sound_url", None)
-            get_rec = getattr(mod, "get_sound", None)
-            ref = getattr(mod, "_admin_instance_ref", None)
-            if not (callable(get_url) and callable(get_rec) and ref):
+        try:
+            inst = ref.get("instance")
+            if inst is None:
                 continue
-            try:
-                inst = ref.get("instance")
-                if inst is None:
-                    continue
-                port = getattr(inst, "listener_port", 0) or 0
-                lan_ip = _get_local_lan_ip(speaker_ip)
-                url = get_url(idx_or_name, lan_ip, port)
-                if not url:
-                    continue
-                rec = get_rec(idx_or_name) or {}
-                return {"name": rec.get("name", ""), "url": url}
-            except Exception:
-                pass
+            port = getattr(inst, "listener_port", 0) or 0
+            lan_ip = _get_local_lan_ip(speaker_ip)
+            url = get_url(idx_or_name, lan_ip, port)
+            if not url:
+                continue
+            rec = get_rec(idx_or_name) or {}
+            return {"name": rec.get("name", ""), "url": url}
+        except Exception:
+            pass
     return None
 
 
@@ -572,21 +591,18 @@ def _admin_station_count(player_spec=None):
     library count. Without: just the global count (legacy). Returns
     0 when Admin isn't loaded so PresetNextPrev surfaces NO_PRESETS
     instead of dividing by zero."""
-    for mod_name, mod in list(sys.modules.items()):
-        if mod is None:
-            continue
-        if "sonos_admin" in mod_name or "hsl3_22001" in mod_name:
-            fn = getattr(mod, "get_station_count", None)
-            if callable(fn):
+    for mod in _admin_modules(player_spec):
+        fn = getattr(mod, "get_station_count", None)
+        if callable(fn):
+            try:
                 try:
-                    try:
-                        n = fn(player_spec)
-                    except TypeError:
-                        n = fn()
-                    if isinstance(n, int):
-                        return n
-                except Exception:
-                    pass
+                    n = fn(player_spec)
+                except TypeError:
+                    n = fn()
+                if isinstance(n, int):
+                    return n
+            except Exception:
+                pass
     return 0
 
 
@@ -595,31 +611,28 @@ def _admin_station_indices(player_spec=None):
     Used by PresetNextPrev so the cycle skips empty per-player slots —
     a player with slots 1 + 4 configured cycles 1 → 4 → 11 → 12 → ...
     and back. Returns [] when Admin isn't loaded."""
-    for mod_name, mod in list(sys.modules.items()):
-        if mod is None:
-            continue
-        if "sonos_admin" in mod_name or "hsl3_22001" in mod_name:
-            fn = getattr(mod, "get_station_indices", None)
-            if callable(fn):
+    for mod in _admin_modules(player_spec):
+        fn = getattr(mod, "get_station_indices", None)
+        if callable(fn):
+            try:
+                out = fn(player_spec)
+                if isinstance(out, list):
+                    return [int(i) for i in out]
+            except Exception:
+                pass
+        # Fallback for older Admin without get_station_indices:
+        # synthesize 1..count.
+        cnt_fn = getattr(mod, "get_station_count", None)
+        if callable(cnt_fn):
+            try:
                 try:
-                    out = fn(player_spec)
-                    if isinstance(out, list):
-                        return [int(i) for i in out]
-                except Exception:
-                    pass
-            # Fallback for older Admin without get_station_indices:
-            # synthesize 1..count.
-            cnt_fn = getattr(mod, "get_station_count", None)
-            if callable(cnt_fn):
-                try:
-                    try:
-                        n = cnt_fn(player_spec)
-                    except TypeError:
-                        n = cnt_fn()
-                    if isinstance(n, int) and n > 0:
-                        return list(range(1, n + 1))
-                except Exception:
-                    pass
+                    n = cnt_fn(player_spec)
+                except TypeError:
+                    n = cnt_fn()
+                if isinstance(n, int) and n > 0:
+                    return list(range(1, n + 1))
+            except Exception:
+                pass
     return []
 
 SERVICE_PATHS = {
@@ -679,6 +692,24 @@ def _num_entity_char(m):
         return chr(cp) if 0 < cp <= 0x10FFFF else m.group(0)
     except ValueError:
         return m.group(0)
+
+
+def _xml_text(resp):
+    """Body of an XML answer as text. A Sonos sends UTF-8, but the
+    device description comes as text/xml without a charset, which
+    requests decodes as Latin-1: "K\u00fcche" turned into "K\u00c3\u00bcche"."""
+    try:
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+    except Exception:  # noqa: BLE001
+        ctype = ""
+    if "charset" not in ctype:
+        try:
+            raw = resp.content
+            if isinstance(raw, bytes):
+                return raw.decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            pass
+    return resp.text
 
 
 def unescape_xml(s):
@@ -814,24 +845,72 @@ def resolve_host_spec(spec):
         return spec
     # Try every loaded module whose name looks like the admin module.
     # LBS 22001 = Sonos Admin (combined Discover + Admin since v1.0).
-    for mod_name, mod in list(sys.modules.items()):
-        if mod is None:
-            continue
-        if "sonos_admin" in mod_name or "hsl3_22001" in mod_name:
-            resolver = getattr(mod, "resolve_host", None)
-            if callable(resolver):
-                try:
-                    resolved = resolver(spec)
-                    if resolved:
-                        return resolved
-                except Exception:
-                    pass
+    for mod in _admin_modules(spec):
+        resolver = getattr(mod, "resolve_host", None)
+        if callable(resolver):
+            try:
+                resolved = resolver(spec)
+                if resolved:
+                    return resolved
+            except Exception:
+                pass
     return ""
 
 
 # ---------------------------------------------------------------------------
 # Shared NOTIFY HTTP listener (class-level)
 # ---------------------------------------------------------------------------
+
+# One token per execution of this file. Servers live in a process-wide
+# namespace (below) so a newer copy of the module - an LBS update loaded
+# without a HomeServer restart - can stop the ones an older copy left
+# running instead of sitting next to them on a fallback port.
+_MODULE_TOKEN = object()
+
+
+def _shared_servers():
+    """role -> (module token, server), kept in sys.modules so it
+    outlives a re-execution of this file."""
+    ns = sys.modules.get("_sonos_lbs_shared")
+    if ns is None:
+        ns = sys.modules.setdefault("_sonos_lbs_shared",
+                                    types.ModuleType("_sonos_lbs_shared"))
+    servers = getattr(ns, "servers", None)
+    if servers is None:
+        servers = ns.servers = {}
+    return servers
+
+
+def _retire_foreign_server(role):
+    """Stop a server of ``role`` that an older copy of this module left
+    running: it runs the old code against the old copy's data, and it
+    holds the port the new copy should be on. Returns True when one was
+    stopped."""
+    servers = _shared_servers()
+    entry = servers.get(role)
+    if not entry or entry[0] is _MODULE_TOKEN:
+        return False
+    servers.pop(role, None)
+    srv = entry[1]
+
+    def stop():
+        try:
+            srv.shutdown()      # waits for the accept loop (<= 0.5 s)
+        except Exception:  # noqa: BLE001
+            pass
+    t = threading.Thread(target=stop, name="sonos-retire", daemon=True)
+    t.start()
+    t.join(2.0)
+    try:
+        srv.server_close()
+    except Exception:  # noqa: BLE001
+        pass
+    return True
+
+
+def _register_server(role, server):
+    _shared_servers()[role] = (_MODULE_TOKEN, server)
+
 
 _listener_lock = threading.Lock()
 _listener_started = False
@@ -1018,6 +1097,9 @@ def _ensure_listener_started(preferred_port, logger=None):
                         )
                     except Exception:
                         pass
+        if not _listener_started:
+            # An older copy of this module may still hold 8081.
+            _retire_foreign_server("player_notify")
         # Prefer the port we were running on so existing Sonos
         # subscriptions still deliver to the right URL after a rebind.
         if _listener_port:
@@ -1052,6 +1134,7 @@ def _ensure_listener_started(preferred_port, logger=None):
             _listener_port = actual_port
             _listener_server = server
             _listener_thread = t
+            _register_server("player_notify", server)
             return actual_port
         return None
 
@@ -1432,8 +1515,9 @@ class LogicModule:
             self._run_merged("volstep", +self._vol_step, self._volume_step_job)
         if inputs["VolDown"].changed and inputs["VolDown"].value != 0:
             self._run_merged("volstep", -self._vol_step, self._volume_step_job)
-        # KNX DPT 1.008 "Up/Down" rocker — wire the single group address
-        # straight to VolUpDown. Each write (1 = up, 0 = down) dispatches
+        # One 1-bit group address for both directions (DPT 1.007 "Step":
+        # 1 = louder, 0 = quieter; note DPT 1.008 Up/Down is the other
+        # way round: 0 = up). Each write dispatches
         # one step of size VolStep. Saves the integrator a pair of helper
         # logic blocks that would otherwise route Up to VolUp and Down to
         # VolDown.
@@ -1532,7 +1616,7 @@ class LogicModule:
         # group address. Each value carries its own action so the input
         # works equally well for "0 = pause / 1 = play" buttons in a
         # visualisation and for two-state KNX switches.
-        if inputs["PlayPause"].changed:
+        if inputs["PlayPause"].changed and not self._is_playing_echo(inputs["PlayPause"].value):
             if inputs["PlayPause"].value:
                 self._run_control_threaded(self._action_play)
             else:
@@ -2600,6 +2684,7 @@ class LogicModule:
         ok, _b, err = self._soap("AudioClip", "LoadAudioClip", env_clip)
         if ok:
             # The service handles ducking + auto-resume — we're done.
+            self.fw.run_in_context(self._note_sound_path, ("AudioClip",))
             return
         if err in ("UNREACHABLE", "HOST_IDENTITY_MISMATCH"):
             # Not an S1 speaker answering "no AudioClip" — there is no
@@ -2608,6 +2693,10 @@ class LogicModule:
             self.fw.run_in_context(self._write_error, (err,))
             return
 
+        # Shown on the debug page: which way the last sound went (and
+        # why AudioClip was refused), to check a speaker on site.
+        self.fw.run_in_context(self._note_sound_path,
+                               ("snapshot/restore ({})".format(err or "error"),))
         # Fallback for S1 / older firmware: snapshot, play, restore.
         # A preset started while the clip plays (KNX button, Next/Prev)
         # bumps _preset_version; the restore must then NOT put the old
@@ -2797,7 +2886,7 @@ class LogicModule:
                 "http://{}:1400/xml/device_description.xml".format(host),
                 timeout=self._http_timeout_s,
             )
-            return resp.text
+            return _xml_text(resp)
         except Exception:
             return ""
 
@@ -2811,7 +2900,7 @@ class LogicModule:
             return rec["zoneName"]
         xml = self._fetch_device_xml()
         m = re.search(r"<roomName>([^<]+)</roomName>", xml) if xml else None
-        return m.group(1) if m else ""
+        return unescape_xml(m.group(1)).strip() if m else ""
 
     def _resolve_uuid(self):
         """Return the player's RINCON UUID — required when building the
@@ -3184,6 +3273,10 @@ class LogicModule:
         state["last_view"] = view
         self._set_out(key, to_iso_bytes(view))
 
+    def _note_sound_path(self, text):
+        if self.debug is not None:
+            self.debug.set("Sound path", str(text))
+
     def _marquee_needed(self):
         max_len = self._max_text_length
         if max_len <= 0:
@@ -3284,7 +3377,20 @@ class LogicModule:
         if self._out_cache.get(key, _UNSET) == value:
             return
         self._out_cache[key] = value
+        if key == "IsPlaying":
+            self._is_playing_sent_at = time.monotonic()
         self.fw.set_output(key, value)
+
+    def _is_playing_echo(self, value):
+        """True when a PlayPause telegram is the echo of our own
+        IsPlaying output (a visualisation toggle shares one group
+        address for both). IsPlaying drops to 0 for a moment at every
+        track change (TRANSITIONING); taken as a command, that 0 paused
+        the player at the end of each song."""
+        sent = getattr(self, "_is_playing_sent_at", 0.0)
+        if not sent or time.monotonic() - sent > 2.0:
+            return False
+        return (1 if value else 0) == self._out_cache.get("IsPlaying")
 
     def _publish_outputs(self):
         self._set_out("Online", 1 if self._online else 0)

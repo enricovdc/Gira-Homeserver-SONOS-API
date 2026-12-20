@@ -75,12 +75,12 @@
     <tr><td class="io-nr center">A#</td><td class="io-name">Name</td><td class="io-init center">Init</td><td class="o-sbc center">SBC</td><td class="io-descr">Beschreibung</td></tr>
     <tr><td class="io-nr output center">A1</td><td class="io-name">ListenPort</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">Tatsaechlich gebundener TCP-Port der Web-UI.</td></tr>
     <tr><td class="io-nr output center">A2</td><td class="io-name">PlayerCount</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">Anzahl Player im Register (per SSDP gefunden plus manuell angelegt).</td></tr>
-    <tr><td class="io-nr output center">A3</td><td class="io-name">StationCount</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">Konfigurierte Presets.</td></tr>
+    <tr><td class="io-nr output center">A3</td><td class="io-name">StationCount</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">Anzahl der globalen Presets (Preset-Slots pro Player werden nicht mitgezaehlt).</td></tr>
     <tr><td class="io-nr output center">A4</td><td class="io-name">GroupCount</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">Konfigurierte Gruppen-Presets (Zonengruppen mit Master und Members).</td></tr>
     <tr><td class="io-nr output center">A5</td><td class="io-name">CloudAuthorized</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">1 wenn Sonos Cloud OAuth Token vorhanden.</td></tr>
     <tr><td class="io-nr output center">A6</td><td class="io-name">DiscoveredPlayers</td><td class="io-init string center"></td><td class="o-sbc center">ja</td><td class="io-descr">Letztes Suchergebnis als ip;uuid;modell pro Zeile.</td></tr>
     <tr><td class="io-nr output center">A7</td><td class="io-name">LastDiscoveryCount</td><td class="io-init center">0</td><td class="o-sbc center">ja</td><td class="io-descr">Anzahl Treffer der letzten Suche.</td></tr>
-    <tr><td class="io-nr output center">A8</td><td class="io-name">LastError</td><td class="io-init string center"></td><td class="o-sbc center">ja</td><td class="io-descr">Letzte Fehlermeldung (z. B. PORT_BIND_FAILED, PERSIST_CORRUPT). Jeder Code wird von dem geleert, was ihn behebt: DISCOVERY: &hellip; von der naechsten erfolgreichen Discovery, PORT_BIND_FAILED von einem erfolgreichen Rebind, PERSIST_CORRUPT von der ersten Aenderung in der Web-UI. PERSIST_CORRUPT: das gespeicherte Register war nicht lesbar; es bleibt unveraendert und der Admin startet leer, bis in der Web-UI etwas geaendert wird.</td></tr>
+    <tr><td class="io-nr output center">A8</td><td class="io-name">LastError</td><td class="io-init string center"></td><td class="o-sbc center">ja</td><td class="io-descr">Letzte Fehlermeldung. Sind mehrere Probleme aktiv, wird das wichtigste gezeigt, in dieser Reihenfolge: PERSIST_CORRUPT, PERSIST_FAILED, DUPLICATE_ADMIN, PORT_BIND_FAILED, DISCOVERY. Jeder Code wird von dem geleert, was ihn behebt: DISCOVERY: &hellip; von der naechsten erfolgreichen Discovery, PORT_BIND_FAILED von einem erfolgreichen Rebind, PERSIST_FAILED vom naechsten erfolgreichen Speichern, PERSIST_CORRUPT von der ersten Aenderung in der Web-UI. PERSIST_CORRUPT: das gespeicherte Register war nicht lesbar; es bleibt unveraendert und der Admin startet leer, bis in der Web-UI etwas geaendert wird. PERSIST_FAILED: &lt;registry|sounds&gt;: das Schreiben des remanenten Speichers ist fehlgeschlagen (Speicher voll, Flash-Fehler); der Admin arbeitet aus dem Arbeitsspeicher weiter und versucht es bei jeder Aenderung und jedem Scan erneut, Aenderungen seit dem letzten erfolgreichen Speichern gehen aber bei einem Neustart verloren. DUPLICATE_ADMIN: ein zweiter Sonos-Admin-Baustein laeuft im Projekt; nur einen behalten.</td></tr>
   </table>
 </div>
 
@@ -88,7 +88,7 @@
   <h2 class="t-line"><a id="auto_index_anchor_4_"></a><span class="t-chapter">4.</span><span class="t-text">Sonstiges</span></h2>
   <table class="table-logic-info">
     <tr><td>LBS</td><td>22001</td></tr>
-    <tr><td>Version</td><td>1.1.11</td></tr>
+    <tr><td>Version</td><td>1.1.12</td></tr>
     <tr><td>Firmware</td><td>HSL3, HS 4.13 oder neuer</td></tr>
     <tr><td>Externe Bibliotheken</td><td>requests (gebuendelt)</td></tr>
     <tr><td>Netzwerk</td><td>TCP 8080 eingehend (Web-UI), TCP 18080 eingehend (Umleitung fuer die Startseiten-Kachel), UDP 1900 Multicast (SSDP), HTTPS ausgehend (OAuth)</td></tr>

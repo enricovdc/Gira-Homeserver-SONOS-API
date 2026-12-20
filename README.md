@@ -138,7 +138,7 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
   project-wide *Player Defaults* plus optional per-player *Advanced
   overrides* on each player card. One place to tune, no input wires
   to maintain.
-- **310 unit tests** with a stubbed `Hsl3Framework`, runnable in CI.
+- **325 unit tests** with a stubbed `Hsl3Framework`, runnable in CI.
 
 ## Repository layout
 
@@ -162,7 +162,7 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
 ├── scripts/
 │   └── build_hslz.py            packager → dist/*.hslz
 ├── tests/
-│   └── test_logic_modules.py    310 unit tests with a stubbed framework
+│   └── test_logic_modules.py    325 unit tests with a stubbed framework
 └── dist/
     ├── 22000_sonos_player.hslz  deployable archive (committed)
     ├── 22001_sonos_admin.hslz
@@ -186,9 +186,10 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
    card). Wire control inputs to KNX group addresses. Wire status
    outputs using the DPTs in [docs/KNX-MAPPING.md](docs/KNX-MAPPING.md).
 
-4. **Download to HomeServer.** Within about 5 s (the first Tick) the
-   UPnP subscriptions register and status outputs populate; after that
-   the status poll runs every PollInterval (default 60 s).
+4. **Download to HomeServer.** The first Tick runs 5–65 s after the
+   start (spread at random so 100+ blocks don't all poll at once);
+   then the UPnP subscriptions register and status outputs populate.
+   After that the status poll runs every PollInterval (default 60 s).
 
 ## Build the .hslz from source
 
@@ -213,7 +214,7 @@ on a machine that has the SDK.
 python3 tests/test_logic_modules.py
 ```
 
-310 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
+325 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
 URI normalisation, play-mode composition, transport-actions parsing,
 iso-8859-15 encoding), the
 `LogicModule` IO contract (string outputs are bytes, numeric outputs

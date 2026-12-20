@@ -310,6 +310,42 @@ def _is_ip_literal(value):
 # Same pattern LBS 22000 uses to find the Admin.
 # ---------------------------------------------------------------------------
 
+def _admin_modules(spec=None):
+    """The Sonos Admin module copies in sys.modules, best first. There is
+    normally one. Should there ever be more (an LBS update loaded next
+    to the old copy), the copy that knows this player comes first, then
+    the one whose block started last. Some lookups used to answer from
+    whichever copy came first (tunables, preset numbers) while others
+    skipped to a copy that knew the player, so one block could mix two
+    registries."""
+    found = []
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None:
+            continue
+        if "sonos_admin" in mod_name or "hsl3_22001" in mod_name:
+            found.append(mod)
+    if len(found) < 2:
+        return found
+
+    def score(mod):
+        knows = 0
+        if spec:
+            fn = getattr(mod, "get_player_record", None)
+            try:
+                knows = 1 if callable(fn) and fn(spec) else 0
+            except Exception:  # noqa: BLE001
+                knows = 0
+        try:
+            ref = getattr(mod, "_admin_instance_ref", None) or {}
+            live = 1 if ref.get("instance") is not None else 0
+            at = float(ref.get("at") or 0.0)
+        except Exception:  # noqa: BLE001
+            live, at = 0, 0.0
+        return (knows, live, at)
+    found.sort(key=score, reverse=True)     # stable: ties keep load order
+    return found
+
+
 def resolve_host_spec(spec):
     """Map a Host input value (IP / MAC / name / UUID) to a usable
     IP. Asks the Admin LBS's resolve_host when present; otherwise
@@ -319,18 +355,15 @@ def resolve_host_spec(spec):
     spec = str(spec).strip()
     if _is_ip_literal(spec):
         return spec
-    for mod_name, mod in list(sys.modules.items()):
-        if mod is None:
-            continue
-        if "sonos_admin" in mod_name or "hsl3_22001" in mod_name:
-            fn = getattr(mod, "resolve_host", None)
-            if callable(fn):
-                try:
-                    r = fn(spec)
-                    if r:
-                        return r
-                except Exception:
-                    pass
+    for mod in _admin_modules(spec):
+        fn = getattr(mod, "resolve_host", None)
+        if callable(fn):
+            try:
+                r = fn(spec)
+                if r:
+                    return r
+            except Exception:
+                pass
     return ""
 
 
@@ -342,18 +375,15 @@ def _admin_player_record(spec):
     rejected."""
     if not spec:
         return None
-    for mod_name, mod in list(sys.modules.items()):
-        if mod is None:
-            continue
-        if "sonos_admin" in mod_name or "hsl3_22001" in mod_name:
-            fn = getattr(mod, "get_player_record", None)
-            if callable(fn):
-                try:
-                    rec = fn(spec)
-                    if rec:
-                        return rec
-                except Exception:
-                    pass
+    for mod in _admin_modules(spec):
+        fn = getattr(mod, "get_player_record", None)
+        if callable(fn):
+            try:
+                rec = fn(spec)
+                if rec:
+                    return rec
+            except Exception:
+                pass
     return None
 
 
@@ -361,36 +391,30 @@ def _admin_player_tunables(spec):
     """Effective per-player tunables — same lookup pattern LBS 22000
     uses. Returns ``{}`` when Admin isn't loaded; `_reload_config`
     then uses hard-coded floors."""
-    for mod_name, mod in list(sys.modules.items()):
-        if mod is None:
-            continue
-        if "sonos_admin" in mod_name or "hsl3_22001" in mod_name:
-            fn = getattr(mod, "get_player_tunables", None)
-            if callable(fn):
-                try:
-                    d = fn(spec)
-                    if isinstance(d, dict):
-                        return d
-                except Exception:
-                    pass
+    for mod in _admin_modules(spec):
+        fn = getattr(mod, "get_player_tunables", None)
+        if callable(fn):
+            try:
+                d = fn(spec)
+                if isinstance(d, dict):
+                    return d
+            except Exception:
+                pass
     return {}
 
 
 def _admin_player_defaults():
     """Pull the Admin's project-wide defaults — kept for tests that
     exercise the global-fallback layer directly."""
-    for mod_name, mod in list(sys.modules.items()):
-        if mod is None:
-            continue
-        if "sonos_admin" in mod_name or "hsl3_22001" in mod_name:
-            fn = getattr(mod, "get_player_defaults", None)
-            if callable(fn):
-                try:
-                    d = fn()
-                    if isinstance(d, dict):
-                        return d
-                except Exception:
-                    pass
+    for mod in _admin_modules(None):
+        fn = getattr(mod, "get_player_defaults", None)
+        if callable(fn):
+            try:
+                d = fn()
+                if isinstance(d, dict):
+                    return d
+            except Exception:
+                pass
     return {}
 
 

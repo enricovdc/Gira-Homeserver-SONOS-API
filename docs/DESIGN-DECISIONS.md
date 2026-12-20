@@ -384,3 +384,53 @@ Not done, on purpose: no lock / conflict detection when two people edit
 the Admin UI at the same moment (last save wins, as before), no login
 on the LAN (the HomeServer is expected in a protected segment;
 remote access via `/sonos/` does need the password).
+
+## 16. Problems stay visible; old code cannot linger
+
+For an install that runs for years, a problem that only goes to the log
+is a problem nobody sees.
+
+**Storage.** A failed write of the retentive store (store full, flash
+error) sets `LastError = PERSIST_FAILED: registry|sounds` and counts on
+the debug page. The next change or scan retries; a good write clears it.
+
+**More than one problem at a time.** The Admin keeps every active
+problem by its code and shows the most important one (`PERSIST_CORRUPT`,
+`PERSIST_FAILED`, `DUPLICATE_ADMIN`, `PORT_BIND_FAILED`, `DISCOVERY`).
+With one slot, a scan error used to overwrite `PERSIST_CORRUPT`, and the
+next good scan then cleared `LastError` while saving was still off.
+
+**A block that stopped.** The Admin's web server outlives its block (a
+project upload hands it to the new block). If the block is removed or
+its start fails, nothing takes it over: the page would keep accepting
+changes that are never saved. A block that has not ticked for 3 ×
+AutoDiscoverInterval (at least 15 minutes) now has its server refuse
+changes with 503 `ADMIN_NOT_RUNNING`, and the page shows a red banner.
+
+**Two Admin blocks.** They share one registry but each saves to its
+own store, so at a restart the one that loads last brings back its
+older copy. When a second instance has ticked twice since this one
+started, `LastError` shows `DUPLICATE_ADMIN` and the page a banner. The
+instance a project upload replaced stops ticking, so it does not count.
+
+**Two copies of a module.** Should the HomeServer ever load an updated
+LBS next to the old copy without a restart, the new copy stops the
+web, tile and NOTIFY servers the old copy left running (they ran the
+old code against the old copy's data and held 8080 / 8081), and Player
+and Sound blocks ask the Admin copy that knows their player, else the
+one that started last — every lookup asks the same copy.
+
+**Text from the speaker.** The device description comes as `text/xml`
+without a charset; it is decoded as UTF-8 (a room called "Küche" came
+out garbled when the Admin was not there to supply the name).
+
+**Web UI.** A refresh (every 15 s, after a scan or an Add) keeps what
+the user is doing: an open group editor, the Add group form, text typed
+into empty preset slots, unsaved extra host names. A renumbered table is
+re-sorted once the focus leaves it. Buttons are disabled while their
+request runs (a double click made two presets). Deleting a global preset
+asks first. On a phone the tables scroll sideways in their own box, so
+every button can be reached. A per-player *Max text length* of 0 turns
+the marquee off for that player; an empty field means the project
+default. Re-adding an address that an IP-keyed record held before its
+speaker moved adds a new player instead of renaming the old one.

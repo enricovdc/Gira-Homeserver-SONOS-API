@@ -1816,7 +1816,17 @@ class TestSonosAdmin(unittest.TestCase):
         lm._write_error("PERSIST_CORRUPT")
         lm._post_discovery([])
         self.assertEqual(fw.outputs["LastError"], b"PERSIST_CORRUPT")
+        # A scan error neither hides PERSIST_CORRUPT nor, once the scan
+        # works again, clears it: saving is still switched off.
         lm._write_error("DISCOVERY: boom")
+        self.assertEqual(fw.outputs["LastError"], b"PERSIST_CORRUPT")
+        lm._post_discovery([])
+        self.assertEqual(fw.outputs["LastError"], b"PERSIST_CORRUPT")
+        lm._clear_error("PERSIST_CORRUPT")
+        self.assertEqual(fw.outputs["LastError"], b"")
+        # Alone, a scan error shows and is cleared by the next good scan.
+        lm._write_error("DISCOVERY: boom")
+        self.assertEqual(fw.outputs["LastError"], b"DISCOVERY: boom")
         lm._post_discovery([])
         self.assertEqual(fw.outputs["LastError"], b"")
 
@@ -5337,8 +5347,15 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
         lm.api_update_player("lr", {"marqueeMaxLength": 30})
         t = self.admin.get_player_tunables("RINCON_LR")
         self.assertEqual(t["marqueeMaxLength"], 30)
-        # Clear the override (0) → back to project default.
+        # An explicit 0 switches the marquee off for this player only
+        # (the UI promises "0 disables"), even with a project default.
         lm.api_update_player("lr", {"marqueeMaxLength": 0})
+        t = self.admin.get_player_tunables("RINCON_LR")
+        self.assertEqual(t["marqueeMaxLength"], 0)
+        lm.api_update_player("lr", {"marqueeMaxLength": "0"})
+        self.assertEqual(self.admin.get_player_tunables("RINCON_LR")["marqueeMaxLength"], 0)
+        # An empty field clears the override → back to project default.
+        lm.api_update_player("lr", {"marqueeMaxLength": ""})
         t = self.admin.get_player_tunables("RINCON_LR")
         self.assertEqual(t["marqueeMaxLength"], 20)
         # Minimum-window clamp at the API: a value below 4 is bumped
@@ -6464,6 +6481,69 @@ class TestScaleAndRobustness(unittest.TestCase):
         self.assertEqual(len(ok), 400)
         self.assertLessEqual(len(lm._peer_cache), 256)
 
+    def test_player_debug_shows_which_way_a_sound_went(self):
+        fw, lm = self._player()
+        lm._host = "10.0.0.5"
+        orig = self.player._admin_sound_record
+        self.player._admin_sound_record = lambda spec, host: {"url": "http://hs/s.wav", "name": "Bel"}
+        lm._soap = lambda svc, action, env, **kw: (True, "", "")
+        try:
+            lm._action_play_sound(1)
+        finally:
+            self.player._admin_sound_record = orig
+        self.assertEqual(fw._debug.fields.get("Sound path"), "AudioClip")
+
+    def test_player_ignores_its_own_isplaying_echo_on_playpause(self):
+        """IsPlaying and PlayPause on one KNX GA: the block's own
+        IsPlaying telegram comes back on PlayPause. Within 2 s and with
+        the same value it is an echo and must not fire Pause/Play
+        (that toggled a speaker another user had just started); a real
+        press later on, or with the other value, still goes through."""
+        fw, lm = self._player()
+        actions = []
+        lm._action_play = lambda: actions.append("play")
+        lm._action_pause = lambda: actions.append("pause")
+        lm._run_control_threaded = lambda fn, key=None: fn()
+        lm._host = "10.0.0.1"
+        lm.on_calc(make_player_inputs(host="10.0.0.1"))
+        lm._set_out("IsPlaying", 0)             # speaker paused elsewhere
+        ins = make_player_inputs(host="10.0.0.1")
+        ins["PlayPause"] = StubSlot(0, changed=True)
+        lm.on_calc(ins)
+        self.assertEqual(actions, [])           # the echo is ignored
+        ins = make_player_inputs(host="10.0.0.1")
+        ins["PlayPause"] = StubSlot(1, changed=True)
+        lm.on_calc(ins)
+        self.assertEqual(actions, ["play"])     # the other value is a press
+        actions.clear()
+        lm._set_out("IsPlaying", 1)
+        lm._is_playing_sent_at -= 3.0           # 3 s later: a real press
+        ins = make_player_inputs(host="10.0.0.1")
+        ins["PlayPause"] = StubSlot(1, changed=True)
+        lm.on_calc(ins)
+        self.assertEqual(actions, ["play"])
+
+    def test_admin_counters_are_sent_only_when_they_change(self):
+        fw = StubFramework()
+        lm = self.admin.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        sent = []
+        orig = fw.set_output
+
+        def track(key, value):
+            sent.append(key)
+            orig(key, value)
+        fw.set_output = track
+        lm._publish_counters()
+        first = list(sent)
+        self.assertIn("PlayerCount", first)
+        del sent[:]
+        lm._publish_counters()
+        self.assertEqual(sent, [])              # nothing changed, nothing sent
+        lm._post_discovery([])
+        lm._post_discovery([])
+        self.assertEqual(sent.count("LastDiscoveryCount"), 1)
+
     # ----- Sound ----------------------------------------------------------
 
     def _sound(self):
@@ -7039,6 +7119,247 @@ class TestScaleAndRobustness(unittest.TestCase):
             kept = [p for p in adm._players["RINCON_A"]["presets"] if p["slot"] == 1][0]
         self.assertTrue(kept["metadata"].startswith("<DIDL-Lite>"))
         self.assertEqual(kept["name"], "Spotify 2")
+
+
+class TestLifecycleAndUiFixes(unittest.TestCase):
+    """Long-running installs: errors that must stay visible, a block
+    that stopped, a second Admin block or module copy, and the server
+    side of the web UI fixes."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.modules.setdefault("requests", _make_requests_stub())
+        cls.player = load_module(PLAYER_PY, "sonos_player_22000_life")
+        cls.admin = load_module(ADMIN_PY, "sonos_admin_22001_life")
+
+    def setUp(self):
+        with self.admin._registry_lock:
+            self.admin._players.clear()
+            self.admin._stations.clear()
+            self.admin._ignored.clear()
+
+    def _admin(self):
+        fw = StubFramework()
+        lm = self.admin.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        return fw, lm
+
+    # ----- Storage --------------------------------------------------------
+
+    def test_failed_store_write_shows_and_clears(self):
+        fw, lm = self._admin()
+        orig = fw.set_store
+
+        def broken(key, value):
+            raise IOError("store full")
+        fw.set_store = broken
+        lm._persist()
+        self.assertEqual(fw.outputs["LastError"], b"PERSIST_FAILED: registry")
+        self.assertEqual(fw._debug.fields.get("Persist failures"), 1.0)
+        fw.set_store = orig
+        lm._persist()               # the next call retries the write
+        self.assertIn("PersistedRegistry", fw.stores)
+        self.assertEqual(fw.outputs["LastError"], b"")
+
+    def test_most_important_error_is_shown(self):
+        fw, lm = self._admin()
+        lm._write_error("DISCOVERY: timeout")
+        lm._write_error("PORT_BIND_FAILED")
+        self.assertEqual(fw.outputs["LastError"], b"PORT_BIND_FAILED")
+        lm._write_error("PERSIST_FAILED: sounds")
+        self.assertEqual(fw.outputs["LastError"], b"PERSIST_FAILED: sounds")
+        lm._clear_error("PERSIST_FAILED")
+        self.assertEqual(fw.outputs["LastError"], b"PORT_BIND_FAILED")
+        lm._clear_error("PORT_BIND_FAILED")
+        self.assertEqual(fw.outputs["LastError"], b"DISCOVERY: timeout")
+
+    # ----- A block that stopped / a second block -------------------------
+
+    def test_changes_refused_when_the_block_stopped_ticking(self):
+        fw, lm = self._admin()
+        sent = []
+
+        class _Handler:
+            server = type("S", (), {})()
+
+            def _err(self, status, code, message):
+                sent.append((status, code))
+        h = _Handler()
+        h.server.admin = lm
+        refuse = self.admin._AdminHandler._refuse_if_not_running
+        self.assertFalse(refuse(h))                   # never started: fine
+        lm._alive_at = time.monotonic()
+        self.assertFalse(refuse(h))                   # ticking: fine
+        lm._alive_at = time.monotonic() - 4 * 3600    # stopped long ago
+        self.assertTrue(refuse(h))
+        self.assertEqual(sent, [(503, "ADMIN_NOT_RUNNING")])
+        self.assertTrue(lm.api_info()["notRunning"])
+
+    def test_second_admin_block_is_reported(self):
+        adm = self.admin
+        adm._admin_beats.clear()
+        fw_a, a = self._admin()
+        fw_b, b = self._admin()
+        a._init_at = b._init_at = time.monotonic() - 1
+        ticks = {"Tick": StubSlot(1, changed=True)}
+        a._spawn_discovery = b._spawn_discovery = lambda *x, **k: None
+        try:
+            a.on_timer(ticks)
+            b.on_timer(ticks)
+            a.on_timer(ticks)
+            b.on_timer(ticks)
+            a.on_timer(ticks)
+            self.assertEqual(fw_a.outputs.get("LastError"), b"DUPLICATE_ADMIN")
+            self.assertTrue(a.api_info()["duplicateAdmin"])
+            # The block a project upload replaced does not tick any more:
+            # once its beats are old, the warning goes.
+            adm._admin_beats.pop(id(b), None)
+            a.on_timer(ticks)
+            self.assertEqual(fw_a.outputs.get("LastError"), b"")
+        finally:
+            adm._admin_beats.clear()
+
+    def test_replaced_block_is_not_a_duplicate(self):
+        adm = self.admin
+        adm._admin_beats.clear()
+        fw_old, old = self._admin()
+        old._init_at = time.monotonic() - 100
+        ticks = {"Tick": StubSlot(1, changed=True)}
+        old._spawn_discovery = lambda *x, **k: None
+        try:
+            old.on_timer(ticks)
+            old.on_timer(ticks)
+            fw_new, new = self._admin()          # project upload
+            new._init_at = time.monotonic()
+            new._spawn_discovery = lambda *x, **k: None
+            new.on_timer(ticks)
+            new.on_timer(ticks)
+            self.assertNotEqual(fw_new.outputs.get("LastError"), b"DUPLICATE_ADMIN")
+        finally:
+            adm._admin_beats.clear()
+
+    # ----- Module copies --------------------------------------------------
+
+    def test_lookups_ask_the_admin_copy_that_knows_the_player(self):
+        other = load_module(ADMIN_PY, "sonos_admin_22001_life_other")
+        try:
+            with other._registry_lock:
+                other._players.clear()
+            other._player_defaults["pollInterval"] = 77
+            with self.admin._registry_lock:
+                self.admin._players["RINCON_LIFE"] = {
+                    "id": "RINCON_LIFE", "uuid": "RINCON_LIFE", "ip": "10.9.0.1",
+                    "name": "", "zoneName": "Hal", "mac": "", "pollInterval": 15}
+            t = self.player._admin_player_tunables("RINCON_LIFE")
+            self.assertEqual(t["pollInterval"], 15)
+            mods = self.player._admin_modules("RINCON_LIFE")
+            self.assertIs(mods[0], self.admin)
+        finally:
+            sys.modules.pop("sonos_admin_22001_life_other", None)
+
+    def test_new_module_copy_takes_over_an_old_copys_server(self):
+        adm = self.admin
+        old = load_module(ADMIN_PY, "sonos_admin_22001_life_old")
+        try:
+            srv = old._BoundedHTTPServer(("127.0.0.1", 0), old._AdminHandler)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            old._register_server("admin_http", srv)
+            self.assertTrue(adm._retire_foreign_server("admin_http"))
+            t.join(3)
+            self.assertFalse(t.is_alive())
+            # Its own server is left alone.
+            self.assertFalse(old._retire_foreign_server("admin_http"))
+        finally:
+            sys.modules.pop("sonos_admin_22001_life_old", None)
+            adm._shared_servers().pop("admin_http", None)
+
+    # ----- Web UI, server side --------------------------------------------
+
+    def test_readding_an_address_does_not_take_over_another_speaker(self):
+        adm = self.admin
+        fw, lm = self._admin()
+        with adm._registry_lock:
+            adm._players["10.0.0.99"] = {"id": "10.0.0.99", "name": "garage-amp", "uuid": "",
+                                         "ip": "10.0.0.98", "mac": "", "source": "manual"}
+        orig_get, orig_mac = adm.requests.get, adm._resolve_mac_for_ip
+        orig_info = adm._fetch_device_info
+
+        def offline(*a, **k):
+            raise adm.requests.exceptions.RequestException("off")
+        adm.requests.get = offline
+        adm._resolve_mac_for_ip = lambda ip: ""
+        adm._fetch_device_info = lambda url: {}
+        try:
+            lm.api_add_player({"ip": "10.0.0.99", "name": "shed"})
+        finally:
+            adm.requests.get, adm._resolve_mac_for_ip = orig_get, orig_mac
+            adm._fetch_device_info = orig_info
+        names = sorted((r["name"], r["ip"]) for r in adm._players.values())
+        self.assertEqual(names, [("garage-amp", "10.0.0.98"), ("shed", "10.0.0.99")])
+
+    def test_readding_the_same_address_updates_that_record(self):
+        adm = self.admin
+        fw, lm = self._admin()
+        with adm._registry_lock:
+            adm._players["RINCON_X"] = {"id": "RINCON_X", "name": "", "uuid": "RINCON_X",
+                                        "ip": "10.0.0.50", "mac": "", "source": "ssdp"}
+        orig_get, orig_mac = adm.requests.get, adm._resolve_mac_for_ip
+        orig_info = adm._fetch_device_info
+
+        def offline(*a, **k):
+            raise adm.requests.exceptions.RequestException("off")
+        adm.requests.get = offline
+        adm._resolve_mac_for_ip = lambda ip: ""
+        adm._fetch_device_info = lambda url: {}
+        try:
+            lm.api_add_player({"ip": "10.0.0.50", "name": "Aula"})
+        finally:
+            adm.requests.get, adm._resolve_mac_for_ip = orig_get, orig_mac
+            adm._fetch_device_info = orig_info
+        self.assertEqual(list(adm._players), ["RINCON_X"])
+        self.assertEqual(adm._players["RINCON_X"]["name"], "Aula")
+
+    def test_preset_cannot_lose_its_name_or_uri(self):
+        fw, lm = self._admin()
+        sid = lm.api_add_station({"name": "Radio", "uri": "http://x/r"})["station"]["id"]
+        with self.assertRaises(ValueError):
+            lm.api_update_station(sid, {"name": " "})
+        with self.assertRaises(ValueError):
+            lm.api_update_station(sid, {"uri": ""})
+        self.assertEqual(self.admin._stations[sid]["name"], "Radio")
+
+    def test_number_clash_names_the_number_typed(self):
+        fw, lm = self._admin()
+        lm.api_add_station({"name": "Bravo", "uri": "http://x/b"})
+        sid = lm.api_add_station({"name": "Charlie", "uri": "http://x/c"})["station"]["id"]
+        with self.assertRaises(ValueError) as cm:
+            lm.api_update_station(sid, {"index": 11})
+        self.assertIn("number 11 is already used by 'Bravo'", str(cm.exception))
+
+    # ----- Player ---------------------------------------------------------
+
+    def test_zone_name_without_admin_is_decoded(self):
+        P = self.player
+
+        class _Resp:
+            headers = {"Content-Type": "text/xml"}
+            content = "<roomName>K\u00fcche &amp;amp; Bad</roomName>".encode("utf-8")
+
+            @property
+            def text(self):
+                return self.content.decode("iso-8859-1")
+        fw = StubFramework()
+        lm = P.LogicModule(fw)
+        lm._host = "10.0.0.5"
+        lm._host_spec = "10.0.0.5"
+        orig_get, orig_rec = P.requests.get, P._admin_player_record
+        P.requests.get = lambda *a, **k: _Resp()
+        P._admin_player_record = lambda spec: None
+        try:
+            self.assertEqual(lm._fetch_zone_name(), "K\u00fcche &amp; Bad")
+        finally:
+            P.requests.get, P._admin_player_record = orig_get, orig_rec
 
 
 if __name__ == "__main__":

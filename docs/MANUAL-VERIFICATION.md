@@ -2,7 +2,7 @@
 
 Run through this list against real Sonos hardware when commissioning
 the HSL3 modules, after a Sonos firmware update, or after network
-changes. The 310 unit tests under `tests/test_logic_modules.py` cover
+changes. The 325 unit tests under `tests/test_logic_modules.py` cover
 the pure logic against a stubbed framework; this checklist is for
 hardware-in-the-loop validation.
 
@@ -32,13 +32,27 @@ hardware-in-the-loop validation.
       appear within 5–10 s.
 - [ ] Manually add a player by IP or MAC; verify it shows in the
       list with `source: manual`.
+- [ ] Work is not lost to a refresh: open *Edit* on a group preset
+      and tick a member, or pick a master in *Add group preset*, then
+      click *Scan now* — the editor and the form keep their state.
+      Type into two empty per-player slots and *Add* the first: the
+      second keeps its text.
+- [ ] Change a preset's **#**, then type in another row's name: the
+      table re-sorts only when you leave it, and both changes are
+      saved.
+- [ ] A double click on *Add preset* adds one preset. Deleting a
+      global preset asks for confirmation.
+- [ ] On a phone (or a 375 px wide window) every *x*, *Edit* and
+      *Add* button in the tables can be reached by scrolling the table
+      sideways.
 
 ## Basic connectivity (per Player block)
 
 - [ ] Open the Player block's debug page in Experte. `Notify port`
       shows a numeric value (default 8081). `disabled` means the
       listener couldn't bind — polling-only mode is active.
-- [ ] Within ~60 s of download, `Online` is 1 and `ZoneName` matches
+- [ ] Within ~70 s of download (first Tick at random 5–65 s),
+      `Online` is 1 and `ZoneName` matches
       the Sonos app.
 - [ ] `State` reports the player's current state (`Playing`, `Paused`,
       `Stopped`).
@@ -68,8 +82,8 @@ Trigger the corresponding KNX address (or simulate the input in Experte):
 - [ ] Trigger `VolUp` (with `VolStep = 5`) → player at 20.
 - [ ] Trigger `VolDown` → player at 15.
 - [ ] Write 1 to `VolUpDown` → volume rises by `VolStep`. Write 0 →
-      volume falls by `VolStep`. This is the DPT 1.008 rocker path —
-      a single KNX 1-bit GA drives both directions without helper logic.
+      volume falls by `VolStep` (DPT 1.007 Step; a DPT 1.008 Up/Down
+      object sends 0 for up and must be inverted).
 - [ ] Write `150` to `SetVolume` → clamped to 100 (output reads 100).
 - [ ] Write 1 to `SetMute` → muted, `Mute` output reads 1.
 
@@ -136,7 +150,7 @@ Trigger the corresponding KNX address (or simulate the input in Experte):
       per-player slot (verifies the name-resolution precedence).
 - [ ] Restart the HomeServer. The per-player slots are still
       configured under each player card (persisted via
-      `PersistedPlayers`).
+      `PersistedRegistry`).
 
 ## Track-metadata refresh
 
@@ -204,7 +218,16 @@ Trigger the corresponding KNX address (or simulate the input in Experte):
       after a reboot does not rewrite unchanged stores).
 - [ ] Corrupt envelope (only reproducible with a hand-edited store):
       the Admin page shows a red banner and LastError
-      `PERSIST_CORRUPT` until a change is made in the UI.
+      `PERSIST_CORRUPT` until a change is made in the UI. A scan error
+      in between does not hide it.
+- [ ] Two Sonos Admin blocks in one project (test project only): after
+      two discovery ticks `LastError = DUPLICATE_ADMIN` and the page
+      shows a banner. Remove one; after a project upload the warning
+      does not come back.
+- [ ] Delete the Admin block, upload the project and open the page
+      that is still served: after 3 × AutoDiscoverInterval (at least
+      15 min) it shows "The Sonos Admin block is not running" and a
+      change is refused (503) instead of silently lost.
 
 ## Player tunables (Admin-managed)
 
@@ -237,6 +260,8 @@ Trigger the corresponding KNX address (or simulate the input in Experte):
 - [ ] On a single player card open *Advanced overrides* and set
       `Max text length` = 30. That player now scrolls only texts
       longer than 30 chars; the rest of the system stays at 15.
+- [ ] Set that player's override to `0` while the project default
+      is 15: that player stops scrolling, the others keep scrolling.
 - [ ] Clear the override (empty input). The player reverts to the
       project default.
 - [ ] Set the project default to 0. Marquee disables; all text
@@ -248,7 +273,7 @@ Optional per-player block. Skip this section if you didn't drop an
 LBS 22002 onto the canvas.
 
 - [ ] On a Player block's matching LBS 22002, `Online` is 1 within
-      ~60 s of download. Same Host value as the LBS 22000 — UUID
+      ~70 s of download. Same Host value as the LBS 22000 — UUID
       preferred.
 - [ ] Write -5 to `SetBass`. Bass output reads -5 within one Tick.
       The Sonos app's EQ panel shows -5 too.
@@ -332,8 +357,9 @@ LBS 22002 onto the canvas.
 
 ## Resilience
 
-- [ ] Power off the Sonos player. Within ~5–10 s `Online` drops to 0
-      and `LastError` reads `UNREACHABLE`. No crash.
+- [ ] Power off the Sonos player. Within one PollInterval (default
+      60 s) `Online` drops to 0. `LastError` stays empty until a
+      command is sent; that command then sets `UNREACHABLE`. No crash.
 - [ ] Power the player back on. Within ~60 s `Online` returns to 1,
       `Subscribed` returns to 1.
       The block subscribes afresh on the first successful poll after
@@ -382,11 +408,13 @@ LBS 22002 onto the canvas.
 - [ ] Rename a player in the Admin so a Player/Sound block's `Host`
       no longer resolves: `Online` drops to 0 on the next Tick (it used
       to stay at its last value).
-- [ ] Admin start with port 8080 still taken: `LastError` =
-      `PORT_BIND_FAILED`, the registry is still loaded (Player blocks
-      keep resolving names) and the UI comes up as soon as the port
-      is free (watchdog every discovery tick). Nothing in the saved
-      registry is lost.
+- [ ] Admin start with port 8080 still taken: the UI binds 8090,
+      8091, 8092 or else a free OS port (`ListenPort` shows which),
+      the debug page shows `PORT MISMATCH`, and the registry is still
+      loaded (Player blocks keep resolving names). Once 8080 is free
+      the Admin moves back to it on its own (checked every discovery
+      tick). `PORT_BIND_FAILED` only appears when no port at all can
+      be bound. Nothing in the saved registry is lost.
 - [ ] Remove a player in the Admin that is master of a group preset:
       the first member becomes master; a group with no members left
       is removed.
@@ -399,10 +427,11 @@ LBS 22002 onto the canvas.
 
 If your player is on a newer Sonos firmware:
 
-- [ ] After a successful preset start, `LastError` is empty. If
-      `714` / `716` / `800` appeared briefly and was then cleared,
-      the metadata-fallback ladder fired and recovered — log this
-      for the project notes.
+- [ ] After a successful preset start, `LastError` is empty. The
+      metadata-fallback ladder (direct-stream presets) is silent: a
+      rejected first attempt (`714` / `716` / `800`) is not shown.
+      `RADIO_START_FAILED` appears only when both attempts fail —
+      log that for the project notes.
 - [ ] Confirm a NOTIFY arrives at least once (the debug page's
       `Notifies received` counter increments above zero).
 - [ ] If using `PlaySound`: confirm the native AudioClip path is in

@@ -50,7 +50,7 @@ KNX group address whose flipping drives the action.
 | 5/0/20 | 5.001 | `SetVolume`  | Absolute volume 0–100 % |
 | 5/0/21 | 1.001 | `VolUp`      | Rising edge adds `VolStep` |
 | 5/0/22 | 1.001 | `VolDown`    | Rising edge subtracts `VolStep` |
-| 5/0/23 | 1.008 | `VolUpDown`  | DPT 1.008 "Up/Down" rocker — wire the single 1-bit GA straight in. Each write of 1 adds `VolStep`, each write of 0 subtracts. No helper logic blocks needed. |
+| 5/0/23 | 1.007 | `VolUpDown`  | One 1-bit GA for both directions: each write of 1 adds `VolStep`, each write of 0 subtracts (DPT 1.007 "Step"). A DPT 1.008 "Up/Down" object sends 0 for up — invert it or use `VolUp` / `VolDown`. |
 | 5/0/24 | 1.001 | `SetMute`    | **Value-driven** — 1 = mute, 0 = unmute. Pair with a KNX switch GA that carries the desired mute state. The Mute output mirrors what the player actually does. |
 
 ### Play mode (shuffle / repeat)
@@ -91,10 +91,10 @@ sends to the wired KNX group address with the configured DPT.
 
 | GA | DPT | Output | Value |
 | --- | --- | --- | --- |
-| 5/0/100 | 16.001 | `ZoneName`  | The Sonos Zone Name from the Sonos app ("Living Room"). Updated on every Tick — picks up app-side renames within one poll interval. |
+| 5/0/100 | 16.001 | `ZoneName`  | The Sonos Zone Name from the Sonos app ("Living Room"). Taken from the Admin registry, so an app-side rename shows up after the Admin's next discovery scan (default 300 s) plus one poll; without the Admin, within one poll interval. |
 | 5/0/101 | 1.002  | `Online`    | 1 = player responded recently |
 | 5/0/102 | 1.002  | `Subscribed`| 1 = both AVTransport + RenderingControl UPnP subscriptions alive |
-| 5/0/103 | 16.001 | `LastError` | Last error code (`UNREACHABLE`, UPnP fault code, `PRESET_NOT_FOUND: <n>`, `NO_PRESETS`, `GROUP_NOT_FOUND: <n>`, `GROUP_MASTER_UNKNOWN: <id>`, `GROUP_MASTER_UNREACHABLE: <room>`, `GROUP_PARTIAL: <room (reason)>, …`, `SOUND_NOT_FOUND: <n>`, `HOST_IDENTITY_MISMATCH`, `EXCEPTION: …`). Cleared by the first successful poll once the error has been visible for at least 30 s. |
+| 5/0/103 | 16.001 | `LastError` | Last error code (`NO_HOST_CONFIGURED`, `UNREACHABLE`, `HTTP_<status>`, numeric UPnP fault code, `HOST_IDENTITY_MISMATCH`, `PRESET_NOT_FOUND: <n>`, `NO_PRESETS`, `GROUP_NOT_FOUND: <n>`, `GROUP_MASTER_UNKNOWN: <id>`, `GROUP_MASTER_NO_UUID`, `GROUP_MASTER_UNREACHABLE: <room>`, `GROUP_PARTIAL: <room (reason)>, …`, `JOIN_FAILED`, `RADIO_START_FAILED`, `PLAYLIST_NO_UUID`, `SUBSCRIBE_FAILED`, `SOUND_NOT_FOUND: <n>`, `EXCEPTION: …`). 14-byte DPT 16.001 cuts the detail off; the debug page shows the full text. Cleared by the first successful poll once the error has been visible for at least 30 s. |
 
 ### Playback state
 
@@ -215,17 +215,24 @@ the longest timer Sonos accepts.
   different in ETS but identical on the wire. Use 1.001 for commands
   the user triggers, 1.002 for status feedback (this is the convention
   used above).
-- **DPT 1.008** "Up/Down": wire the single GA straight to `VolUpDown`
-  (1 = up, 0 = down, step `VolStep`). No splitting into `VolUp` /
-  `VolDown` needed.
+- **DPT 1.007** "Step" (1 = increase, 0 = decrease): wire the single
+  GA straight to `VolUpDown` (step `VolStep`). **DPT 1.008** "Up/Down"
+  is the opposite (0 = up, 1 = down) — invert it in ETS / Experte or
+  use `VolUp` / `VolDown`, otherwise the rocker works the wrong way.
 - **DPT 5.001** "Scaling" represents 0–100 % as 0–255 on the wire. Experte
   handles the conversion in both directions; the LBS sees 0–100.
-- **DPT 5.010** "Counter pulses (1 byte)" — standard 0–255 mapping. Plenty
-  for preset / sound / group indices.
-- **DPT 16.001** "Character string (ISO 10646 / UTF-8)" handles
-  accented characters in track titles, zone names, error codes. The
-  LBS encodes string outputs as iso-8859-15 bytes per the HSL3 SDK
-  rule; Experte converts to the chosen DPT format.
+- **DPT 5.010** "Counter pulses (1 byte)" — 0–255. Enough for preset /
+  sound / group numbers up to 255 (global presets up to # 245); with
+  higher numbers in the Admin use **DPT 7.001** (2 byte).
+- **DPT 16.001** "Character string (ISO 8859-1)" carries at most **14
+  characters**. The LBS writes text outputs as iso-8859-15 bytes;
+  characters outside Latin-1 (emoji, Polish, Turkish, CJK) arrive as
+  "?". Longer texts (titles, error codes) only fit on a 14-character
+  group address with the marquee (Max text length 14 or less, see
+  below). `AlbumArtURI` never scrolls: wire it only to an internal HS
+  text object (e.g. for an image widget), not to a DPT 16 address.
+- **SleepTimerRemaining** goes up to 86 340 s (23:59 h): DPT 7.005
+  ends at 65 535 s, use **DPT 13.100** (4 byte) for long timers.
 
 ## Pattern: one-button-per-preset vs single-value
 
@@ -328,10 +335,15 @@ Trade-offs to be aware of:
 
 - The `SetMute` / `MuteToggle` distinction still applies — see the
   Volume / Mute table above.
-- `MuteToggle`, `PlayPause`, `NextPrev`, `VolUpDown` and the rising-
-  edge buttons (`Play`, `Pause`, `Stop`, `Next`, `Prev`, `VolUp`,
-  `VolDown`, `Ungroup`, `Resubscribe`) are commands, not state
-  mirrors, so they're not loop-prone and have no suppression.
+- `MuteToggle`, `NextPrev`, `VolUpDown` and the rising-edge buttons
+  (`Play`, `Pause`, `Stop`, `Next`, `Prev`, `VolUp`, `VolDown`,
+  `Ungroup`, `Resubscribe`) are commands, not state mirrors, so they're
+  not loop-prone and have no suppression.
+- `PlayPause` may share its GA with `IsPlaying` (a visualisation
+  toggle): a `PlayPause` value equal to what `IsPlaying` sent less
+  than 2 s before is taken as that echo and ignored. Without this the
+  short `IsPlaying = 0` at every track change (TRANSITIONING) paused
+  the player at the end of each song.
 - A status output that hasn't been written yet (first cycle after
   download) won't broadcast its init value to KNX — the bus stays
   unchanged until the player produces a real reading. That's the
@@ -351,7 +363,9 @@ Configure the maximum visible length once in the Admin web UI's
 overrides*. Field name: **Max text length**. Behaviour:
 
 - **0 (default)** — marquee disabled. Text is emitted at its full
-  length; the visualisation handles overflow.
+  length; the visualisation handles overflow. On a player card, 0
+  turns the marquee off for that player even when the project default
+  is on; an empty field means "use the project default".
 - **`N > 0`** — any output whose text exceeds N characters scrolls
   one character per second through the full value, with a three-
   space separator between repetitions. Texts at or below N
