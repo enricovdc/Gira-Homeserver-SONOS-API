@@ -778,10 +778,16 @@ class _HttpWatchdog(object):
             self._seq += 1
             token = self._seq
             self._calls[token] = (deadline, sock)
-            if self._thread is None:
-                self._thread = threading.Thread(
+            if self._thread is None or not self._thread.is_alive():
+                t = threading.Thread(
                     target=self._loop, name="sonos-http-deadline", daemon=True)
-                self._thread.start()
+                try:
+                    t.start()
+                    self._thread = t    # the loop waits for _cv until here
+                except RuntimeError:
+                    # No thread now: this call keeps its per-read
+                    # timeout only; the next call tries again.
+                    pass
             self._cv.notify()
             return token
 
@@ -810,9 +816,8 @@ class _HttpWatchdog(object):
                         wait = min(d for d, _s in self._calls.values()) - now
                         self._cv.wait(max(0.01, wait))
                         continue
-                    self._cv.wait(self.IDLE_EXIT_S)
-                    if not self._calls:
-                        self._thread = None
+                    if not self._cv.wait(self.IDLE_EXIT_S) and not self._calls:
+                        self._thread = None     # a minute without calls
                         return
                     continue
             for sock in expired:
@@ -821,7 +826,7 @@ class _HttpWatchdog(object):
                     # Wakes the reading thread: its recv returns. A
                     # socket already closed raises (its fd is -1).
                     sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
+                except Exception:  # noqa: BLE001 - this thread must not die
                     pass
 
 
@@ -1440,10 +1445,13 @@ class _SerialRunner:
     MAX_WAIT_S = 30.0
     IDLE_EXIT_S = 60.0
 
-    def __init__(self, run, name, on_drop=None):
+    def __init__(self, run, name, on_drop=None, on_stale=None):
         self._run = run
         self._name = name
         self._on_drop = on_drop
+        # Called on the worker thread (not in node context) for each
+        # command dropped as stale; on_drop runs in submit (on_calc).
+        self._on_stale = on_stale
         self._cv = threading.Condition()
         self._q = []          # [(key, fn, merge bucket or None, queued at)]
         self._thread = None
@@ -1505,9 +1513,9 @@ class _SerialRunner:
                 if stale:
                     self.dropped += 1
             if stale:
-                if self._on_drop is not None:
+                if self._on_stale is not None:
                     try:
-                        self._on_drop()
+                        self._on_stale()
                     except Exception:
                         pass
                 continue
@@ -1531,6 +1539,12 @@ class LogicModule:
         self._sid_rc = ""
         self._sub_av_exp = 0.0
         self._sub_rc_exp = 0.0
+        # Renew at the next tick although the expiry is not near (speaker
+        # back after an outage, or a change no event reported). A flag,
+        # not a zeroed expiry: a 5xx answer to that renewal must still
+        # see the real expiry and keep the subscription.
+        self._renew_av_now = False
+        self._renew_rc_now = False
         self._last_state = ""
         self._last_volume = -1
         self._last_mute = None
@@ -1573,8 +1587,12 @@ class LogicModule:
         self._preset_lock = threading.Lock()
         # Ordered command execution (see _SerialRunner) + a guard so a
         # slow poll (speaker hanging on every request) can't stack ticks.
-        self._serial = _SerialRunner(self._run_safely, "sonos-player-cmd",
-                                     on_drop=self._note_cmd_dropped)
+        self._serial = _SerialRunner(
+            self._run_safely, "sonos-player-cmd",
+            on_drop=self._note_cmd_dropped,
+            # Stale drops happen on the worker thread: outputs and the
+            # debug page only from node context.
+            on_stale=lambda: self.fw.run_in_context(self._note_cmd_dropped, ()))
         self._tick_lock = threading.Lock()
         # S1 sound fallback (snapshot → clip → restore). _sound_gen
         # identifies the newest clip; _sound_snapshot is the state from
@@ -1714,10 +1732,7 @@ class LogicModule:
             # subscriptions, its UUID (the identity gate would reject
             # the new one forever; playlist presets would target the
             # old queue), the verified IP and its now/playing state.
-            self._sid_av = ""
-            self._sid_rc = ""
-            self._sub_av_exp = 0.0
-            self._sub_rc_exp = 0.0
+            self._drop_subscriptions()
             self._uuid = ""
             self._last_verified_host = ""
             self._reachable = None
@@ -2132,9 +2147,17 @@ class LogicModule:
         if not self._tick_lock.acquire(timeout=60):
             return      # the next tick subscribes (SIDs are cleared)
         try:
-            for short, sid in zip(("av", "rc"), old):
-                if sid:
-                    self._upnp("UNSUBSCRIBE", EVENT_PATHS[short], {"SID": sid})
+            # Also whatever the tick holds now: a renewal that was in
+            # flight when the button was pressed put the old SID back
+            # (or the tick made a fresh pair after the clear). Cancelled
+            # only for the old ones would leave a SID here that the
+            # speaker no longer knows - no events for up to 25 minutes.
+            current = (self._sid_av, self._sid_rc)
+            self._drop_subscriptions()
+            for short, a, b in zip(("av", "rc"), old, current):
+                for sid in {a, b}:
+                    if sid:
+                        self._upnp("UNSUBSCRIBE", EVENT_PATHS[short], {"SID": sid})
             self._maintain_subscriptions()
         finally:
             self._tick_lock.release()
@@ -2922,9 +2945,18 @@ class LogicModule:
             if self._sound_worker_busy:
                 return
             self._sound_worker_busy = True
-        self._run_detached(self._sound_worker)
+        try:
+            self._run_detached(self._sound_worker)
+        except Exception:
+            # No thread could be started: do not leave PlaySound dead.
+            with self._sound_lock:
+                self._sound_worker_busy = False
+            raise
 
     def _sound_worker(self):
+        # _sound_lock is held only for a few assignments: on_calc takes
+        # it in _request_sound, and all logic modules share one process.
+        finished = False
         try:
             while True:
                 leftover = None
@@ -2934,6 +2966,7 @@ class LogicModule:
                         leftover = self._sound_snapshot
                         if leftover is None:
                             self._sound_worker_busy = False
+                            finished = True
                             return
                         ver = self._sound_snapshot_ver
                 if idx is not None:
@@ -2949,12 +2982,21 @@ class LogicModule:
                     if self._sound_snapshot is leftover and self._sound_request is None:
                         self._sound_snapshot = None
         finally:
-            with self._sound_lock:
-                if self._sound_worker_busy and self._sound_request is None:
-                    self._sound_worker_busy = False
-                elif self._sound_worker_busy:
-                    # Raised with a request waiting: hand it on.
-                    self._run_detached(self._sound_worker)
+            if not finished:
+                # Raised: hand a waiting request on to a new worker, or
+                # mark the worker idle. (A clean exit already did that
+                # under the lock; doing it again here could start a
+                # second worker next to one _request_sound just started.)
+                with self._sound_lock:
+                    hand_on = self._sound_request is not None
+                    if not hand_on:
+                        self._sound_worker_busy = False
+                if hand_on:
+                    try:
+                        self._run_detached(self._sound_worker)
+                    except Exception:  # noqa: BLE001
+                        with self._sound_lock:
+                            self._sound_worker_busy = False
 
     def _action_play_sound(self, spec):
         """Play a notification clip from the Admin sounds library —
@@ -3016,10 +3058,17 @@ class LogicModule:
         with self._sound_lock:
             self._sound_gen += 1
             gen = self._sound_gen
-            if self._sound_snapshot is None:
-                self._sound_snapshot = self._snapshot_transport()
-                self._sound_snapshot_ver = preset_ver
             snapshot = self._sound_snapshot
+        if snapshot is None:
+            # Five SOAP calls: not while holding the lock on_calc takes
+            # for the next PlaySound press. Only this block's single
+            # sound worker snapshots, so nobody else sets it meanwhile.
+            snapshot = self._snapshot_transport()
+            with self._sound_lock:
+                if self._sound_snapshot is None:
+                    self._sound_snapshot = snapshot
+                    self._sound_snapshot_ver = preset_ver
+                snapshot = self._sound_snapshot
 
         def superseded():
             return (gen != self._sound_gen
@@ -3283,6 +3332,12 @@ class LogicModule:
     def _gate_host(self, host):
         """Run the identity check for ``host`` unless it is already
         verified. Returns False only on a positive mismatch."""
+        return self._check_host(host) is not False
+
+    def _check_host(self, host):
+        """True = verified (now or recently) or nothing to compare,
+        False = another speaker answers at ``host``, None = it could
+        not be checked (no answer to the device description)."""
         if not host:
             return True
         now = time.monotonic()
@@ -3290,12 +3345,10 @@ class LogicModule:
                 and now - self._verified_at < self.REVERIFY_S:
             return True
         result = self._verify_host_identity(host)
-        if result is False:
-            return False
         if result is True:
             self._last_verified_host = host
             self._verified_at = now
-        return True
+        return result
 
     def _tick_work(self):
         # Keep the shared NOTIFY listener alive. It's class-level, so a
@@ -3365,25 +3418,31 @@ class LogicModule:
         # the IP has actually changed since the last confirmed check,
         # so steady-state cost is zero. A positive mismatch takes the
         # player offline this tick; next tick re-resolves cleanly.
-        if not self._gate_host(self._host):
+        verdict = self._check_host(self._host)
+        if verdict is False:
             self.fw.run_in_context(
                 self._write_error, ("HOST_IDENTITY_MISMATCH",))
             self._host = ""
             self._last_verified_host = ""
             self._go_offline()
             return
-
-        # Refresh the player's Sonos Zone Name. Cheap (one GET); also
-        # picks up renames the user made in the Sonos app.
-        zone = self._fetch_zone_name()
-        if zone and zone != self._last_zone_name:
-            self._last_zone_name = zone
-            self.fw.run_in_context(self._publish_zone_name, ())
-
-        # Status poll fallback (cheap on LAN).
-        poll_started = time.monotonic()
-        ok, body, _err = self._soap("AVTransport", "GetTransportInfo", ENV_GET_TRANSPORT)
+        if verdict is None:
+            # The device description got no answer: this poll failed.
+            # Going on to GetTransportInfo waited out a second deadline
+            # (with the zone name a third) before Online dropped.
+            ok = False
+        else:
+            # Status poll fallback (cheap on LAN).
+            poll_started = time.monotonic()
+            ok, body, _err = self._soap("AVTransport", "GetTransportInfo", ENV_GET_TRANSPORT)
         if ok:
+            # Refresh the player's Sonos Zone Name (Admin registry, or one
+            # GET); also picks up renames made in the Sonos app. Only
+            # once the speaker answered.
+            zone = self._fetch_zone_name()
+            if zone and zone != self._last_zone_name:
+                self._last_zone_name = zone
+                self.fw.run_in_context(self._publish_zone_name, ())
             state = extract_response_field(body, "CurrentTransportState")
             vol = self._get_volume_blocking()
             mute_ok, mute_body, _err = self._soap("RenderingControl", "GetMute", ENV_GET_MUTE)
@@ -3423,7 +3482,9 @@ class LogicModule:
                 (True, state, vol, mute, title, artist, album, album_art,
                  play_mode, track_uri, actions, stream_content, poll_started),
             )
-            self._check_events_alive(state, vol, mute, poll_started)
+            self._check_events_alive(
+                state, vol, mute, poll_started,
+                track=None if track_uri is None else (track_uri, title, stream_content))
         else:
             self.fw.run_in_context(
                 self._apply_status_poll,
@@ -3447,28 +3508,31 @@ class LogicModule:
             # answers 412 and gets a fresh SUBSCRIBE, after a short
             # dropout the same SID is kept (no orphaned second pair
             # left sending events until it expires).
-            self._sub_av_exp = self._sub_rc_exp = 0.0
+            self._renew_av_now = self._renew_rc_now = True
         self._maintain_subscriptions()
 
-    def _check_events_alive(self, state, vol, mute, now):
+    def _check_events_alive(self, state, vol, mute, now, track=None):
         """A speaker that rebooted between two polls has forgotten our
         subscriptions, yet they look valid here until their renewal is
         due (up to half an hour): the room ran on polls only. When the
         poll sees a change that no event reported since the previous
         poll, renew that subscription now - a rebooted speaker answers
         412 and gets a fresh SUBSCRIBE; otherwise it costs one renewal."""
-        prev, self._prev_poll = self._prev_poll, (now, state, vol, mute)
+        prev, self._prev_poll = self._prev_poll, (now, state, vol, mute, track)
         if prev is None:
             return
         since = prev[0]
 
         def changed(a, b):
             return a is not None and b is not None and a != b and a != -1 and b != -1
-        if self._sid_av and changed(state, prev[1]) and self._notify_av_at < since:
-            self._sub_av_exp = 0.0
+        # A new track or stream title counts too: a playing speaker
+        # rarely changes state, and a quiet room never its volume.
+        if self._sid_av and (changed(state, prev[1]) or changed(track, prev[4])) \
+                and self._notify_av_at < since:
+            self._renew_av_now = True
         if self._sid_rc and (changed(vol, prev[2]) or changed(mute, prev[3])) \
                 and self._notify_rc_at < since:
-            self._sub_rc_exp = 0.0
+            self._renew_rc_now = True
 
     def _go_offline(self):
         """No usable speaker this tick (unresolvable Host, identity
@@ -3488,6 +3552,8 @@ class LogicModule:
         self._sid_rc = ""
         self._sub_av_exp = 0.0
         self._sub_rc_exp = 0.0
+        self._renew_av_now = False
+        self._renew_rc_now = False
 
     def _maintain_subscriptions(self):
         if not self._callback_base or not self._host_spec:
@@ -3518,9 +3584,11 @@ class LogicModule:
         cb_av = "{}/upnp/{}/av".format(self._callback_base, rk)
         cb_rc = "{}/upnp/{}/rc".format(self._callback_base, rk)
 
-        if not self._sid_av or (self._sub_av_exp - now) < self._renew_threshold_s:
+        if not self._sid_av or self._renew_av_now \
+                or (self._sub_av_exp - now) < self._renew_threshold_s:
             self._subscribe_or_renew("av", "AVTransport", cb_av)
-        if not self._sid_rc or (self._sub_rc_exp - now) < self._renew_threshold_s:
+        if not self._sid_rc or self._renew_rc_now \
+                or (self._sub_rc_exp - now) < self._renew_threshold_s:
             self._subscribe_or_renew("rc", "RenderingControl", cb_rc)
 
     def _subscribe_or_renew(self, short, service_name, callback_url):
@@ -3540,6 +3608,7 @@ class LogicModule:
                 # fresh SUBSCRIBE now would leave the old one running
                 # on the speaker if it was only a short dropout.
                 return
+            setattr(self, "_renew_" + short + "_now", False)
             if status >= 500 and getattr(self, exp_attr) > time.monotonic():
                 # The speaker is busy, not saying the SID is unknown:
                 # keep it and renew again next tick. A fresh SUBSCRIBE
@@ -3552,6 +3621,12 @@ class LogicModule:
                 setattr(self, sid_attr, "")
                 setattr(self, exp_attr, 0.0)
                 existing_sid = ""
+                if status < 500:
+                    # A restarted speaker forgot the other one as well;
+                    # in a quiet room no poll would ever show it.
+                    other = "rc" if short == "av" else "av"
+                    if getattr(self, "_sid_" + other):
+                        setattr(self, "_renew_" + other + "_now", True)
             else:
                 new_sid = headers.get("sid", existing_sid)
                 granted = self._sub_timeout_s

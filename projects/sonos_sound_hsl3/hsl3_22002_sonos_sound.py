@@ -320,10 +320,16 @@ class _HttpWatchdog(object):
             self._seq += 1
             token = self._seq
             self._calls[token] = (deadline, sock)
-            if self._thread is None:
-                self._thread = threading.Thread(
+            if self._thread is None or not self._thread.is_alive():
+                t = threading.Thread(
                     target=self._loop, name="sonos-http-deadline", daemon=True)
-                self._thread.start()
+                try:
+                    t.start()
+                    self._thread = t    # the loop waits for _cv until here
+                except RuntimeError:
+                    # No thread now: this call keeps its per-read
+                    # timeout only; the next call tries again.
+                    pass
             self._cv.notify()
             return token
 
@@ -352,9 +358,8 @@ class _HttpWatchdog(object):
                         wait = min(d for d, _s in self._calls.values()) - now
                         self._cv.wait(max(0.01, wait))
                         continue
-                    self._cv.wait(self.IDLE_EXIT_S)
-                    if not self._calls:
-                        self._thread = None
+                    if not self._cv.wait(self.IDLE_EXIT_S) and not self._calls:
+                        self._thread = None     # a minute without calls
                         return
                     continue
             for sock in expired:
@@ -363,7 +368,7 @@ class _HttpWatchdog(object):
                     # Wakes the reading thread: its recv returns. A
                     # socket already closed raises (its fd is -1).
                     sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
+                except Exception:  # noqa: BLE001 - this thread must not die
                     pass
 
 
@@ -1094,20 +1099,30 @@ class LogicModule:
             # _coordinator_host.
             return self._post(host, service, action, envelope)
         host = self._host
-        now = time.monotonic()
-        if host and (host != self._last_verified_host
-                     or now - self._verified_at >= self.REVERIFY_S):
-            verdict = self._verify_host_identity(host)
-            if verdict is False:
-                # Never send bass/night mode/TV input to the wrong room.
-                if self._host == host:
-                    self._host = ""
-                self._last_verified_host = ""
-                return False, "", "HOST_IDENTITY_MISMATCH"
-            if verdict is True:
-                self._last_verified_host = host
-                self._verified_at = now
+        if self._check_host(host) is False:
+            # Never send bass/night mode/TV input to the wrong room.
+            return False, "", "HOST_IDENTITY_MISMATCH"
         return self._post(host, service, action, envelope)
+
+    def _check_host(self, host):
+        """Identity check of ``host`` unless verified recently. True =
+        verified or nothing to compare, False = another speaker answers
+        there (the host is cleared), None = could not be checked."""
+        if not host:
+            return True
+        now = time.monotonic()
+        if host == self._last_verified_host \
+                and now - self._verified_at < self.REVERIFY_S:
+            return True
+        verdict = self._verify_host_identity(host)
+        if verdict is True:
+            self._last_verified_host = host
+            self._verified_at = now
+        elif verdict is False:
+            if self._host == host:
+                self._host = ""
+            self._last_verified_host = ""
+        return verdict
 
     def _post(self, host, service, action, envelope):
         url = "http://{}:1400{}".format(host, SERVICE_PATHS[service])
@@ -1374,6 +1389,18 @@ class LogicModule:
         if not self._host:
             # Renamed / removed in Admin, or Admin gone: show offline
             # instead of freezing every output at its last value.
+            self._ctx(self._mark_online, (False,))
+            return
+        if self._stale():
+            return
+        verdict = self._check_host(self._host)
+        if verdict is not True:
+            # No answer to the device description (None): offline now,
+            # instead of after a second deadline on GetBass. Another
+            # speaker at this address (False): never poll it.
+            if verdict is False:
+                self._ctx(self._write_error, ("HOST_IDENTITY_MISMATCH",))
+            self._last_verified_host = ""
             self._ctx(self._mark_online, (False,))
             return
 

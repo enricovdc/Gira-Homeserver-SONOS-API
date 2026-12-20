@@ -523,21 +523,38 @@ that misbehave, and each case now heals without a restart:
   an outage did not catch it.
 - **Subscriptions.** Resubscribe cancels the old subscriptions on the
   speaker before making new ones; each press used to leave one more
-  pair sending events until it expired. A renewal answered with a
-  server error (5xx: busy) keeps the subscription and tries again on
-  the next tick; only "unknown subscription" (412), or failing until it
-  expired, makes a fresh one.
+  pair sending events until it expired. It also cancels what a renewal
+  running at that moment put back. A renewal answered with a server
+  error (5xx: busy) keeps the subscription and tries again on the next
+  tick - also when the renewal was forced early (below); only "unknown
+  subscription" (412), or failing until it expired, makes a fresh one.
 - **Speaker restarted between two polls.** It forgot our subscriptions,
   which looked valid here for up to half an hour: the room ran on polls
-  only. When a poll sees a change in state, volume or mute that no event
-  reported, that subscription is renewed at once (a restarted speaker
-  answers 412 and gets a new one).
+  only. When a poll sees a change in state, track, stream title, volume
+  or mute that no event reported, that subscription is renewed at once
+  (a restarted speaker answers 412 and gets a new one). A 412 on one of
+  the two subscriptions renews the other one too: a restarted speaker
+  forgot both, and in a quiet room no poll shows a volume change.
+- **A poll fails at the first call without an answer.** When the
+  identity check is due and the device description gets no answer, the
+  poll ends there and the block shows offline. It used to go on to the
+  zone name and GetTransportInfo, and wait out two more time limits
+  (about 50 s instead of 16 s) before Online dropped.
 - **Sound clips.** One worker per block plays the newest PlaySound
   request; a request made while a clip plays replaces any other waiting
   one and ends the waiting clip early. Sixty doorbell presses used to
   start sixty threads that each sent their clip. If the newest request
   then plays nothing (unknown sound), the source that played before is
-  restored.
+  restored. The snapshot of the old source (five calls to the speaker)
+  is taken without holding the lock that a new press takes in
+  `on_calc`: the second press stalled every logic module for as long as
+  the speaker took to answer.
+- **Only node context writes outputs.** Commands dropped as stale are
+  noted on the outputs and the debug page through `run_in_context`, not
+  from the command worker's thread.
+- **No thread, no lasting damage.** If the system cannot start a thread
+  for a moment, the time-limit watchdog is started again by the next
+  call (also when it died), and PlaySound stays usable.
 - **NaN and infinity.** A DPT 14 telegram can carry them. They are
   ignored on value inputs (volume, bass, group volume, ...); `int()` of
   them raised in `on_calc` - for VolStep on every later telegram - and

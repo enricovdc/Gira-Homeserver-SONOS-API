@@ -1228,10 +1228,16 @@ class _HttpWatchdog(object):
             self._seq += 1
             token = self._seq
             self._calls[token] = (deadline, sock)
-            if self._thread is None:
-                self._thread = threading.Thread(
+            if self._thread is None or not self._thread.is_alive():
+                t = threading.Thread(
                     target=self._loop, name="sonos-http-deadline", daemon=True)
-                self._thread.start()
+                try:
+                    t.start()
+                    self._thread = t    # the loop waits for _cv until here
+                except RuntimeError:
+                    # No thread now: this call keeps its per-read
+                    # timeout only; the next call tries again.
+                    pass
             self._cv.notify()
             return token
 
@@ -1260,9 +1266,8 @@ class _HttpWatchdog(object):
                         wait = min(d for d, _s in self._calls.values()) - now
                         self._cv.wait(max(0.01, wait))
                         continue
-                    self._cv.wait(self.IDLE_EXIT_S)
-                    if not self._calls:
-                        self._thread = None
+                    if not self._cv.wait(self.IDLE_EXIT_S) and not self._calls:
+                        self._thread = None     # a minute without calls
                         return
                     continue
             for sock in expired:
@@ -1271,7 +1276,7 @@ class _HttpWatchdog(object):
                     # Wakes the reading thread: its recv returns. A
                     # socket already closed raises (its fd is -1).
                     sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
+                except Exception:  # noqa: BLE001 - this thread must not die
                     pass
 
 

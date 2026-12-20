@@ -10,9 +10,11 @@ nothing reaches a real Sonos player.
 import importlib.util
 import json
 import os
+import socket
 import sys
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 
@@ -532,7 +534,7 @@ class TestSonosPlayerLogicModule(unittest.TestCase):
         lm._host = "10.0.0.5"
         lm._callback_auto = False
         lm._callback_base = "http://10.0.0.2:8081"
-        lm._gate_host = lambda h: True
+        lm._check_host = lambda h: True
         lm._fetch_zone_name = lambda: ""
         lm._soap = lambda *a, **k: (reachable, "", "" if reachable else "UNREACHABLE")
         upnp = []
@@ -878,7 +880,7 @@ class TestSonosPlayerLogicModule(unittest.TestCase):
         lm._apply_status_poll(True, "PLAYING", 20, False, "", "")
         lm._host = "10.0.0.9"
         lm._sid_av = lm._sid_rc = "uuid:x"
-        lm._gate_host = lambda h: False
+        lm._check_host = lambda h: False
         lm._tick_work()
         self.assertEqual(fw.outputs["Online"], 0)
         self.assertEqual(fw.outputs["LastError"], b"HOST_IDENTITY_MISMATCH")
@@ -6456,7 +6458,7 @@ class TestScaleAndRobustness(unittest.TestCase):
         mod.resolve_host_spec = lambda spec: "10.20.0.7"
         mod._get_local_lan_ip = lambda host: asked.append(host) or "10.20.0.2"
         mod._ensure_listener_alive = lambda *a, **k: None
-        lm._gate_host = lambda host: False
+        lm._check_host = lambda host: False
         try:
             lm._tick_work()
         finally:
@@ -8104,9 +8106,10 @@ class TestChaosRecovery(unittest.TestCase):
     def test_command_that_waited_too_long_is_dropped(self):
         """A speaker that hung for a minute must not get twenty stale
         presses carried out one after the other once it answers."""
-        drops = []
+        drops, overflow = [], []
         r = self.player._SerialRunner(lambda fn: fn(), "chaos-runner",
-                                      on_drop=lambda: drops.append(1))
+                                      on_drop=lambda: overflow.append(1),
+                                      on_stale=lambda: drops.append(1))
         r.MAX_WAIT_S = 0.2
         gate = threading.Event()
         done = []
@@ -8123,6 +8126,7 @@ class TestChaosRecovery(unittest.TestCase):
         self.assertEqual(done, [])
         self.assertEqual(r.dropped, 2)
         self.assertEqual(len(drops), 2)
+        self.assertEqual(overflow, [])
         # A fresh command runs normally afterwards.
         r.submit(lambda: done.append("play"))
         end = time.monotonic() + 3
@@ -8141,7 +8145,7 @@ class TestChaosRecovery(unittest.TestCase):
         lm._host = "10.0.0.99"
         lm._callback_auto = False
         gated = []
-        lm._gate_host = lambda h: gated.append(h) or True
+        lm._check_host = lambda h: gated.append(h) or True
         lm._fetch_zone_name = lambda: ""
         lm._soap = lambda *a, **k: (False, "", "UNREACHABLE")
         lm._tick_work()
@@ -8167,7 +8171,7 @@ class TestChaosRecovery(unittest.TestCase):
         lm._host_spec = "10.0.0.7"
         lm._host = "10.0.0.7"
         lm._callback_auto = False
-        lm._gate_host = lambda h: True
+        lm._check_host = lambda h: True
         lm._fetch_zone_name = lambda: ""
         lm._soap = lambda *a, **k: (False, "", "UNREACHABLE")
         for _ in range(3):
@@ -8323,17 +8327,28 @@ class TestChaosRecovery(unittest.TestCase):
         # Events reported the changes: nothing to do.
         lm._notify_av_at = lm._notify_rc_at = t0 + 1
         lm._check_events_alive("STOPPED", 25, False, t0 + 2)
-        self.assertEqual((lm._sub_av_exp, lm._sub_rc_exp), (far, far))
+        self.assertEqual((lm._renew_av_now, lm._renew_rc_now), (False, False))
         # Unchanged state, no events: nothing to do either.
         lm._check_events_alive("STOPPED", 25, False, t0 + 4)
-        self.assertEqual((lm._sub_av_exp, lm._sub_rc_exp), (far, far))
+        self.assertEqual((lm._renew_av_now, lm._renew_rc_now), (False, False))
         # Volume changed without an rc event: only rc is renewed.
         lm._check_events_alive("STOPPED", 30, False, t0 + 6)
-        self.assertEqual(lm._sub_av_exp, far)
-        self.assertEqual(lm._sub_rc_exp, 0.0)
+        self.assertEqual((lm._renew_av_now, lm._renew_rc_now), (False, True))
         # State changed without an av event: av renewed too.
         lm._check_events_alive("PLAYING", 30, False, t0 + 8)
-        self.assertEqual(lm._sub_av_exp, 0.0)
+        self.assertTrue(lm._renew_av_now)
+        # The expiry itself is left alone (see the 5xx test below).
+        self.assertEqual((lm._sub_av_exp, lm._sub_rc_exp), (far, far))
+        # The next tick renews both, and the flags are cleared.
+        lm._host = "10.0.0.60"
+        lm._host_spec = "RINCON_AAAA"
+        lm._callback_base = lm._sub_callback_base = "http://10.0.0.2:8081"
+        sent = []
+        lm._upnp = lambda m, p, h: sent.append(dict(h)) or (
+            200, {"sid": h.get("SID", ""), "timeout": "Second-1800"})
+        lm._maintain_subscriptions()
+        self.assertEqual(sorted(h["SID"] for h in sent), ["uuid:av", "uuid:rc"])
+        self.assertEqual((lm._renew_av_now, lm._renew_rc_now), (False, False))
 
     def test_event_from_our_subscription_marks_it_alive(self):
         fw, lm = self._player()
@@ -8455,6 +8470,310 @@ class TestChaosRecovery(unittest.TestCase):
         self.assertEqual(f(0, 4), 4)
         self.assertEqual(f("x", 4), 4)
         self.assertEqual(f(600.7, 300), 600)
+
+
+class TestRound4bReviewFixes(unittest.TestCase):
+    """Bugs a review found in the recovery code itself."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.modules.setdefault("requests", _make_requests_stub())
+        cls.player = load_module(PLAYER_PY, "sonos_player_22000_r4b")
+        cls.admin = load_module(ADMIN_PY, "sonos_admin_22001_r4b")
+        cls.sound = load_module(SOUND_PY, "sonos_sound_22002_r4b")
+
+    def _player(self):
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        return fw, lm
+
+    def test_stale_drop_reaches_outputs_only_through_node_context(self):
+        """The worker thread dropped stale commands and wrote outputs
+        and the debug page itself - only node context may."""
+        fw, lm = self._player()
+        marshalled = []
+        fw.run_in_context = lambda cb, params: marshalled.append(cb)
+        lm._want_volume = 40
+        lm._serial._on_stale()
+        self.assertEqual(marshalled, [lm._note_cmd_dropped])
+        self.assertEqual(fw.outputs, {})
+        self.assertEqual(lm._want_volume, 40)
+
+    def test_second_play_sound_press_does_not_wait_for_the_snapshot(self):
+        """on_calc took the sound lock that the S1 fallback held for
+        five SOAP calls: the second doorbell press stalled every logic
+        module for as long as the speaker took to answer."""
+        fw, lm = self._player()
+        lm._host = "10.0.0.61"
+        in_snapshot = threading.Event()
+
+        def slow_snapshot():
+            in_snapshot.set()
+            time.sleep(0.6)
+            return {"currentUri": "x-rincon-mp3radio://r"}
+        lm._snapshot_transport = slow_snapshot
+        lm._soap = lambda svc, action, env: (
+            (False, "", "UPnPError 401") if action == "LoadAudioClip" else (True, "", ""))
+        lm._wait_until_stopped = lambda timeout_s, abort: None
+        lm._restore_transport = lambda snap, abort=None: None
+        orig = self.player._admin_sound_record
+        self.player._admin_sound_record = lambda *a, **k: {
+            "url": "http://10.0.0.2/bell.mp3", "name": "bell"}
+        self.addCleanup(setattr, self.player, "_admin_sound_record", orig)
+        lm._run_detached = lambda fn: threading.Thread(target=fn, daemon=True).start()
+        lm._request_sound(1)
+        self.assertTrue(in_snapshot.wait(2))
+        t0 = time.monotonic()
+        lm._request_sound(2)
+        self.assertLess(time.monotonic() - t0, 0.2)
+        end = time.monotonic() + 5
+        while lm._sound_worker_busy and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertFalse(lm._sound_worker_busy)
+        self.assertIsNone(lm._sound_snapshot)
+
+    def test_sound_worker_exit_never_starts_a_second_worker(self):
+        """A press right as the worker finished made its cleanup start
+        another worker next to the one the press started."""
+        fw, lm = self._player()
+        started = []
+        lm._run_detached = started.append
+
+        class HookLock(object):
+            def __init__(self):
+                self.lock = threading.Lock()
+                self.hook = None
+
+            def __enter__(self):
+                self.lock.acquire()
+                return self
+
+            def __exit__(self, *exc):
+                self.lock.release()
+                hook, self.hook = self.hook, None
+                if hook:
+                    hook()
+        lock = HookLock()
+        lm._sound_lock = lock
+        lm._sound_worker_busy = True
+        # Right after the worker's last look at the queue, a press.
+        lock.hook = lambda: lm._request_sound(5)
+        lm._sound_worker()
+        self.assertEqual(len(started), 1)
+        self.assertTrue(lm._sound_worker_busy)
+        self.assertEqual(lm._sound_request, 5)
+
+    def test_failed_worker_start_leaves_play_sound_usable(self):
+        fw, lm = self._player()
+
+        def no_thread(fn):
+            raise RuntimeError("can't start new thread")
+        lm._run_detached = no_thread
+        with self.assertRaises(RuntimeError):
+            lm._request_sound(1)
+        self.assertFalse(lm._sound_worker_busy)
+        started = []
+        lm._run_detached = started.append
+        lm._request_sound(2)
+        self.assertEqual(len(started), 1)
+
+    def test_resubscribe_during_a_renewal_cancels_what_the_tick_holds(self):
+        """A renewal in flight when Resubscribe was pressed put the old
+        SID back; the worker then cancelled it on the speaker but kept
+        it here - no events for up to 25 minutes."""
+        fw, lm = self._player()
+        lm._host_spec = "RINCON_AAAA"
+        lm._host = "10.0.0.60"
+        lm._callback_base = lm._sub_callback_base = "http://10.0.0.2:8081"
+        n = [0]
+        calls = []
+
+        def upnp(method, path, headers):
+            calls.append((method, dict(headers)))
+            if method == "UNSUBSCRIBE":
+                return 200, {}
+            n[0] += 1
+            return 200, {"sid": "uuid:new-{}".format(n[0]), "timeout": "Second-1800"}
+        lm._upnp = upnp
+        far = time.monotonic() + 1500
+        lm._sid_av, lm._sid_rc = "uuid:old-av", "uuid:old-rc"
+        lm._sub_av_exp = lm._sub_rc_exp = far
+        old = (lm._sid_av, lm._sid_rc)
+        lm._drop_subscriptions()                    # the press (on_calc)
+        lm._sid_av, lm._sub_av_exp = "uuid:old-av", far    # renewal lands
+        lm._sid_rc, lm._sub_rc_exp = "uuid:tick-rc", far   # tick made one
+        lm._resubscribe_guarded(old)
+        unsub = sorted(h["SID"] for m, h in calls if m == "UNSUBSCRIBE")
+        self.assertEqual(unsub, ["uuid:old-av", "uuid:old-rc", "uuid:tick-rc"])
+        self.assertEqual({lm._sid_av, lm._sid_rc}, {"uuid:new-1", "uuid:new-2"})
+
+    def test_forced_renewal_answered_5xx_keeps_the_subscription(self):
+        fw, lm = self._player()
+        lm._host_spec = "RINCON_AAAA"
+        lm._host = "10.0.0.60"
+        lm._callback_base = lm._sub_callback_base = "http://10.0.0.2:8081"
+        calls = []
+        lm._upnp = lambda m, p, h: calls.append(dict(h)) or (503, {})
+        far = time.monotonic() + 1500
+        lm._sid_av, lm._sid_rc = "uuid:av", "uuid:rc"
+        lm._sub_av_exp = lm._sub_rc_exp = far
+        lm._renew_av_now = True                     # change without event
+        lm._maintain_subscriptions()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].get("SID"), "uuid:av")
+        self.assertEqual(lm._sid_av, "uuid:av")
+        self.assertEqual(lm._sub_av_exp, far)
+        self.assertFalse(lm._renew_av_now)
+
+    def test_watchdog_survives_a_failed_thread_start(self):
+        for mod in (self.player, self.admin, self.sound):
+            wd = mod._HttpWatchdog()
+            real = mod.threading
+
+            class NoStart(threading.Thread):
+                def start(self):
+                    raise RuntimeError("can't start new thread")
+            mod.threading = types.SimpleNamespace(
+                Thread=NoStart, Condition=real.Condition)
+            try:
+                tok = wd.watch(object(), time.monotonic() + 10)
+            finally:
+                mod.threading = real
+            self.assertIsNone(wd._thread)
+            self.assertFalse(wd.done(tok))
+            tok = wd.watch(object(), time.monotonic() + 10)
+            self.assertIsNotNone(wd._thread)
+            self.assertFalse(wd.done(tok))
+
+
+class TestChaosRetestFixes(unittest.TestCase):
+    """Found when the chaos run was repeated on the recovery code."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.modules.setdefault("requests", _make_requests_stub())
+        cls.player = load_module(PLAYER_PY, "sonos_player_22000_retest")
+        cls.admin = load_module(ADMIN_PY, "sonos_admin_22001_retest")
+        cls.sound = load_module(SOUND_PY, "sonos_sound_22002_retest")
+
+    def _player(self):
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        return fw, lm
+
+    def test_player_poll_fails_at_the_first_unanswered_call(self):
+        """Identity check due and no answer to the device description:
+        the poll went on to the zone name and GetTransportInfo and
+        waited out two more deadlines before Online dropped."""
+        fw, lm = self._player()
+        lm._host_spec = "RINCON_AAAA"
+        lm._host = "10.0.0.70"
+        lm._callback_auto = False
+        lm._reachable = True
+        lm._last_verified_host = "10.0.0.70"
+        lm._verified_at = time.monotonic() - lm.REVERIFY_S - 1
+        lm._fetch_device_xml = lambda *a: ""
+        soap = []
+        lm._soap = lambda *a, **k: soap.append(a[1]) or (False, "", "UNREACHABLE")
+        lm._fetch_zone_name = lambda: soap.append("zone") or ""
+        lm._apply_status_poll(True, "PLAYING", 20, False, "", "")
+        lm._tick_work()
+        self.assertEqual(soap, [])
+        self.assertEqual(fw.outputs["Online"], 0)
+        self.assertFalse(lm._reachable)
+        self.assertEqual(lm._last_verified_host, "")
+
+    def test_sound_poll_fails_at_the_first_unanswered_call(self):
+        fw = StubFramework()
+        lm = self.sound.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._host_spec = "10.0.0.71"         # an IP: no registry involved
+        lm._uuid = "RINCON_AAAA"
+        lm._host = "10.0.0.71"
+        lm._online = True
+        lm._fetch_udn = lambda h: ""
+        posts = []
+        lm._post = lambda *a: posts.append(a[2]) or (False, "", "UNREACHABLE")
+        lm._tick_work()
+        self.assertEqual(posts, [])
+        self.assertEqual(fw.outputs["Online"], 0)
+        # Another speaker at that address: error, still no poll.
+        lm._fetch_udn = lambda h: "RINCON_BBBB"
+        lm._tick_work()
+        self.assertEqual(posts, [])
+        self.assertEqual(fw.outputs["LastError"], b"HOST_IDENTITY_MISMATCH")
+
+    def test_new_track_without_event_renews_av(self):
+        """A playing speaker rarely changes state: after a restart its
+        AV subscription stayed lost while track after track played."""
+        fw, lm = self._player()
+        lm._sid_av, lm._sid_rc = "uuid:av", "uuid:rc"
+        t0 = time.monotonic()
+        lm._check_events_alive("PLAYING", 20, False, t0, track=("x-sonos:1", "A", ""))
+        lm._check_events_alive("PLAYING", 20, False, t0 + 2, track=None)
+        self.assertFalse(lm._renew_av_now)
+        lm._check_events_alive("PLAYING", 20, False, t0 + 4, track=("x-sonos:1", "A", ""))
+        self.assertFalse(lm._renew_av_now)
+        lm._check_events_alive("PLAYING", 20, False, t0 + 6, track=("x-sonos:2", "B", ""))
+        self.assertTrue(lm._renew_av_now)
+        self.assertFalse(lm._renew_rc_now)
+
+    def test_unknown_subscription_renews_the_other_one_too(self):
+        """A restarted speaker forgot both subscriptions; in a quiet
+        room no poll ever showed the RenderingControl one was gone."""
+        fw, lm = self._player()
+        lm._host_spec = "RINCON_AAAA"
+        lm._host = "10.0.0.72"
+        lm._callback_base = lm._sub_callback_base = "http://10.0.0.2:8081"
+        far = time.monotonic() + 1500
+        lm._sid_av, lm._sid_rc = "uuid:av", "uuid:rc"
+        lm._sub_av_exp = lm._sub_rc_exp = far
+        calls = []
+
+        def upnp(method, path, headers):
+            calls.append((path, dict(headers)))
+            if "SID" in headers:
+                return 412, {}
+            return 200, {"sid": "uuid:fresh-" + str(len(calls)), "timeout": "Second-1800"}
+        lm._upnp = upnp
+        lm._renew_av_now = True
+        lm._maintain_subscriptions()
+        self.assertTrue(lm._sid_av.startswith("uuid:fresh"))
+        self.assertTrue(lm._sid_rc.startswith("uuid:fresh"))
+        renewed = [h["SID"] for _p, h in calls if "SID" in h]
+        self.assertEqual(renewed, ["uuid:av", "uuid:rc"])
+
+    def test_watchdog_thread_restarts_after_dying(self):
+        for mod in (self.player, self.admin, self.sound):
+            wd = mod._HttpWatchdog()
+            dead = threading.Thread(target=lambda: None)
+            dead.start()
+            dead.join()
+            wd._thread = dead           # died without clearing itself
+            tok = wd.watch(object(), time.monotonic() + 10)
+            self.assertIsNot(wd._thread, dead)
+            self.assertTrue(wd._thread.is_alive())
+            self.assertFalse(wd.done(tok))
+
+    def test_watchdog_stays_up_between_calls(self):
+        """It ended at the first call to finish after a cut instead of
+        after a minute without calls: a thread start per cut."""
+        wd = self.player._HttpWatchdog()
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        tok = wd.watch(a, time.monotonic() + 0.05)
+        time.sleep(0.3)
+        self.assertTrue(wd.done(tok))           # it was cut
+        first = wd._thread
+        time.sleep(0.1)
+        self.assertIs(wd._thread, first)
+        self.assertTrue(first.is_alive())
+        tok = wd.watch(b, time.monotonic() + 10)
+        self.assertIs(wd._thread, first)
+        self.assertFalse(wd.done(tok))
 
 
 if __name__ == "__main__":
