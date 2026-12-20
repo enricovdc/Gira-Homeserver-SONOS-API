@@ -1043,8 +1043,12 @@ class LogicModule:
         try:
             self._repoll = False
             self._tls.gen = self._gen
+            # .cut: a call of this poll to the speaker got no answer in
+            # time; the rest of the poll skips it (see _poll_cut).
+            self._tls.polling, self._tls.cut = True, False
             self._tick_work()
         finally:
+            self._tls.polling = False
             self._tls.gen = None
             self._tick_lock.release()
 
@@ -1124,7 +1128,21 @@ class LogicModule:
             self._last_verified_host = ""
         return verdict
 
+    def _poll_cut(self, host):
+        """True when this is a poll that already waited out a time limit
+        on ``host`` (this block's speaker): every later read would wait
+        out one more - fifteen reads after a speaker that hung mid-poll
+        kept Online at 1 for minutes."""
+        return (getattr(self._tls, "polling", False) and self._tls.cut
+                and host == self._host)
+
+    def _note_no_answer(self, host):
+        if getattr(self._tls, "polling", False) and host == self._host:
+            self._tls.cut = True
+
     def _post(self, host, service, action, envelope):
+        if self._poll_cut(host):
+            return False, "", "UNREACHABLE"
         url = "http://{}:1400{}".format(host, SERVICE_PATHS[service])
         headers = {
             "Content-Type": 'text/xml; charset="utf-8"',
@@ -1133,6 +1151,7 @@ class LogicModule:
         resp = _http("POST", url, envelope.encode("utf-8"), headers,
                      timeout=self._http_timeout_s)
         if resp is None:
+            self._note_no_answer(host)
             return False, "", "UNREACHABLE"
         body = _xml_text(resp)
         if 200 <= resp.status_code < 300:
@@ -1555,7 +1574,11 @@ class LogicModule:
             self._ctx(self._mark_trueplay_avail, (av,))
 
         # Online flag — set when at least one SOAP responded. A
-        # totally unreachable player has every call timing out.
+        # totally unreachable player has every call timing out; one
+        # that hung mid-poll (a call cut off) counts as offline too.
+        if getattr(self._tls, "cut", False):
+            any_ok = False
+            self._last_verified_host = ""
         self._ctx(self._mark_online, (any_ok,))
         if self.debug is not None:
             self._ctx(self._inc_poll, ())
@@ -1638,9 +1661,13 @@ class LogicModule:
         if self._no_battery is not None \
                 and self._poll_no - self._no_battery < self.EQ_RETRY_POLLS:
             return None, None
-        resp = _http("GET", "http://{}:1400/status/batterystatus".format(self._host),
+        host = self._host
+        if self._poll_cut(host):
+            return None, None
+        resp = _http("GET", "http://{}:1400/status/batterystatus".format(host),
                      timeout=self._http_timeout_s, max_bytes=256 * 1024)
         if resp is None:
+            self._note_no_answer(host)
             return None, None
         if self._stale():
             return None, None

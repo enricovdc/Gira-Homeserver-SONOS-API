@@ -1594,6 +1594,9 @@ class LogicModule:
             # debug page only from node context.
             on_stale=lambda: self.fw.run_in_context(self._note_cmd_dropped, ()))
         self._tick_lock = threading.Lock()
+        # Per poll thread: .active while a tick runs, .cut once one of
+        # its calls to this speaker got no answer in time (see _soap).
+        self._poll_tls = threading.local()
         # S1 sound fallback (snapshot → clip → restore). _sound_gen
         # identifies the newest clip; _sound_snapshot is the state from
         # BEFORE the first of a run of back-to-back clips, so a second
@@ -2168,9 +2171,11 @@ class LogicModule:
             # instead of stacking another thread on top of it.
             self.fw.run_in_context(self._note_tick_skipped, ())
             return
+        self._poll_tls.active, self._poll_tls.cut = True, False
         try:
             self._tick_work()
         finally:
+            self._poll_tls.active = False
             self._tick_lock.release()
 
     def _run_wanted(self, key, value, fn):
@@ -2269,6 +2274,11 @@ class LogicModule:
                 return False, "", "HOST_IDENTITY_MISMATCH"
         else:
             target = host
+        poll = host is None and getattr(self._poll_tls, "active", False)
+        if poll and self._poll_tls.cut:
+            # This poll already waited out a time limit on this speaker:
+            # don't wait out one more for every remaining read.
+            return False, "", "UNREACHABLE"
         url = "http://{}:1400{}".format(target, SERVICE_PATHS[service])
         headers = {
             "Content-Type": 'text/xml; charset="utf-8"',
@@ -2277,6 +2287,8 @@ class LogicModule:
         resp = _http("POST", url, envelope.encode("utf-8"), headers,
                      timeout=self._http_timeout_s)
         if resp is None:
+            if poll:
+                self._poll_tls.cut = True
             return False, "", "UNREACHABLE"
         body = _xml_text(resp)
         if 200 <= resp.status_code < 300:
@@ -3477,6 +3489,13 @@ class LogicModule:
                 sc = re.search(r"<r:streamContent>([^<]*)</r:streamContent>", meta)
                 if sc:
                     stream_content = unescape_xml(sc.group(1))
+            if getattr(self._poll_tls, "cut", False):
+                # The speaker answered GetTransportInfo and then hung:
+                # the rest of the poll was skipped (see _soap). Offline,
+                # instead of Online = 1 through a minute and more of
+                # cut-off reads and renewals.
+                ok = False
+        if ok:
             self.fw.run_in_context(
                 self._apply_status_poll,
                 (True, state, vol, mute, title, artist, album, album_art,

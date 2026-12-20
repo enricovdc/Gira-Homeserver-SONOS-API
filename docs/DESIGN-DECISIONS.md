@@ -539,7 +539,13 @@ that misbehave, and each case now heals without a restart:
   identity check is due and the device description gets no answer, the
   poll ends there and the block shows offline. It used to go on to the
   zone name and GetTransportInfo, and wait out two more time limits
-  (about 50 s instead of 16 s) before Online dropped.
+  (about 50 s instead of 16 s) before Online dropped. The same holds
+  within a poll: once one read of this block's speaker was cut off, the
+  poll's remaining reads of it are skipped and the block shows offline.
+  A speaker that answered the first read and then hung kept Online at 1
+  through five cut-off reads (about 80 s), then again on the next poll.
+  Commands and reads of other speakers (the group coordinator) are not
+  affected.
 - **Sound clips.** One worker per block plays the newest PlaySound
   request; a request made while a clip plays replaces any other waiting
   one and ends the waiting clip early. Sixty doorbell presses used to

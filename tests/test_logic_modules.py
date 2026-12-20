@@ -8776,5 +8776,76 @@ class TestChaosRetestFixes(unittest.TestCase):
         self.assertFalse(wd.done(tok))
 
 
+class TestMidPollHang(unittest.TestCase):
+    """A speaker that answers the first read of a poll and then hangs:
+    every later read waited out its own time limit (five reads, about
+    80 s) while Online stayed 1."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.modules.setdefault("requests", _make_requests_stub())
+        cls.player = load_module(PLAYER_PY, "sonos_player_22000_midpoll")
+        cls.sound = load_module(SOUND_PY, "sonos_sound_22002_midpoll")
+
+    def _stub_http(self, mod, answers_first):
+        calls = []
+        ok_body = ("<s:Envelope><s:Body><u:R><CurrentTransportState>PLAYING"
+                   "</CurrentTransportState><CurrentBass>3</CurrentBass>"
+                   "</u:R></s:Body></s:Envelope>").encode("utf-8")
+
+        def http(method, url, body=None, headers=None, **kw):
+            action = (headers or {}).get("SOAPACTION", url)
+            calls.append(action)
+            if answers_first(action):
+                return mod._HttpAnswer(200, {"Content-Type": "text/xml"}, ok_body)
+            return None                 # cut off by the time limit
+        orig = mod._http
+        mod._http = http
+        self.addCleanup(setattr, mod, "_http", orig)
+        return calls
+
+    def test_player_poll_stops_after_the_first_cut_read(self):
+        P = self.player
+        fw = StubFramework()
+        lm = P.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._host_spec = "10.0.0.80"
+        lm._host = "10.0.0.80"
+        lm._callback_auto = False
+        lm._callback_base = "http://10.0.0.2:8081"
+        lm._check_host = lambda h: True
+        lm._fetch_zone_name = lambda: ""
+        subs = []
+        lm._upnp = lambda *a: subs.append(a) or (None, {})
+        calls = self._stub_http(P, lambda a: "GetTransportInfo" in a)
+        lm._apply_status_poll(True, "PLAYING", 20, False, "", "")
+        lm._tick_guarded()
+        self.assertEqual(len(calls), 2)          # GetTransportInfo + one cut read
+        self.assertEqual(fw.outputs["Online"], 0)
+        self.assertFalse(lm._reachable)
+        self.assertEqual(subs, [])
+        # Commands outside the poll are not affected by it.
+        lm._gate_host = lambda h: True
+        ok, _b, err = lm._soap("AVTransport", "Play", P.ENV_PLAY)
+        self.assertEqual(len(calls), 3)
+        # The next poll starts afresh.
+        lm._tick_guarded()
+        self.assertEqual(len(calls), 5)
+
+    def test_sound_poll_stops_after_the_first_cut_read(self):
+        S = self.sound
+        fw = StubFramework()
+        lm = S.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._host_spec = "10.0.0.81"
+        lm._host = "10.0.0.81"
+        lm._online = True
+        lm._check_host = lambda h: True
+        calls = self._stub_http(S, lambda a: "GetBass" in a)
+        lm._tick_guarded()
+        self.assertEqual(len(calls), 2)          # GetBass + one cut read
+        self.assertEqual(fw.outputs["Online"], 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
