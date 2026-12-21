@@ -636,6 +636,19 @@ def _admin_player_defaults():
     return {}
 
 
+def _admin_note_block(kind, token, spec, host, uuid, interval):
+    """Tell the Admin that this block runs and which speaker its Host
+    input names, for the player cards. Every Admin copy is told (there
+    is normally one): whichever serves the page then knows. Best effort."""
+    for mod in _admin_modules(None):
+        fn = getattr(mod, "note_block", None)
+        if callable(fn):
+            try:
+                fn(kind, token, spec, host, uuid, interval)
+            except Exception:  # noqa: BLE001 — a report must never break a tick
+                pass
+
+
 # ===========================================================================
 # Mandatory class
 # ===========================================================================
@@ -725,6 +738,8 @@ class LogicModule:
         self.fw = hsl3
         self.logger = hsl3.get_logger()
         self.debug = None
+        # Identifies this block in the Admin's list of running blocks.
+        self._block_token = "%012x" % random.getrandbits(48)
         self._serial = _SerialRunner(self._run_safely, "sonos-sound-cmd")
         self._tick_lock = threading.Lock()
         # Host generation: +1 whenever the Host input names another
@@ -797,6 +812,7 @@ class LogicModule:
         # all of them poll in the same second at boot and — with equal
         # intervals — every interval after that.
         self.fw.set_timer("Tick", 5 + random.randint(0, min(60, self._poll_interval_s)))
+        self._report_block()
 
     def on_calc(self, inputs):
         old_spec = self._host_spec
@@ -959,7 +975,13 @@ class LogicModule:
             # block without wired inputs never runs on_calc again.
             self._reload_tunables()
             self.fw.set_timer("Tick", self._poll_interval_s)
+            self._report_block()
             self._run_threaded(self._tick_guarded)
+
+    def _report_block(self):
+        """For the Admin's player cards: this block runs, for this speaker."""
+        _admin_note_block("sound", self._block_token, self._host_spec,
+                          self._host, self._uuid, self._poll_interval_s)
 
     def _forget_speaker(self):
         """Host now names another speaker (room selector on the Host

@@ -536,6 +536,19 @@ def _admin_player_defaults():
     return {}
 
 
+def _admin_note_block(kind, token, spec, host, uuid, interval):
+    """Tell the Admin that this block runs and which speaker its Host
+    input names, for the player cards. Every Admin copy is told (there
+    is normally one): whichever serves the page then knows. Best effort."""
+    for mod in _admin_modules(None):
+        fn = getattr(mod, "note_block", None)
+        if callable(fn):
+            try:
+                fn(kind, token, spec, host, uuid, interval)
+            except Exception:  # noqa: BLE001 — a report must never break a tick
+                pass
+
+
 def _lookup_station_via_admin(idx_or_name, player_spec=None):
     """If the Sonos Admin LBS is loaded, ask it for the full preset
     record (uri + metadata + name + index + scope). Returns None when
@@ -1531,6 +1544,8 @@ class LogicModule:
         self.fw = hsl3
         self.logger = hsl3.get_logger()
         self.debug = None
+        # Identifies this block in the Admin's list of running blocks.
+        self._block_token = "%012x" % random.getrandbits(48)
 
         # Per-instance state — survives across on_calc / on_timer cycles.
         self._host_spec = ""
@@ -1718,6 +1733,7 @@ class LogicModule:
         # subscribe in the same second — and, with equal intervals,
         # again every interval from then on.
         self.fw.set_timer("Tick", 5 + random.randint(0, min(60, self._poll_interval_s)))
+        self._report_block()
         # Marquee timer: armed only while some text actually scrolls
         # (_ensure_marquee), not 1/s per block for nothing.
         self._marquee_armed = False
@@ -1954,6 +1970,7 @@ class LogicModule:
                 pass
             if self._poll_interval_s != armed:
                 self.fw.set_timer("Tick", self._poll_interval_s)
+            self._report_block()
             self._ensure_marquee()      # marquee length may have changed
             self._run_detached(self._tick_guarded)
         if timer["Marquee"].changed:
@@ -2069,6 +2086,11 @@ class LogicModule:
         self._host = resolved or (self._host_spec if _is_ip_literal(self._host_spec) else "")
         self._vol_step = max(1, min(100, int(_number(inputs["VolStep"].value) or 2)))
         self._reload_tunables()
+
+    def _report_block(self):
+        """For the Admin's player cards: this block runs, for this speaker."""
+        _admin_note_block("player", self._block_token, self._host_spec,
+                          self._host, self._uuid, self._poll_interval_s)
 
     def _reload_tunables(self, compute_auto=True):
         # Tunables (PollInterval / SubTimeout / HttpTimeout /

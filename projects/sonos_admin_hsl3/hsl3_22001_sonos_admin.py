@@ -815,6 +815,109 @@ def get_player_record(spec):
     return None
 
 
+# ---------------------------------------------------------------------------
+# Running blocks per speaker. Every Sonos Player (22000) and Sound
+# Enhancement (22002) block reports itself at start and on each poll tick
+# (note_block), so the player cards can show which speakers have a block
+# in the project. Memory only: after a HomeServer restart the blocks report
+# again within one poll, and a removed block drops out after a few missed
+# polls. Bounded: one entry per block, at most BLOCKS_MAX.
+# ---------------------------------------------------------------------------
+
+BLOCK_KINDS = ("player", "sound")
+BLOCKS_MAX = 2000
+_blocks_lock = threading.Lock()
+_blocks = {}      # "kind:token" -> {"kind","spec","host","uuid","seen","interval"}
+
+
+def _block_alive_s(interval):
+    """How long a block counts as running after its last report: three
+    missed polls plus slack for a slow tick (offline speaker timeouts)."""
+    return 3 * interval + 120
+
+
+def note_block(kind, token, spec="", host="", uuid="", interval=60):
+    """A Player or Sound block reports that it runs and which speaker its
+    Host input names. Called in node context on every poll tick: a dict
+    update under a lock of its own, never raises."""
+    try:
+        if kind not in BLOCK_KINDS:
+            return False
+        token = str(token or "")[:64]
+        if not token:
+            return False
+        try:
+            interval = int(interval)
+        except (TypeError, ValueError, OverflowError):
+            interval = 60
+        entry = {
+            "kind": kind,
+            "spec": str(spec or "").strip()[:120],
+            "host": str(host or "").strip()[:64],
+            "uuid": str(uuid or "").strip()[:64],
+            "seen": time.monotonic(),
+            "interval": max(10, min(86400, interval)),
+        }
+        with _blocks_lock:
+            _blocks[kind + ":" + token] = entry
+            if len(_blocks) > BLOCKS_MAX:
+                _prune_blocks_locked()
+                while len(_blocks) > BLOCKS_MAX:
+                    oldest = min(_blocks, key=lambda k: _blocks[k]["seen"])
+                    del _blocks[oldest]
+        return True
+    except Exception:  # noqa: BLE001 — a report must never break a tick
+        return False
+
+
+def _prune_blocks_locked():
+    now = time.monotonic()
+    for key in [k for k, e in _blocks.items()
+                if now - e["seen"] > _block_alive_s(e["interval"])]:
+        del _blocks[key]
+
+
+def _live_blocks():
+    """Copies of the blocks that reported recently."""
+    with _blocks_lock:
+        _prune_blocks_locked()
+        return [dict(e) for e in _blocks.values()]
+
+
+def _block_player_id(entry):
+    """Registry id of the speaker a block uses, or ''. Its Host input
+    first (what the block resolves itself), then the UUID it verified,
+    then the IP it talks to. Caller holds _registry_lock."""
+    rec = get_player_record(entry.get("spec")) if entry.get("spec") else None
+    if rec:
+        return rec.get("id") or ""
+    uuid = entry.get("uuid")
+    if uuid:
+        for rec in _players.values():
+            if rec.get("uuid") == uuid:
+                return rec.get("id") or ""
+    host = entry.get("host")
+    if host:
+        for rec in _players.values():
+            if rec.get("ip") == host:
+                return rec.get("id") or ""
+    return ""
+
+
+def _blocks_by_player():
+    """({player id: {"player": n, "sound": n}}, [unmatched block entries]).
+    Caller holds _registry_lock."""
+    per, unmatched = {}, []
+    for e in _live_blocks():
+        pid = _block_player_id(e)
+        if pid:
+            counts = per.setdefault(pid, {"player": 0, "sound": 0})
+            counts[e["kind"]] += 1
+        else:
+            unmatched.append(e)
+    return per, unmatched
+
+
 def get_station_uri(index_or_name, player_spec=None):
     """Backwards-compat shim. Prefer get_station() which returns the full
     record including the DIDL-Lite metadata required for Sonos cloud
@@ -2229,6 +2332,12 @@ section { scroll-margin-top: 48px; }
         background: white; }
 .pill.ssdp   { border-color: #BACE00; color: #5a6a00; }
 .pill.manual { border-color: #707070; color: #404040; }
+/* Running HomeServer blocks for a speaker (Player / Sound). */
+.pill.blk     { border-color: #BACE00; background: #BACE00; color: #202020; }
+.pill.blk-none { border-style: dashed; color: #909090; }
+.pill.blk-many { border-color: #d08000; background: #fff4e0; color: #7a4a00; }
+.blk-unmatched { margin-top: 8px; color: #7a4a00; }
+.blk-unmatched ul { margin: 4px 0; padding-left: 18px; }
 
 /* Toast: subtle Gira-styled bottom-right banner */
 .toast { position: fixed; right: 30px; bottom: 30px; background: #505050;
@@ -2402,7 +2511,7 @@ input.num { width: 64px; font-weight: bold; }
        prefer the <strong>UUID</strong> (stable across firmware updates and
        DHCP renumbering). <strong>Click the UUID</strong> below to copy it
        to the clipboard.</p>
-    <input id="players-filter" type="search" placeholder="Filter players (room, name, IP, model)" style="max-width: 320px">
+    <input id="players-filter" type="search" placeholder="Filter players (room, name, IP, model, no-block)" style="max-width: 320px">
     <div id="players" class="player-list"></div>
     <div class="row">
       <input id="np-name" type="text" placeholder="name (e.g. livingroom)">
@@ -2715,6 +2824,25 @@ function applyPlayerFilter() {
   }
 }
 document.getElementById('players-filter').addEventListener('input', applyPlayerFilter);
+// Which HomeServer blocks use this speaker: the Player and Sound blocks
+// report on every poll, so a new block shows up within one poll and a
+// removed one disappears after a few missed polls.
+function blockPills(nPlayer, nSound) {
+  const pill = (n, label, what) => {
+    if (!n) return '';
+    if (n === 1) {
+      return '<span class="pill blk" title="A ' + what + ' block in the HomeServer project uses this speaker">' +
+             label + ' block</span>';
+    }
+    return '<span class="pill blk-many" title="' + n + ' ' + what + ' blocks use this speaker. ' +
+           'That works, but each one polls and sends commands on its own: check the Host inputs.">' +
+           n + ' ' + label + ' blocks</span>';
+  };
+  if (!nPlayer && !nSound) {
+    return '<span class="pill blk-none" title="No Sonos Player or Sound block in the HomeServer project uses this speaker">no block</span>';
+  }
+  return pill(nPlayer, 'Player', 'Sonos Player') + pill(nSound, 'Sound', 'Sonos Sound Enhancement');
+}
 async function refreshPlayers() {
   const r = await api('GET', '/api/players');
   if (r.presetSlots) _presetSlots = r.presetSlots;
@@ -2744,7 +2872,10 @@ async function refreshPlayers() {
     const card = document.createElement('div');
     card.className = 'player-card';
     card.dataset.pid = p.id;
-    card.dataset.search = [zone, p.name, p.ip, p.model, uuid].join(' ').toLowerCase();
+    const blk = p.blocks || {};
+    const nPlayer = blk.player || 0, nSound = blk.sound || 0;
+    card.dataset.search = [zone, p.name, p.ip, p.model, uuid,
+      nPlayer ? 'player-block' : 'no-block', nSound ? 'sound-block' : ''].join(' ').toLowerCase();
     // The UUID itself is the "Use as Host" affordance: click to copy
     // into the clipboard for pasting into the Sonos Player block's
     // Host input. Hover state + a small "click to copy" tooltip make
@@ -2757,6 +2888,7 @@ async function refreshPlayers() {
     card.innerHTML =
       '<div class="pc-head">' +
         '<div class="pc-zone">' + esc(zone) + '</div>' +
+        blockPills(nPlayer, nSound) +
         '<span class="pill ' + esc(p.source) + '">' + esc(p.source) + '</span>' +
       '</div>' +
       '<div>' + uuidContent + '</div>' +
@@ -2998,7 +3130,20 @@ async function refreshDiag() {
     'Players: <code>' + r.playerCount + '</code> &middot; ' +
     'Presets: <code>' + r.stationCount + '</code> &middot; ' +
     'Groups: <code>' + (r.groupCount || 0) + '</code> &middot; ' +
-    'Cloud authorized: <code>' + r.cloudAuthorized + '</code>';
+    'Cloud authorized: <code>' + r.cloudAuthorized + '</code>' +
+    (r.blockCount ? '<br>Running blocks: Sonos Player <code>' + (r.blockCount.player || 0) +
+      '</code> &middot; Sound Enhancement <code>' + (r.blockCount.sound || 0) + '</code>' : '') +
+    unmatchedBlocks(r.blocksUnmatched || []);
+}
+// Blocks whose Host input names no speaker in the list. Host values come
+// from the HomeServer project: escaped like everything else.
+function unmatchedBlocks(list) {
+  if (!list.length) return '';
+  const kind = { player: 'Sonos Player', sound: 'Sound Enhancement' };
+  return '<div class="blk-unmatched"><strong>Blocks whose Host matches no player above:</strong><ul>' +
+    list.map(b => '<li>' + esc(kind[b.kind] || b.kind) + ' block, Host ' +
+      (b.host ? '<code>' + esc(b.host) + '</code>' : '<em>(empty)</em>') + '</li>').join('') +
+    '</ul>Check the Host input for a typo, or add the speaker under Players.</div>';
 }
 // Render the member-chip area for a group editor. ``checked`` is a Set
 // of player ids the user picked as members; ``masterId`` is the
@@ -5745,10 +5890,21 @@ class LogicModule:
 
     def api_info(self):
         with _registry_lock:
+            per, unmatched = _blocks_by_player()
+            totals = {kind: sum(c[kind] for c in per.values())
+                      + sum(1 for e in unmatched if e["kind"] == kind)
+                      for kind in BLOCK_KINDS}
             return {
                 "ok": True,
                 "listenPort": self.listener_port,
                 "playerCount": len(_players),
+                # Running blocks, and those whose Host input names no
+                # speaker in the list (a typo, an empty input, or an IP
+                # that was never added). Capped: it is a hint, not a log.
+                "blockCount": totals,
+                "blocksUnmatched": sorted(
+                    ({"kind": e["kind"], "host": e["spec"]} for e in unmatched),
+                    key=lambda b: (b["kind"], b["host"].lower()))[:50],
                 "stationCount": len(_stations),
                 "groupCount": len(_groups),
                 "cloudAuthorized": _cloud_authorized(),
@@ -5767,6 +5923,7 @@ class LogicModule:
             # `presets` list so the UI can render each card's per-player
             # preset slots without an extra request per player.
             players = []
+            blocks, _unmatched = _blocks_by_player()
             for rec in _players.values():
                 copy = dict(rec)
                 # Without the music-service metadata (often 0.5 KB per
@@ -5775,6 +5932,8 @@ class LogicModule:
                 # while the URI stays the same.
                 copy["presets"] = [dict(p, metadata="", hasMeta=bool(p["metadata"]))
                                    for p in _player_preset_list(rec)]
+                # Running Player / Sound blocks whose Host names it.
+                copy["blocks"] = blocks.get(rec.get("id"), {"player": 0, "sound": 0})
                 players.append(copy)
         return {
             "ok": True,

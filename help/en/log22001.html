@@ -40,6 +40,9 @@
   <div class="descr">
     The node maintains a class-level player registry that LBS 22000 Sonos Player consults whenever its Host input is a friendly name or a MAC address instead of a literal IP. This makes configured player references survive DHCP renumbering on networks that don't reserve addresses.
   </div>
+  <div class="descr">
+    Every player card shows which HomeServer blocks use that speaker: <em>Player block</em> and <em>Sound block</em> for a running LBS 22000 / 22002 whose Host input names it, <em>no block</em> when none does, and a warning such as <em>2 Player blocks</em> when several blocks name the same speaker. The blocks report on every status poll, so a new block shows up within one poll and a removed one disappears after about three missed polls. Type <code>no-block</code> in the filter box to list the speakers without a block. Under <em>Diagnostics</em> the page lists blocks whose Host input matches no player in the list (a typo, an empty input, or an IP that was never added). This list is kept in memory only.
+  </div>
   <div class="alert-box ibox-hint">
     <div class="box-title">Note</div>
     <div class="box-text"><div class="descr">
@@ -88,7 +91,7 @@
   <h2 class="t-line"><a id="auto_index_anchor_4_"></a><span class="t-chapter">4.</span><span class="t-text">Other</span></h2>
   <table class="table-logic-info">
     <tr><td>LBS</td><td>22001</td></tr>
-    <tr><td>Version</td><td>1.1.18</td></tr>
+    <tr><td>Version</td><td>1.1.19</td></tr>
     <tr><td>Firmware</td><td>HSL3, HS 4.13 or newer</td></tr>
     <tr><td>External libraries</td><td>requests (bundled, only for the optional Sonos Cloud sign-in)</td></tr>
     <tr><td>Network</td><td>TCP 8080 inbound (web UI), TCP 18080 inbound (start page tile redirect), UDP 1900 multicast (SSDP), HTTPS outbound (OAuth)</td></tr>

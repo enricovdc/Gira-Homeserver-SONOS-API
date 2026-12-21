@@ -567,3 +567,28 @@ that misbehave, and each case now heals without a restart:
   on Sound inputs they became 0, so a bad telegram on SetGroupVolume
   silenced the room. Number inputs of the Admin fall back to their
   default.
+
+## 19. Which speakers have a block
+
+The player cards show which speakers a Sonos Player (22000) or Sound
+Enhancement (22002) block in the project uses. The HomeServer offers no
+way to list the blocks of a project, so each block reports itself:
+
+- **The block reports, the Admin does not search.** At start and on
+  every poll tick a block calls `note_block()` on the Admin module with
+  its Host input, the IP it talks to and the UUID it verified. The block
+  already asks the Admin for its settings on every tick, so this adds
+  one dictionary update per block per poll and no network traffic.
+- **Matched when the page asks.** The Admin matches a block to a speaker
+  when the player list is fetched (Host input first, as the block
+  resolves it, then the verified UUID, then the IP), so a renamed
+  speaker or a changed IP shows correctly at once. Blocks that match no
+  speaker are listed under Diagnostics with their Host value.
+- **Memory only, bounded.** Nothing is persisted: after a restart every
+  block reports again within one poll. A block counts as running for
+  three poll intervals plus two minutes after its last report, so a
+  deleted block drops out by itself. At most 2000 entries are kept.
+- **Never in the way.** `note_block()` takes a lock of its own, never
+  raises, and the block ignores any error from it: a broken or missing
+  Admin cannot stop a poll. Each block carries a random token, so two
+  blocks on the same speaker count as two (the card warns about that).

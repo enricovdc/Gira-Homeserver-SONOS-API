@@ -40,6 +40,9 @@
   <div class="descr">
     Der Baustein fuehrt ein klassenweites Player-Register, das LBS 22000 Sonos Player nutzt, wenn dessen Host-Eingang ein Name oder eine MAC-Adresse statt einer IP ist. Damit bleiben konfigurierte Player-Referenzen auch bei DHCP-Adresswechsel stabil.
   </div>
+  <div class="descr">
+    Jede Player-Karte zeigt, welche HomeServer-Bausteine diesen Lautsprecher verwenden: <em>Player block</em> und <em>Sound block</em> fuer einen laufenden LBS 22000 / 22002, dessen Host-Eingang ihn nennt, <em>no block</em>, wenn keiner das tut, und eine Warnung wie <em>2 Player blocks</em>, wenn mehrere Bausteine denselben Lautsprecher nennen. Die Bausteine melden sich bei jeder Statusabfrage: ein neuer Baustein erscheint innerhalb einer Abfrage, ein entfernter verschwindet nach etwa drei verpassten Abfragen. <code>no-block</code> im Filterfeld listet die Lautsprecher ohne Baustein. Unter <em>Diagnostics</em> listet die Seite Bausteine, deren Host-Eingang zu keinem Player in der Liste passt (Tippfehler, leerer Eingang oder eine nie hinzugefuegte IP). Diese Liste wird nur im Arbeitsspeicher gehalten.
+  </div>
   <div class="alert-box ibox-hint">
     <div class="box-title">Hinweis</div>
     <div class="box-text"><div class="descr">
@@ -88,7 +91,7 @@
   <h2 class="t-line"><a id="auto_index_anchor_4_"></a><span class="t-chapter">4.</span><span class="t-text">Sonstiges</span></h2>
   <table class="table-logic-info">
     <tr><td>LBS</td><td>22001</td></tr>
-    <tr><td>Version</td><td>1.1.18</td></tr>
+    <tr><td>Version</td><td>1.1.19</td></tr>
     <tr><td>Firmware</td><td>HSL3, HS 4.13 oder neuer</td></tr>
     <tr><td>Externe Bibliotheken</td><td>requests (gebuendelt, nur fuer die optionale Sonos-Cloud-Anmeldung)</td></tr>
     <tr><td>Netzwerk</td><td>TCP 8080 eingehend (Web-UI), TCP 18080 eingehend (Umleitung fuer die Startseiten-Kachel), UDP 1900 Multicast (SSDP), HTTPS ausgehend (OAuth)</td></tr>

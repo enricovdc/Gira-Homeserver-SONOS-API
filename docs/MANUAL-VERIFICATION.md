@@ -2,7 +2,7 @@
 
 Run through this list against real Sonos hardware when commissioning
 the HSL3 modules, after a Sonos firmware update, or after network
-changes. The 387 unit tests under `tests/test_logic_modules.py` cover
+changes. The 396 unit tests under `tests/test_logic_modules.py` cover
 the pure logic against a stubbed framework; this checklist is for
 hardware-in-the-loop validation.
 
@@ -54,6 +54,14 @@ hardware-in-the-loop validation.
       wordmark in front of *Admin*, where the HS start page has
       the Gira logo, also through `https://<HS>/sonos/` before logging
       in. The start-page tile keeps its grey speaker icon.
+- [ ] Each player card shows *Player block* / *Sound block* for the
+      speakers your project's blocks name (by IP, MAC, name or UUID),
+      *no block* for the rest; `no-block` in the filter lists those.
+      Change a block's Host to a typo: within about a poll interval
+      its speaker shows *no block* and Diagnostics lists the typo.
+      Delete a block and transfer the project: its label goes after
+      about three poll intervals (at once when the HS restarts the
+      logic).
 
 ## Basic connectivity (per Player block)
 

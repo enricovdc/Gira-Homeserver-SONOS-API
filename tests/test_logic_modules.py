@@ -8908,5 +8908,158 @@ class TestAdminPage(unittest.TestCase):
         self.assertIn("<title>Sonos Admin - Gira HomeServer</title>", self.html)
 
 
+class TestRunningBlocks(unittest.TestCase):
+    """The player cards show which speakers have a Sonos Player / Sound
+    block in the project: the blocks report on every poll tick."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.modules.setdefault("requests", _make_requests_stub())
+        cls.admin = load_module(ADMIN_PY, "sonos_admin_22001_blocks")
+        cls.player = load_module(PLAYER_PY, "sonos_player_22000_blocks")
+        cls.sound = load_module(SOUND_PY, "sonos_sound_22002_blocks")
+
+    def setUp(self):
+        adm = self.admin
+        with adm._blocks_lock:
+            adm._blocks.clear()
+        with adm._registry_lock:
+            adm._players.clear()
+            adm._players["RINCON_A"] = {"id": "RINCON_A", "name": "Kitchen",
+                                        "uuid": "RINCON_A", "ip": "10.0.0.11",
+                                        "mac": "", "presets": []}
+            adm._players["RINCON_B"] = {"id": "RINCON_B", "name": "Living",
+                                        "uuid": "RINCON_B", "ip": "10.0.0.12",
+                                        "mac": "", "presets": []}
+
+    def tearDown(self):
+        with self.admin._registry_lock:
+            self.admin._players.clear()
+        with self.admin._blocks_lock:
+            self.admin._blocks.clear()
+
+    def _cards(self):
+        r = self.admin.LogicModule(StubFramework()).api_list_players()
+        return {p["id"]: p["blocks"] for p in r["players"]}
+
+    def test_note_block_checks_its_input_and_never_raises(self):
+        nb = self.admin.note_block
+        self.assertFalse(nb("dimmer", "t1", "RINCON_A"))
+        self.assertFalse(nb("player", "", "RINCON_A"))
+        self.assertTrue(nb("player", "t1", "x" * 500, interval="soon"))
+        self.assertTrue(nb("sound", "t2", object(), interval=float("nan")))
+        self.assertTrue(nb("sound", "t3", None, interval=float("inf")))
+        self.assertTrue(nb("player", "t4", "RINCON_A", interval=10 ** 9))
+        e = self.admin._blocks
+        self.assertEqual(len(e["player:t1"]["spec"]), 120)
+        self.assertEqual(e["player:t1"]["interval"], 60)
+        self.assertEqual(e["sound:t2"]["interval"], 60)
+        self.assertEqual(e["sound:t3"]["spec"], "")
+        self.assertEqual(e["player:t4"]["interval"], 86400)
+
+    def test_cards_count_the_blocks_that_name_each_speaker(self):
+        nb = self.admin.note_block
+        nb("player", "p1", "RINCON_A")                     # by UUID
+        nb("player", "p2", "kitchen")                       # by name, any case
+        nb("sound", "s1", "10.0.0.12")                      # by IP
+        nb("player", "p3", "", uuid="RINCON_B")             # verified UUID
+        nb("player", "p4", "", host="10.0.0.12")            # the IP it uses
+        self.assertEqual(self._cards(), {
+            "RINCON_A": {"player": 2, "sound": 0},
+            "RINCON_B": {"player": 2, "sound": 1},
+        })
+        # The same block reporting again is still one block.
+        nb("player", "p1", "RINCON_A")
+        self.assertEqual(self._cards()["RINCON_A"]["player"], 2)
+
+    def test_speaker_without_a_block_shows_zero(self):
+        self.admin.note_block("player", "p1", "RINCON_A")
+        self.assertEqual(self._cards()["RINCON_B"], {"player": 0, "sound": 0})
+
+    def test_unmatched_hosts_are_listed_under_diagnostics(self):
+        nb = self.admin.note_block
+        nb("player", "p1", "RINCON_A")
+        nb("player", "p2", "kitchn")                         # typo
+        nb("sound", "s1", "")                                # empty Host
+        nb("player", "p3", "<b>x</b>")
+        info = self.admin.LogicModule(StubFramework()).api_info()
+        self.assertEqual(info["blockCount"], {"player": 3, "sound": 1})
+        self.assertEqual(info["blocksUnmatched"], [
+            {"kind": "player", "host": "<b>x</b>"},
+            {"kind": "player", "host": "kitchn"},
+            {"kind": "sound", "host": ""},
+        ])
+        # The page escapes the Host values it shows.
+        self.assertIn("esc(b.host)", self.admin.INDEX_HTML)
+
+    def test_a_removed_block_drops_out_after_missed_polls(self):
+        nb = self.admin.note_block
+        nb("player", "p1", "RINCON_A", interval=60)
+        nb("player", "p2", "RINCON_A", interval=60)
+        with self.admin._blocks_lock:
+            # p2 stopped reporting: more than three polls + slack ago.
+            self.admin._blocks["player:p2"]["seen"] -= self.admin._block_alive_s(60) + 1
+            self.admin._blocks["player:p1"]["seen"] -= self.admin._block_alive_s(60) - 30
+        self.assertEqual(self._cards()["RINCON_A"]["player"], 1)
+        self.assertNotIn("player:p2", self.admin._blocks)
+
+    def test_list_is_bounded(self):
+        adm = self.admin
+        orig = adm.BLOCKS_MAX
+        adm.BLOCKS_MAX = 5
+        try:
+            for i in range(8):
+                adm.note_block("player", "t%d" % i, "RINCON_A")
+                with adm._blocks_lock:
+                    adm._blocks["player:t%d" % i]["seen"] -= 8 - i   # t0 oldest
+            self.assertLessEqual(len(adm._blocks), 5)
+            self.assertIn("player:t7", adm._blocks)
+            self.assertNotIn("player:t0", adm._blocks)
+        finally:
+            adm.BLOCKS_MAX = orig
+
+    def test_player_block_reports_at_start_and_on_every_tick(self):
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm.on_init(make_player_inputs(host="RINCON_A"), {})
+        lm._run_detached = lambda fn: None
+        key = "player:" + lm._block_token
+        e = self.admin._blocks[key]
+        self.assertEqual((e["kind"], e["spec"]), ("player", "RINCON_A"))
+        with self.admin._blocks_lock:
+            e["seen"] -= 1000
+        lm.on_timer(StubSlots({"Tick": StubSlot(1, changed=True), "Marquee": StubSlot(0)}))
+        self.assertGreater(self.admin._blocks[key]["seen"], time.monotonic() - 5)
+        self.assertEqual(self._cards()["RINCON_A"]["player"], 1)
+        # Two blocks never share a token.
+        other = self.player.LogicModule(StubFramework())
+        self.assertNotEqual(other._block_token, lm._block_token)
+
+    def test_sound_block_reports_at_start_and_on_every_tick(self):
+        fw = StubFramework()
+        lm = self.sound.LogicModule(fw)
+        lm.on_init(make_sound_inputs(host="Living"), {})
+        lm._run_threaded = lambda fn: None
+        key = "sound:" + lm._block_token
+        self.assertEqual(self.admin._blocks[key]["spec"], "Living")
+        with self.admin._blocks_lock:
+            self.admin._blocks[key]["seen"] -= 1000
+        lm.on_timer(StubSlots({"Tick": StubSlot(1, changed=True)}))
+        self.assertGreater(self.admin._blocks[key]["seen"], time.monotonic() - 5)
+        self.assertEqual(self._cards()["RINCON_B"], {"player": 0, "sound": 1})
+
+    def test_a_failing_admin_never_breaks_the_tick(self):
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm._run_detached = lambda fn: None
+        orig = self.admin.note_block
+        self.admin.note_block = lambda *a, **k: 1 / 0
+        try:
+            lm.on_timer(StubSlots({"Tick": StubSlot(1, changed=True), "Marquee": StubSlot(0)}))
+        finally:
+            self.admin.note_block = orig
+        self.assertIn("Tick", fw.timers)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
