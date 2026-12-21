@@ -904,18 +904,28 @@ def _block_player_id(entry):
     return ""
 
 
+BLOCK_LIST_MAX = 10     # blocks listed per player card
+
+
 def _blocks_by_player():
-    """({player id: {"player": n, "sound": n}}, [unmatched block entries]).
+    """({player id: {"player": n, "sound": n}},
+        {player id: [{"kind", "host"}, ...]}, [unmatched block entries]).
+    The per-player list carries each block's Host input as typed in the
+    project, so the integrator can find the block in Experte.
     Caller holds _registry_lock."""
-    per, unmatched = {}, []
+    per, lists, unmatched = {}, {}, []
     for e in _live_blocks():
         pid = _block_player_id(e)
         if pid:
             counts = per.setdefault(pid, {"player": 0, "sound": 0})
             counts[e["kind"]] += 1
+            lists.setdefault(pid, []).append({"kind": e["kind"], "host": e["spec"]})
         else:
             unmatched.append(e)
-    return per, unmatched
+    for pid, items in lists.items():
+        items.sort(key=lambda b: (BLOCK_KINDS.index(b["kind"]), b["host"].lower()))
+        del items[BLOCK_LIST_MAX:]
+    return per, lists, unmatched
 
 
 def get_station_uri(index_or_name, player_spec=None):
@@ -2200,18 +2210,13 @@ _SPEAKER_SVG = (
 )
 
 # A plain SONOS wordmark for the page headers, in the slot where the HS
-# start page has the Gira logo. Set as text (not a copy of the official
-# logo artwork); textLength keeps the width fixed whatever font the
-# browser picks. Hidden from screen readers: the <h1> next to it reads
-# "Sonos Admin" with "Sonos " visually hidden (class vh).
-_WORDMARK_SVG = (
-    '<svg class="brand" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 24" '
-    'width="120" height="24" aria-hidden="true" focusable="false">'
-    '<text x="1" y="22" textLength="118" lengthAdjust="spacingAndGlyphs" '
-    'font-family="Arial, Helvetica, sans-serif" font-size="30" font-weight="700" '
-    'fill="#000">SONOS</text>'
-    '</svg>'
-)
+# start page has the Gira logo. Plain bold text (not a copy of the
+# official logo artwork), styled by the page (class brand). Not an SVG
+# <text> in a fixed box: on Windows the glyphs came out taller than the
+# box and their bottoms were cut off; HTML text sizes its own box.
+# Hidden from screen readers: the <h1> next to it reads "Sonos Admin"
+# with "Sonos " visually hidden (class vh).
+_WORDMARK_HTML = '<span class="brand" aria-hidden="true">SONOS</span>'
 
 
 INDEX_HTML = r"""<!doctype html>
@@ -2243,7 +2248,9 @@ a  { color: #969696; text-decoration: none; }
            margin-bottom: 30px; padding: 37px 0;
            display: flex; align-items: center; }
 /* The SONOS wordmark sits where the HS start page has the Gira logo. */
-.header > svg { flex: 0 0 auto; width: 120px; height: 24px; margin-right: 20px; }
+.header > .brand { flex: 0 0 auto; margin-right: 20px; color: #000;
+                   font: 700 30px/1.2 Arial, Helvetica, sans-serif;
+                   letter-spacing: 0.08em; white-space: nowrap; }
 /* Read by screen readers, not shown (the wordmark shows it). */
 .vh { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
       overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
@@ -2336,6 +2343,8 @@ section { scroll-margin-top: 48px; }
 .pill.blk     { border-color: #BACE00; background: #BACE00; color: #202020; }
 .pill.blk-none { border-style: dashed; color: #909090; }
 .pill.blk-many { border-color: #d08000; background: #fff4e0; color: #7a4a00; }
+.player-card .pc-blocks { margin-top: 4px; font-size: 11px; color: #505050; }
+.player-card .pc-blocks > span + span::before { content: " \00b7  "; color: #a0a0a0; }
 .blk-unmatched { margin-top: 8px; color: #7a4a00; }
 .blk-unmatched ul { margin: 4px 0; padding-left: 18px; }
 
@@ -2449,7 +2458,7 @@ input.num { width: 64px; font-weight: bold; }
   .grid > label { margin-top: 8px; }
   .header { padding: 24px 0; margin-bottom: 24px; }
   .header > h1 { font-size: 30px; }
-  .header > svg { width: 90px; height: 18px; margin-right: 14px; }
+  .header > .brand { font-size: 22px; margin-right: 14px; }
   .toc { margin: -12px 30px 18px; position: static; }
 }
 
@@ -2843,6 +2852,17 @@ function blockPills(nPlayer, nSound) {
   }
   return pill(nPlayer, 'Player', 'Sonos Player') + pill(nSound, 'Sound', 'Sonos Sound Enhancement');
 }
+// One entry per block with its Host input as typed in the project, so
+// the block can be found in Experte. Host values come from the project:
+// escaped like everything else.
+function blockLine(list, total) {
+  if (!list.length) return '';
+  const kind = { player: 'Player block', sound: 'Sound block' };
+  const items = list.map(b => '<span>' + esc(kind[b.kind] || b.kind) + ', Host ' +
+    (b.host ? '<code>' + esc(b.host) + '</code>' : '<em>(empty)</em>') + '</span>');
+  if (total > list.length) items.push('<span>+' + (total - list.length) + ' more</span>');
+  return '<div class="pc-blocks">' + items.join('') + '</div>';
+}
 async function refreshPlayers() {
   const r = await api('GET', '/api/players');
   if (r.presetSlots) _presetSlots = r.presetSlots;
@@ -2892,6 +2912,7 @@ async function refreshPlayers() {
         '<span class="pill ' + esc(p.source) + '">' + esc(p.source) + '</span>' +
       '</div>' +
       '<div>' + uuidContent + '</div>' +
+      blockLine(p.blockList || [], nPlayer + nSound) +
       '<div class="pc-grid" style="margin-top:8px">' +
         '<div class="pc-field">' +
           '<label>Custom name</label>' +
@@ -3819,7 +3840,7 @@ def _icon_svg():
 
 # Inline, not an <img>: no extra request, and nothing to resolve under
 # /sonos/ or behind the remote login.
-INDEX_HTML = INDEX_HTML.replace("@@WORDMARK@@", _WORDMARK_SVG, 1)
+INDEX_HTML = INDEX_HTML.replace("@@WORDMARK@@", _WORDMARK_HTML, 1)
 
 
 _SMALL_PAGE_CSS = (
@@ -3828,7 +3849,8 @@ _SMALL_PAGE_CSS = (
     ".box{max-width:420px;margin:60px auto;background:#fff;padding:30px}"
     "h1{margin:0;font-weight:normal;font-size:28px;line-height:1.1}"
     ".hd{display:flex;align-items:center;margin:0 0 20px}"
-    ".hd svg{flex:0 0 auto;width:85px;height:17px;margin-right:14px}"
+    ".hd .brand{flex:0 0 auto;margin-right:14px;color:#000;"
+    "font:700 21px/1.2 Arial,Helvetica,sans-serif;letter-spacing:.08em;white-space:nowrap}"
     ".vh{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;"
     "clip:rect(0 0 0 0);white-space:nowrap;border:0}"
     "input{width:100%;box-sizing:border-box;padding:8px;font-size:14px;"
@@ -3845,7 +3867,7 @@ def _small_heading(title, hidden_prefix=""):
     prefix = ""
     if hidden_prefix:
         prefix = '<span class="vh">' + _html.escape(hidden_prefix) + "</span>"
-    return ('<div class="hd">' + _WORDMARK_SVG
+    return ('<div class="hd">' + _WORDMARK_HTML
             + "<h1>" + prefix + _html.escape(title) + "</h1></div>")
 
 
@@ -5890,7 +5912,7 @@ class LogicModule:
 
     def api_info(self):
         with _registry_lock:
-            per, unmatched = _blocks_by_player()
+            per, _lists, unmatched = _blocks_by_player()
             totals = {kind: sum(c[kind] for c in per.values())
                       + sum(1 for e in unmatched if e["kind"] == kind)
                       for kind in BLOCK_KINDS}
@@ -5923,7 +5945,7 @@ class LogicModule:
             # `presets` list so the UI can render each card's per-player
             # preset slots without an extra request per player.
             players = []
-            blocks, _unmatched = _blocks_by_player()
+            blocks, block_lists, _unmatched = _blocks_by_player()
             for rec in _players.values():
                 copy = dict(rec)
                 # Without the music-service metadata (often 0.5 KB per
@@ -5934,6 +5956,7 @@ class LogicModule:
                                    for p in _player_preset_list(rec)]
                 # Running Player / Sound blocks whose Host names it.
                 copy["blocks"] = blocks.get(rec.get("id"), {"player": 0, "sound": 0})
+                copy["blockList"] = block_lists.get(rec.get("id"), [])
                 players.append(copy)
         return {
             "ok": True,

@@ -584,6 +584,11 @@ way to list the blocks of a project, so each block reports itself:
   resolves it, then the verified UUID, then the IP), so a renamed
   speaker or a changed IP shows correctly at once. Blocks that match no
   speaker are listed under Diagnostics with their Host value.
+- **Named by what the integrator typed.** The HomeServer gives a block
+  no name or number that its code can read (only a runtime id that can
+  change at a restart), so each block is listed on its card by its Host
+  input as typed in the project: that is what the integrator can look
+  for in Experte. At most ten per card; the label keeps the full count.
 - **Memory only, bounded.** Nothing is persisted: after a restart every
   block reports again within one poll. A block counts as running for
   three poll intervals plus two minutes after its last report, so a

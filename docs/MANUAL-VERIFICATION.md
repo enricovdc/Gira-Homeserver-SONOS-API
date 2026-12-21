@@ -2,7 +2,7 @@
 
 Run through this list against real Sonos hardware when commissioning
 the HSL3 modules, after a Sonos firmware update, or after network
-changes. The 396 unit tests under `tests/test_logic_modules.py` cover
+changes. The 398 unit tests under `tests/test_logic_modules.py` cover
 the pure logic against a stubbed framework; this checklist is for
 hardware-in-the-loop validation.
 
@@ -57,6 +57,8 @@ hardware-in-the-loop validation.
 - [ ] Each player card shows *Player block* / *Sound block* for the
       speakers your project's blocks name (by IP, MAC, name or UUID),
       *no block* for the rest; `no-block` in the filter lists those.
+      Below the UUID each block is listed with its Host value as
+      typed in Experte.
       Change a block's Host to a typo: within about a poll interval
       its speaker shows *no block* and Diagnostics lists the typo.
       Delete a block and transfer the project: its label goes after

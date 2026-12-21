@@ -8886,15 +8886,28 @@ class TestAdminPage(unittest.TestCase):
         import re
         self.assertNotIn("@@", self.html)
         header = re.search(r'<div class="header">(.*?)</div>', self.html, re.S).group(1)
-        self.assertIn(self.admin._WORDMARK_SVG, header)
-        self.assertLess(header.index("<svg"), header.index("<h1>"))
-        self.assertIn('aria-hidden="true"', self.admin._WORDMARK_SVG)
-        self.assertIn(">SONOS</text>", self.admin._WORDMARK_SVG)
+        mark = self.admin._WORDMARK_HTML
+        self.assertIn(mark, header)
+        self.assertLess(header.index(mark), header.index("<h1>"))
+        self.assertIn('aria-hidden="true"', mark)
+        self.assertIn(">SONOS</span>", mark)
         self.assertTrue(self.admin._icon_svg().endswith(self.admin._SPEAKER_SVG))
         for page in (self.admin._login_page(), self.admin._remote_locked_page(),
                      self.admin._small_page("Not <found>", "x")):
-            self.assertIn('<div class="hd">' + self.admin._WORDMARK_SVG + "<h1>", page)
+            self.assertIn('<div class="hd">' + mark + "<h1>", page)
         self.assertIn("<h1>Not &lt;found&gt;</h1>", self.admin._small_page("Not <found>", "x"))
+
+    def test_wordmark_is_text_that_sizes_its_own_box(self):
+        """An SVG <text> in a fixed 24 px box was cut off at the bottom on
+        Windows: the glyphs came out taller there. Plain text in a span
+        has no fixed box to fall out of."""
+        import re
+        self.assertNotIn("<svg", self.admin._WORDMARK_HTML)
+        for css in (self.html, self.admin._SMALL_PAGE_CSS):
+            rules = re.findall(r"\.brand\s*\{([^}]*)\}", css)
+            self.assertTrue(rules)
+            for rule in rules:
+                self.assertNotRegex(rule, r"(^|[;\s])(height|max-height|overflow)\s*:")
 
     def test_title_reads_admin_after_the_wordmark(self):
         """The wordmark already says SONOS, so the title shows "Admin";
@@ -8971,6 +8984,33 @@ class TestRunningBlocks(unittest.TestCase):
         # The same block reporting again is still one block.
         nb("player", "p1", "RINCON_A")
         self.assertEqual(self._cards()["RINCON_A"]["player"], 2)
+
+    def test_card_lists_each_block_with_its_host(self):
+        """The card names each block by its Host input as typed in the
+        project, so the block can be found in Experte."""
+        nb = self.admin.note_block
+        nb("sound", "s1", "10.0.0.11")
+        nb("player", "p2", "kitchen")
+        nb("player", "p1", "RINCON_A")
+        r = self.admin.LogicModule(StubFramework()).api_list_players()
+        cards = {p["id"]: p["blockList"] for p in r["players"]}
+        self.assertEqual(cards["RINCON_A"], [
+            {"kind": "player", "host": "kitchen"},
+            {"kind": "player", "host": "RINCON_A"},
+            {"kind": "sound", "host": "10.0.0.11"},
+        ])
+        self.assertEqual(cards["RINCON_B"], [])
+        # Bounded per card; the count stays complete.
+        for i in range(self.admin.BLOCK_LIST_MAX + 5):
+            nb("player", "x%d" % i, "Living")
+        r = self.admin.LogicModule(StubFramework()).api_list_players()
+        living = [p for p in r["players"] if p["id"] == "RINCON_B"][0]
+        self.assertEqual(len(living["blockList"]), self.admin.BLOCK_LIST_MAX)
+        self.assertEqual(living["blocks"]["player"], self.admin.BLOCK_LIST_MAX + 5)
+        # The page escapes the Host values on the card too.
+        js = self.admin.INDEX_HTML
+        self.assertIn("function blockLine(", js)
+        self.assertGreaterEqual(js.count("esc(b.host)"), 2)
 
     def test_speaker_without_a_block_shows_zero(self):
         self.admin.note_block("player", "p1", "RINCON_A")
