@@ -8880,6 +8880,22 @@ class TestAdminPage(unittest.TestCase):
     def test_cloud_secret_is_not_shown_in_clear_text(self):
         self.assertIn('id="c-secret" type="password"', self.html)
 
+    def test_header_shows_the_sonos_wordmark_inline(self):
+        """The SONOS wordmark stands before the title, inline so it needs
+        no request or login; the tile keeps its speaker icon."""
+        import re
+        self.assertNotIn("@@", self.html)
+        header = re.search(r'<div class="header">(.*?)</div>', self.html, re.S).group(1)
+        self.assertIn(self.admin._WORDMARK_SVG, header)
+        self.assertLess(header.index("<svg"), header.index("<h1>"))
+        self.assertIn('aria-hidden="true"', self.admin._WORDMARK_SVG)
+        self.assertIn(">SONOS</text>", self.admin._WORDMARK_SVG)
+        self.assertTrue(self.admin._icon_svg().endswith(self.admin._SPEAKER_SVG))
+        for page in (self.admin._login_page(), self.admin._remote_locked_page(),
+                     self.admin._small_page("Not <found>", "x")):
+            self.assertIn('<div class="hd">' + self.admin._WORDMARK_SVG + "<h1>", page)
+        self.assertIn("<h1>Not &lt;found&gt;</h1>", self.admin._small_page("Not <found>", "x"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

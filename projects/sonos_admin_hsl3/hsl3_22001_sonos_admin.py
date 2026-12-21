@@ -2085,6 +2085,31 @@ def _index_payload():
     return _index_cache[0]
 
 
+# The speaker icon, served as /icon.svg for the start-page tile.
+_SPEAKER_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 44" width="24" height="44">'
+    '<rect x="2" y="2" width="20" height="40" rx="2" '
+    'fill="none" stroke="#505050" stroke-width="1.5"/>'
+    '<circle cx="12" cy="14" r="3.5" fill="none" stroke="#505050" stroke-width="1.5"/>'
+    '<circle cx="12" cy="30" r="6" fill="none" stroke="#505050" stroke-width="1.5"/>'
+    '<circle cx="12" cy="30" r="2" fill="#505050"/>'
+    '</svg>'
+)
+
+# A plain SONOS wordmark for the page headers, in the slot where the HS
+# start page has the Gira logo. Set as text (not a copy of the official
+# logo artwork); textLength keeps the width fixed whatever font the
+# browser picks. Decorative: the <h1> next to it carries the name.
+_WORDMARK_SVG = (
+    '<svg class="brand" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 24" '
+    'width="120" height="24" aria-hidden="true" focusable="false">'
+    '<text x="1" y="22" textLength="118" lengthAdjust="spacingAndGlyphs" '
+    'font-family="Arial, Helvetica, sans-serif" font-size="30" font-weight="700" '
+    'fill="#000">SONOS</text>'
+    '</svg>'
+)
+
+
 INDEX_HTML = r"""<!doctype html>
 <html lang="en">
 <head>
@@ -2111,10 +2136,10 @@ a  { color: #969696; text-decoration: none; }
 .content { background-color: white; min-width: 0; overflow-x: hidden;
            overflow-x: clip; /* clip, not hidden: keeps the index sticky */ }
 .header  { margin: 0 30px; border-bottom: 1px solid #c0c0c0;
-           margin-bottom: 30px; padding: 37px 0; }
-.header > img { display: inline-block; width: 120px; height: 30px;
-                margin-right: 20px; vertical-align: middle; }
-.header > h1  { display: inline-block; vertical-align: middle; }
+           margin-bottom: 30px; padding: 37px 0;
+           display: flex; align-items: center; }
+/* The SONOS wordmark sits where the HS start page has the Gira logo. */
+.header > svg { flex: 0 0 auto; width: 120px; height: 24px; margin-right: 20px; }
 .block { padding: 0 30px; }
 
 /* Section ("group") cards in the body */
@@ -2311,6 +2336,7 @@ input.num { width: 64px; font-weight: bold; }
   .grid > label { margin-top: 8px; }
   .header { padding: 24px 0; margin-bottom: 24px; }
   .header > h1 { font-size: 30px; }
+  .header > svg { width: 90px; height: 18px; margin-right: 14px; }
   .toc { margin: -12px 30px 18px; position: static; }
 }
 
@@ -2333,6 +2359,7 @@ input.num { width: 64px; font-weight: bold; }
 <div class="container">
 <div class="content">
 <div class="header">
+  @@WORDMARK@@
   <h1>Sonos Admin</h1>
 </div>
 <nav class="toc" aria-label="Sections">
@@ -3638,29 +3665,33 @@ def _icon_svg():
     """A small Gira-grey speaker icon used in the tile fragment. Inline SVG
     so the integrator doesn't have to copy a separate image file into the
     HomeServer's /main-site/ tree."""
-    return (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 44" width="24" height="44">'
-        '<rect x="2" y="2" width="20" height="40" rx="2" '
-        'fill="none" stroke="#505050" stroke-width="1.5"/>'
-        '<circle cx="12" cy="14" r="3.5" fill="none" stroke="#505050" stroke-width="1.5"/>'
-        '<circle cx="12" cy="30" r="6" fill="none" stroke="#505050" stroke-width="1.5"/>'
-        '<circle cx="12" cy="30" r="2" fill="#505050"/>'
-        '</svg>'
-    )
+    return '<?xml version="1.0" encoding="UTF-8"?>' + _SPEAKER_SVG
+
+
+# Inline, not an <img>: no extra request, and nothing to resolve under
+# /sonos/ or behind the remote login.
+INDEX_HTML = INDEX_HTML.replace("@@WORDMARK@@", _WORDMARK_SVG, 1)
 
 
 _SMALL_PAGE_CSS = (
     "body{margin:0;background:#e6e6e6;color:#202020;"
     "font-family:'Univers Next W1G','Verdana','Helvetica','Arial',sans-serif;font-size:14px}"
     ".box{max-width:420px;margin:60px auto;background:#fff;padding:30px}"
-    "h1{margin:0 0 20px;font-weight:normal;font-size:28px}"
+    "h1{margin:0;font-weight:normal;font-size:28px;line-height:1.1}"
+    ".hd{display:flex;align-items:center;margin:0 0 20px}"
+    ".hd svg{flex:0 0 auto;width:85px;height:17px;margin-right:14px}"
     "input{width:100%;box-sizing:border-box;padding:8px;font-size:14px;"
     "border:1px solid #c0c0c0;margin-bottom:12px}"
     "button{background:#BACE00;color:#fff;border:0;padding:9px 18px;font-size:14px;cursor:pointer}"
     ".err{color:#c00000;min-height:20px;margin-top:10px}"
     ".muted{color:#808080;font-size:12px}"
 )
+
+
+def _small_heading(title):
+    """The <h1> of the login and status pages, after the SONOS wordmark."""
+    return ('<div class="hd">' + _WORDMARK_SVG
+            + "<h1>" + _html.escape(title) + "</h1></div>")
 
 
 def _login_page():
@@ -3672,7 +3703,7 @@ def _login_page():
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
         "<title>Sonos Admin login</title><style>" + _SMALL_PAGE_CSS + "</style></head>"
-        "<body><div class=\"box\"><h1>Sonos Admin</h1>"
+        "<body><div class=\"box\">" + _small_heading("Sonos Admin") +
         "<form id=\"f\"><input id=\"pw\" type=\"password\" placeholder=\"Password\" "
         "autocomplete=\"current-password\" autofocus>"
         "<button type=\"submit\">Log in</button><div class=\"err\" id=\"e\"></div></form>"
@@ -3698,7 +3729,7 @@ def _remote_locked_page():
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
         "<title>Sonos Admin</title><style>" + _SMALL_PAGE_CSS + "</style></head>"
-        "<body><div class=\"box\"><h1>Sonos Admin</h1>"
+        "<body><div class=\"box\">" + _small_heading("Sonos Admin") +
         "<p>Remote access through the HomeServer is reachable, but no password "
         "has been set yet, so it stays locked.</p>"
         "<p>Open the Sonos Admin on the local network "
@@ -3712,7 +3743,7 @@ def _small_page(title, message):
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
         "<title>Sonos Admin</title><style>" + _SMALL_PAGE_CSS + "</style></head>"
-        "<body><div class=\"box\"><h1>" + _html.escape(title) + "</h1><p>"
+        "<body><div class=\"box\">" + _small_heading(title) + "<p>"
         + _html.escape(message) + "</p></div></body></html>"
     )
 
