@@ -8847,5 +8847,39 @@ class TestMidPollHang(unittest.TestCase):
         self.assertEqual(fw.outputs["Online"], 0)
 
 
+class TestAdminPage(unittest.TestCase):
+    """Structure of the admin page itself."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.modules.setdefault("requests", _make_requests_stub())
+        cls.admin = load_module(ADMIN_PY, "sonos_admin_22001_page")
+        cls.html = cls.admin.INDEX_HTML
+
+    def test_ids_are_unique_and_index_links_resolve(self):
+        """A section given the id of the player list (#players) made
+        getElementById return the section, and the list stayed empty."""
+        import re
+        ids = re.findall(r'\sid="([^"]+)"', self.html)
+        dupes = sorted({i for i in ids if ids.count(i) > 1})
+        self.assertEqual(dupes, [])
+        links = re.findall(r'<a href="#([^"]+)"', self.html)
+        self.assertGreaterEqual(len(links), 8)
+        for target in links:
+            self.assertIn(target, ids)
+
+    def test_every_text_field_gets_the_page_style(self):
+        """Fields without a type attribute fell outside the
+        input[type=text] rule and showed in the browser's own style."""
+        import re
+        self.assertIn("input:not([type])", self.html)
+        static = re.findall(r"<input\b[^>]*>", self.html.split("<script>")[0])
+        for tag in static:
+            self.assertRegex(tag, r'\stype="')
+
+    def test_cloud_secret_is_not_shown_in_clear_text(self):
+        self.assertIn('id="c-secret" type="password"', self.html)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

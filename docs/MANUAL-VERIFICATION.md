@@ -2,7 +2,7 @@
 
 Run through this list against real Sonos hardware when commissioning
 the HSL3 modules, after a Sonos firmware update, or after network
-changes. The 382 unit tests under `tests/test_logic_modules.py` cover
+changes. The 385 unit tests under `tests/test_logic_modules.py` cover
 the pure logic against a stubbed framework; this checklist is for
 hardware-in-the-loop validation.
 
@@ -42,9 +42,14 @@ hardware-in-the-loop validation.
       saved.
 - [ ] A double click on *Add preset* adds one preset. Deleting a
       global preset asks for confirmation.
-- [ ] On a phone (or a 375 px wide window) every *x*, *Edit* and
+- [ ] On a phone (or a 375 px wide window) every *×*, *Edit* and
       *Add* button in the tables can be reached by scrolling the table
-      sideways.
+      sideways. The settings sections (Player Defaults, Sonos Cloud,
+      Remote access) show each label above its field at full width.
+- [ ] The section links under the title jump to each section and stay
+      at the top of the window while scrolling (desktop), also through
+      `https://<HS>/sonos/`. Every field, drop-down and the file picker
+      has the same grey frame and turns green when focused.
 
 ## Basic connectivity (per Player block)
 

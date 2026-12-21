@@ -3,7 +3,7 @@
 Every user-facing function the integration exposes, and where it lives
 in the HSL3 modules. Refreshed against the modules shipped in this
 repo: **LBS 22000 Sonos Player** v1.1.13 with 25 inputs / 28 outputs
-and one retentive store, **LBS 22001 Sonos Admin** v1.1.15 with 8
+and one retentive store, **LBS 22001 Sonos Admin** v1.1.16 with 8
 inputs / 8 outputs (envelope store `PersistedRegistry` +
 `PersistedSounds`), and **LBS 22002 Sonos Sound Enhancement** v1.1.10
 (optional companion) with 16 inputs / 20 outputs and no persistent

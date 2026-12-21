@@ -2108,7 +2108,8 @@ a  { color: #969696; text-decoration: none; }
 @media only screen and (max-width: 1023px) {
   .container { width: auto; }
 }
-.content { background-color: white; min-width: 0; overflow-x: hidden; }
+.content { background-color: white; min-width: 0; overflow-x: hidden;
+           overflow-x: clip; /* clip, not hidden: keeps the index sticky */ }
 .header  { margin: 0 30px; border-bottom: 1px solid #c0c0c0;
            margin-bottom: 30px; padding: 37px 0; }
 .header > img { display: inline-block; width: 120px; height: 30px;
@@ -2133,12 +2134,28 @@ tr:not(:last-child) > td { border-bottom: 1px solid #e8e8e8; }
    the Add / x / Edit buttons - out of reach. */
 .tscroll { overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%; }
 
-/* Form controls */
-input[type=text], input[type=url], input[type=number] {
-  width: 100%; padding: 6px 8px; border: 1px solid #c0c0c0;
-  font: inherit; box-sizing: border-box; background: white;
+/* Form controls. One look for every field: most inputs carry no
+   type attribute, and input[type=text] alone left them (and the
+   selects and the file picker) in the browser's own style. */
+input:not([type]), input[type=text], input[type=search],
+input[type=password], input[type=url], input[type=number], select {
+  width: 100%; height: 32px; padding: 0 8px; border: 1px solid #c0c0c0;
+  border-radius: 0; font: inherit; font-size: 12px; color: #202020;
+  background: white; box-sizing: border-box;
 }
-input:focus { outline: 1px solid #BACE00; }
+input::placeholder { color: #a0a0a0; }
+input:focus, select:focus { outline: none; border-color: #BACE00;
+                            box-shadow: 0 0 0 1px #BACE00; }
+input[type=file] { font: inherit; font-size: 12px; color: #505050; }
+input[type=file]::file-selector-button {
+  border: 0; border-radius: 25px; height: 32px; padding: 0 14px;
+  margin-right: 10px; background: #707070; color: white;
+  font: inherit; font-size: 12px; cursor: pointer;
+}
+input[type=file]::file-selector-button:hover { background: #BACE00; color: #323232; }
+/* Keyboard focus: the Gira green, only when navigating by keyboard. */
+button:focus-visible, summary:focus-visible, a:focus-visible,
+.pc-uuid-copy:focus-visible { outline: 2px solid #BACE00; outline-offset: 2px; }
 
 /* Gira buttons: pill-shaped, dark gray with green hover */
 button {
@@ -2153,6 +2170,7 @@ button.danger   { background-color: #a83232; min-width: 36px; padding: 0 10px; }
 button.danger:hover  { background-color: #BACE00; color: #323232; }
 button.secondary     { background-color: #707070; }
 button.small         { min-width: 0; height: 28px; font-size: 11px; padding: 0 12px; margin: 0 4px 0 0; }
+button.danger.small  { width: 28px; padding: 0; font-size: 16px; line-height: 28px; }
 /* Force action-button rows to stay on one line so the Edit + Remove
    pair next to each Group preset doesn't wrap into a column. */
 #groups td:last-child, .pc-actions { white-space: nowrap; }
@@ -2160,8 +2178,21 @@ button.small         { min-width: 0; height: 28px; font-size: 11px; padding: 0 1
   display: inline-block; vertical-align: middle;
 }
 
-/* Inline form row under each table */
+/* Inline form row under each table. Fields share the width (a fixed
+   width cut placeholders such as "MAC (recommended for DHCP)" short);
+   .wide takes the larger share. */
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+.row > input:not([type=file]), .row > select { flex: 1 1 160px; width: auto; min-width: 140px; }
+.row > input.wide { flex: 3 1 260px; }
+.row > button { flex: 0 0 auto; margin: 0; }
+
+/* Section index under the header; stays at the top while scrolling. */
+.toc { position: sticky; top: 0; z-index: 5; background: white;
+       margin: -18px 30px 24px; padding: 8px 0; border-bottom: 1px solid #e8e8e8;
+       display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 12px; }
+.toc a { color: #707070; }
+.toc a:hover { color: #202020; }
+section { scroll-margin-top: 48px; }
 
 /* Source indicator (replaces the old colored pills) */
 .pill { display: inline-block; padding: 2px 10px; font-size: 11px;
@@ -2270,9 +2301,18 @@ input.num { width: 64px; font-weight: bold; }
 .fav-actions button.small { white-space: nowrap; }
 
 /* Two-column "grid" used by the Cloud section */
-.grid { display: grid; grid-template-columns: 224px 1fr; gap: 6px 12px;
+.grid { display: grid; grid-template-columns: 224px minmax(0, 1fr); gap: 6px 12px;
         margin-bottom: 8px; }
 .grid > label { font-size: 12px; color: #505050; align-self: center; }
+.grid > div { min-width: 0; overflow-wrap: anywhere; }
+@media only screen and (max-width: 720px) {
+  /* Label above its field: beside it the field was ~60 px wide. */
+  .grid { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .grid > label { margin-top: 8px; }
+  .header { padding: 24px 0; margin-bottom: 24px; }
+  .header > h1 { font-size: 30px; }
+  .toc { margin: -12px 30px 18px; position: static; }
+}
 
 /* Footers, mirroring the HS index page (/main-site/hs.css conventions:
    light-grey upper bar with version-info+links, slightly-darker bar
@@ -2295,6 +2335,16 @@ input.num { width: 64px; font-weight: bold; }
 <div class="header">
   <h1>Sonos Admin</h1>
 </div>
+<nav class="toc" aria-label="Sections">
+  <a href="#players-section">Players</a>
+  <a href="#presets">Global presets</a>
+  <a href="#groups-section">Group presets</a>
+  <a href="#sounds-section">Sounds</a>
+  <a href="#defaults">Player Defaults</a>
+  <a href="#cloud">Sonos Cloud</a>
+  <a href="#remote">Remote access</a>
+  <a href="#diagnostics">Diagnostics</a>
+</nav>
 <div id="stale-warn" class="block" style="display:none;border:2px solid #c0392b;padding:12px">
   <strong>The Sonos Admin block is not running.</strong>
   This page still shows the last state, but changes cannot be saved. The
@@ -2314,7 +2364,7 @@ input.num { width: 64px; font-weight: bold; }
   HomeServer brings the old configuration back.
 </div>
 <div class="block">
-  <section>
+  <section id="players-section">
     <h2>Players</h2>
     <div id="players-state" class="muted">Loading...</div>
     <p class="muted">For the Sonos Player block's <code>Host</code> input,
@@ -2324,15 +2374,15 @@ input.num { width: 64px; font-weight: bold; }
     <input id="players-filter" type="search" placeholder="Filter players (room, name, IP, model)" style="max-width: 320px">
     <div id="players" class="player-list"></div>
     <div class="row">
-      <input id="np-name" placeholder="name (e.g. livingroom)" style="max-width: 180px">
-      <input id="np-ip"   placeholder="IP (optional if MAC given)" style="max-width: 160px">
-      <input id="np-mac"  placeholder="MAC (recommended for DHCP)" style="max-width: 200px">
+      <input id="np-name" type="text" placeholder="name (e.g. livingroom)">
+      <input id="np-ip"   type="text" placeholder="IP (optional if MAC given)">
+      <input id="np-mac"  type="text" placeholder="MAC (recommended for DHCP)">
       <button id="np-add">Add player</button>
       <button id="np-scan" class="secondary">Scan now (SSDP)</button>
     </div>
   </section>
 
-  <section>
+  <section id="presets">
     <h2>Global presets</h2>
     <p class="muted">
       Global presets are shared by every Sonos Player block — radio
@@ -2361,8 +2411,8 @@ input.num { width: 64px; font-weight: bold; }
       </tr></thead><tbody></tbody>
     </table></div>
     <div class="row">
-      <input id="ns-name" placeholder="name" style="max-width: 200px">
-      <input id="ns-uri"  placeholder="stream URL: http://... or x-rincon-mp3radio://...">
+      <input id="ns-name" type="text" placeholder="name">
+      <input id="ns-uri"  type="text" class="wide" placeholder="stream URL: http://... or x-rincon-mp3radio://...">
       <button id="ns-add">Add preset</button>
     </div>
     <p class="muted" style="margin-top:14px">
@@ -2372,13 +2422,13 @@ input.num { width: 64px; font-weight: bold; }
       a single KNX address to "follow the kitchen" or similar.
     </p>
     <div class="row">
-      <input id="nj-name" placeholder="preset name (e.g. Join Kitchen)" style="max-width: 240px">
-      <select id="nj-master" style="max-width: 220px"></select>
+      <input id="nj-name" type="text" placeholder="preset name (e.g. Join Kitchen)">
+      <select id="nj-master"></select>
       <button id="nj-add">Add join preset</button>
     </div>
   </section>
 
-  <section>
+  <section id="groups-section">
     <h2>Group presets</h2>
     <p class="muted">
       Pre-defined Sonos zone groups. Each preset picks a
@@ -2402,11 +2452,11 @@ input.num { width: 64px; font-weight: bold; }
     <details class="group-add">
       <summary>Add group preset</summary>
       <div class="row">
-        <input id="ng-name" placeholder="name (e.g. Whole Home)" style="max-width: 220px">
+        <input id="ng-name" type="text" placeholder="name (e.g. Whole Home)" style="max-width: 320px">
       </div>
       <div class="row">
         <label class="muted" style="width: 60px">Master:</label>
-        <select id="ng-master" style="max-width: 240px"></select>
+        <select id="ng-master" style="max-width: 254px"></select>
       </div>
       <div class="row">
         <label class="muted" style="width: 60px; vertical-align: top">Members:</label>
@@ -2418,7 +2468,7 @@ input.num { width: 64px; font-weight: bold; }
     </details>
   </section>
 
-  <section>
+  <section id="sounds-section">
     <h2>Sounds</h2>
     <p class="muted">Notification clips (doorbell, alarm, …) the Sonos Player block can play via the <code>PlaySound</code> input. Upload an MP3/WAV/AAC/OGG/FLAC, write the row&apos;s <strong>#</strong> into <code>PlaySound</code> on a Player block — the player snapshots its current state, plays the clip, then restores what was playing (preset, queue position, volume, mute). Library starts empty; the file lives in HomeServer retentive storage.</p>
     <div class="tscroll"><table id="sounds">
@@ -2431,16 +2481,16 @@ input.num { width: 64px; font-weight: bold; }
       </tr></thead><tbody></tbody>
     </table></div>
     <div class="row">
-      <input id="snd-name" placeholder="name (e.g. Doorbell)" style="max-width: 220px">
-      <input id="snd-file" type="file" accept="audio/*" style="max-width: 280px">
+      <input id="snd-name" type="text" placeholder="name (e.g. Doorbell)" style="max-width: 260px">
+      <input id="snd-file" type="file" accept="audio/*" style="max-width: 320px">
       <button id="snd-upload">Upload sound</button>
       <span id="snd-state" class="muted"></span>
     </div>
   </section>
 
-  <section>
+  <section id="defaults">
     <h2>Player Defaults</h2>
-    <p class="muted">Defaults the Sonos Player block falls back to when its own tunable inputs (PollInterval, SubTimeout, HttpTimeout, CallbackBase) are left at their init value. Setting them here once means you don't have to wire those inputs on every Player block.</p>
+    <p class="muted">Settings for every Sonos Player block in the project (the blocks have no inputs for them). Change them for a single player under <em>Advanced overrides</em> on its card above. Blocks pick up a change on their next poll.</p>
     <div class="grid">
       <label for="pd-poll">Status poll interval (seconds)</label><input id="pd-poll" type="number" min="10" step="1">
       <label for="pd-sub">UPnP subscription timeout (seconds)</label><input id="pd-sub" type="number" min="60" step="1">
@@ -2454,12 +2504,12 @@ input.num { width: 64px; font-weight: bold; }
     </div>
   </section>
 
-  <section>
+  <section id="cloud">
     <h2>Sonos Cloud (optional)</h2>
     <p class="muted">Configure OAuth credentials so a future LBS can use the Sonos Cloud Control API as a fallback when local SOAP is unavailable. Local SOAP remains the primary path.</p>
     <div class="grid">
       <label for="c-id">Client ID</label><input id="c-id" type="text">
-      <label for="c-secret">Client secret</label><input id="c-secret" type="text">
+      <label for="c-secret">Client secret</label><input id="c-secret" type="password" autocomplete="off">
       <label for="c-redirect">Redirect base (this Admin URL)</label><input id="c-redirect" type="text">
     </div>
     <div class="row">
@@ -2469,7 +2519,7 @@ input.num { width: 64px; font-weight: bold; }
     </div>
   </section>
 
-  <section>
+  <section id="remote">
     <h2>Remote access via the HomeServer</h2>
     <p class="muted">
       The HomeServer forwards <code id="ra-url">https://&lt;homeserver&gt;/sonos/</code>
@@ -2483,7 +2533,7 @@ input.num { width: 64px; font-weight: bold; }
     <div class="grid">
       <label>Status</label><div id="ra-status" class="muted">Loading...</div>
       <label for="ra-pw">New password (min. 8 characters)</label><input id="ra-pw" type="password" autocomplete="new-password">
-      <label for="ra-hosts">Extra host names (LAN)</label><input id="ra-hosts" placeholder="homeserver.example.nl, .example.nl">
+      <label for="ra-hosts">Extra host names (LAN)</label><input id="ra-hosts" type="text" placeholder="homeserver.example.nl, .example.nl">
     </div>
     <p class="muted">
       On the local network this page answers to IP addresses, single names
@@ -2501,7 +2551,7 @@ input.num { width: 64px; font-weight: bold; }
     <div id="ra-last" class="muted"></div>
   </section>
 
-  <section>
+  <section id="diagnostics">
     <h2>Diagnostics</h2>
     <div class="muted" id="diag">Loading...</div>
   </section>
@@ -2600,7 +2650,7 @@ function renderPlayerPresets(p) {
           '<td>' + typeBadge + '</td>' +
           '<td><input data-pp-edit="' + esc(p.id) + '" data-slot="' + n + '" data-field="name" value="' + esc(ps.name) + '"></td>' +
           '<td><input data-pp-edit="' + esc(p.id) + '" data-slot="' + n + '" data-field="uri" value="' + esc(ps.uri) + '"></td>' +
-          '<td><button class="danger small" data-pp-del="' + esc(p.id) + '" data-slot="' + n + '">x</button></td>' +
+          '<td><button class="danger small" title="Remove" data-pp-del="' + esc(p.id) + '" data-slot="' + n + '" aria-label="Remove">&times;</button></td>' +
         '</tr>';
     } else {
       rows +=
@@ -2694,7 +2744,7 @@ async function refreshPlayers() {
         '</div>' +
         '<div class="pc-actions">' +
           '<button class="secondary small" data-favs="' + esc(p.id) + '" title="Browse Sonos Favorites on this player">Favorites</button>' +
-          '<button class="danger small" data-del-player="' + esc(p.id) + '" title="Remove">x</button>' +
+          '<button class="danger small" data-del-player="' + esc(p.id) + '" title="Remove" aria-label="Remove">&times;</button>' +
         '</div>' +
       '</div>' +
       '<div class="pc-meta">' +
@@ -2794,7 +2844,7 @@ async function refreshStations() {
       '<td><input data-sedit="' + esc(s.id) + '" data-field="name" value="' + esc(s.name) + '"></td>' +
       '<td><input data-sedit="' + esc(s.id) + '" data-field="uri"  value="' + esc(s.uri)  + '"></td>' +
       '<td>' + (hasMeta ? '<span class="pill ssdp" title="Has music-service metadata">yes</span>' : '<span class="muted">—</span>') + '</td>' +
-      '<td><button class="danger small" data-del-station="' + esc(s.id) + '">x</button></td>';
+      '<td><button class="danger small" title="Remove" data-del-station="' + esc(s.id) + '" aria-label="Remove">&times;</button></td>';
     tbody.appendChild(tr);
   });
   if (!sorted.length) {
@@ -2823,7 +2873,9 @@ function clearDirty(prefix) {
 async function refreshCloud() {
   const r = await api('GET', '/api/cloud');
   setField('c-id', r.cloud.clientId || '');
-  setField('c-secret', r.cloud.clientSecretSet ? '(set)' : '');
+  setField('c-secret', '');
+  document.getElementById('c-secret').placeholder =
+    r.cloud.clientSecretSet ? '(saved - type to replace)' : '';
   setField('c-redirect', r.cloud.redirectBase || (location.origin + BASE));
   document.getElementById('c-state').textContent =
     r.cloud.authorized ? 'Authorized; token expires in ' + r.cloud.expiresIn + 's' : 'Not authorized';
@@ -2854,7 +2906,7 @@ async function refreshSounds() {
       '<td><input data-snd-edit="' + esc(s.id) + '" data-field="name" value="' + esc(s.name) + '"></td>' +
       '<td><code>' + esc(s.filename) + '</code></td>' +
       '<td>' + fmtSize(s.size) + '</td>' +
-      '<td><button class="danger small" data-del-sound="' + esc(s.id) + '">x</button></td>';
+      '<td><button class="danger small" title="Remove" data-del-sound="' + esc(s.id) + '" aria-label="Remove">&times;</button></td>';
     tbody.appendChild(tr);
   }
   if (!(r.sounds || []).length) {
@@ -3042,7 +3094,7 @@ async function refreshGroups() {
       '<td class="group-members-display">' + memberHtml + '</td>' +
       '<td>' +
         '<button class="secondary small" data-gedit-open="' + esc(g.id) + '" title="Edit members">Edit</button>' +
-        '<button class="danger small" data-del-group="' + esc(g.id) + '">x</button>' +
+        '<button class="danger small" title="Remove" data-del-group="' + esc(g.id) + '" aria-label="Remove">&times;</button>' +
       '</td>';
     tbody.appendChild(tr);
     // Hidden editor row beneath.
