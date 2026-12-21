@@ -2099,7 +2099,8 @@ _SPEAKER_SVG = (
 # A plain SONOS wordmark for the page headers, in the slot where the HS
 # start page has the Gira logo. Set as text (not a copy of the official
 # logo artwork); textLength keeps the width fixed whatever font the
-# browser picks. Decorative: the <h1> next to it carries the name.
+# browser picks. Hidden from screen readers: the <h1> next to it reads
+# "Sonos Admin" with "Sonos " visually hidden (class vh).
 _WORDMARK_SVG = (
     '<svg class="brand" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 24" '
     'width="120" height="24" aria-hidden="true" focusable="false">'
@@ -2140,6 +2141,9 @@ a  { color: #969696; text-decoration: none; }
            display: flex; align-items: center; }
 /* The SONOS wordmark sits where the HS start page has the Gira logo. */
 .header > svg { flex: 0 0 auto; width: 120px; height: 24px; margin-right: 20px; }
+/* Read by screen readers, not shown (the wordmark shows it). */
+.vh { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+      overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 .block { padding: 0 30px; }
 
 /* Section ("group") cards in the body */
@@ -2360,7 +2364,7 @@ input.num { width: 64px; font-weight: bold; }
 <div class="content">
 <div class="header">
   @@WORDMARK@@
-  <h1>Sonos Admin</h1>
+  <h1><span class="vh">Sonos </span>Admin</h1>
 </div>
 <nav class="toc" aria-label="Sections">
   <a href="#players-section">Players</a>
@@ -3680,6 +3684,8 @@ _SMALL_PAGE_CSS = (
     "h1{margin:0;font-weight:normal;font-size:28px;line-height:1.1}"
     ".hd{display:flex;align-items:center;margin:0 0 20px}"
     ".hd svg{flex:0 0 auto;width:85px;height:17px;margin-right:14px}"
+    ".vh{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;"
+    "clip:rect(0 0 0 0);white-space:nowrap;border:0}"
     "input{width:100%;box-sizing:border-box;padding:8px;font-size:14px;"
     "border:1px solid #c0c0c0;margin-bottom:12px}"
     "button{background:#BACE00;color:#fff;border:0;padding:9px 18px;font-size:14px;cursor:pointer}"
@@ -3688,10 +3694,14 @@ _SMALL_PAGE_CSS = (
 )
 
 
-def _small_heading(title):
-    """The <h1> of the login and status pages, after the SONOS wordmark."""
+def _small_heading(title, hidden_prefix=""):
+    """The <h1> of the login and status pages, after the SONOS wordmark.
+    hidden_prefix is read by screen readers only (the wordmark is not)."""
+    prefix = ""
+    if hidden_prefix:
+        prefix = '<span class="vh">' + _html.escape(hidden_prefix) + "</span>"
     return ('<div class="hd">' + _WORDMARK_SVG
-            + "<h1>" + _html.escape(title) + "</h1></div>")
+            + "<h1>" + prefix + _html.escape(title) + "</h1></div>")
 
 
 def _login_page():
@@ -3703,7 +3713,7 @@ def _login_page():
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
         "<title>Sonos Admin login</title><style>" + _SMALL_PAGE_CSS + "</style></head>"
-        "<body><div class=\"box\">" + _small_heading("Sonos Admin") +
+        "<body><div class=\"box\">" + _small_heading("Admin", "Sonos ") +
         "<form id=\"f\"><input id=\"pw\" type=\"password\" placeholder=\"Password\" "
         "autocomplete=\"current-password\" autofocus>"
         "<button type=\"submit\">Log in</button><div class=\"err\" id=\"e\"></div></form>"
@@ -3729,7 +3739,7 @@ def _remote_locked_page():
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
         "<title>Sonos Admin</title><style>" + _SMALL_PAGE_CSS + "</style></head>"
-        "<body><div class=\"box\">" + _small_heading("Sonos Admin") +
+        "<body><div class=\"box\">" + _small_heading("Admin", "Sonos ") +
         "<p>Remote access through the HomeServer is reachable, but no password "
         "has been set yet, so it stays locked.</p>"
         "<p>Open the Sonos Admin on the local network "

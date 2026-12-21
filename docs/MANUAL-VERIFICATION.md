@@ -2,7 +2,7 @@
 
 Run through this list against real Sonos hardware when commissioning
 the HSL3 modules, after a Sonos firmware update, or after network
-changes. The 386 unit tests under `tests/test_logic_modules.py` cover
+changes. The 387 unit tests under `tests/test_logic_modules.py` cover
 the pure logic against a stubbed framework; this checklist is for
 hardware-in-the-loop validation.
 
@@ -51,7 +51,7 @@ hardware-in-the-loop validation.
       `https://<HS>/sonos/`. Every field, drop-down and the file picker
       has the same grey frame and turns green when focused.
 - [ ] The title (and the remote login page) shows the black SONOS
-      wordmark in front of *Sonos Admin*, where the HS start page has
+      wordmark in front of *Admin*, where the HS start page has
       the Gira logo, also through `https://<HS>/sonos/` before logging
       in. The start-page tile keeps its grey speaker icon.
 

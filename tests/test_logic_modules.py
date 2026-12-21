@@ -8896,6 +8896,17 @@ class TestAdminPage(unittest.TestCase):
             self.assertIn('<div class="hd">' + self.admin._WORDMARK_SVG + "<h1>", page)
         self.assertIn("<h1>Not &lt;found&gt;</h1>", self.admin._small_page("Not <found>", "x"))
 
+    def test_title_reads_admin_after_the_wordmark(self):
+        """The wordmark already says SONOS, so the title shows "Admin";
+        screen readers (which skip the wordmark) still hear "Sonos Admin"."""
+        heading = '<h1><span class="vh">Sonos </span>Admin</h1>'
+        self.assertIn(heading, self.html)
+        self.assertIn(".vh {", self.html)
+        for page in (self.admin._login_page(), self.admin._remote_locked_page()):
+            self.assertIn(heading, page)
+            self.assertIn(".vh{", page)
+        self.assertIn("<title>Sonos Admin - Gira HomeServer</title>", self.html)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
