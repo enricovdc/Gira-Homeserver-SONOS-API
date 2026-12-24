@@ -536,17 +536,25 @@ def _admin_player_defaults():
     return {}
 
 
-def _admin_alarm_settings(spec, speaker_ip=None):
-    """The Admin's alarm settings for this player: ``{"volume",
-    "soundId", "soundIndex", "soundName", "url"}`` ("url" of the alarm
-    sound, "" when there is none), or None without an Admin. The URL
-    comes from the same Admin copy as the settings."""
+def _admin_alarm_settings(spec, speaker_ip=None, kind="alarm"):
+    """The Admin's settings for this player and kind of alarm ("alarm",
+    "drill", "test"): ``{"volume", "soundId", "soundIndex", "soundName",
+    "url"}`` ("url" of the sound, "" when there is none), or None
+    without an Admin. The URL comes from the same Admin copy as the
+    settings."""
     for mod in _admin_modules(spec):
         fn = getattr(mod, "get_alarm_settings", None)
         if not callable(fn):
             continue
         try:
-            d = fn(spec)
+            d = fn(spec) if kind == "alarm" else fn(spec, kind)
+        except TypeError:
+            # An Admin from before drill and test sounds: a drill plays
+            # the alarm sound, a test has none.
+            try:
+                d = fn(spec) if kind == "drill" else None
+            except Exception:  # noqa: BLE001
+                continue
         except Exception:  # noqa: BLE001
             continue
         if not isinstance(d, dict):
@@ -725,6 +733,10 @@ ALARM_PASS_STUCK_S = 120       # a check this old no longer blocks the next
 ALARM_VOLUME_DEFAULT = 60      # no Admin on the canvas
 ALARM_VOLUME_RETRY_S = 60      # a volume the speaker keeps lower: set again this often
 ALARM_META_MAX = 8000          # metadata kept to put the old source back
+# The three alarm inputs, most important first: a real alarm always wins
+# over a drill, a drill over a test message.
+ALARM_INPUTS = ((1, "Alarm", "alarm"), (2, "AlarmDrill", "drill"), (3, "AlarmTest", "test"))
+ALARM_KINDS = dict((mode, kind) for mode, _key, kind in ALARM_INPUTS)
 # Commands the block ignores while the alarm is on.
 _ALARM_LOCKED_INPUTS = (
     "Play", "Pause", "PlayPause", "Stop", "Next", "Prev", "NextPrev",
@@ -1764,11 +1776,15 @@ class LogicModule:
         self._sub_callback_base = ""   # callback the current SIDs deliver to
         self._reachable = None         # last tick's poll result (worker side)
         self._notify_port = NOTIFY_PORT_DEFAULT
-        # Alarm input (see _alarm_input). _alarm_on is what the input
-        # asks for; _alarm_gen changes with every switch so a check that
-        # began before it knows it is out of date. _alarm_restore is the
-        # speaker's state from before the alarm (volume, mute, source),
-        # also in the PersistedAlarm store, until it has been put back.
+        # Alarm inputs (see _alarm_input). _alarm_flags is what each of
+        # Alarm, AlarmDrill and AlarmTest asks for, _alarm_mode the one
+        # that wins (0 = none, see ALARM_INPUTS) and _alarm_on whether
+        # there is one; _alarm_gen changes with every switch so a check
+        # that began before it knows it is out of date. _alarm_restore is
+        # the speaker's state from before (volume, mute, source), also in
+        # the PersistedAlarm store, until it has been put back.
+        self._alarm_flags = dict((mode, False) for mode in ALARM_KINDS)
+        self._alarm_mode = 0
         self._alarm_on = False
         self._alarm_gen = 0
         self._alarm_restore = None
@@ -1853,9 +1869,11 @@ class LogicModule:
         # Alarm still on when the HomeServer starts: sound right away.
         # Off with a state left to put back (the alarm ended while the
         # HomeServer was down): put it back.
-        alarm = _slot(inputs, "Alarm")
-        if alarm is not None and _number(alarm.value):
-            self._alarm_input(alarm.value)
+        for mode, key, _kind in ALARM_INPUTS:
+            slot = _slot(inputs, key)
+            self._alarm_flags[mode] = slot is not None and bool(_number(slot.value))
+        if any(self._alarm_flags.values()):
+            self._alarm_apply()
         elif self._alarm_restore is not None:
             self._alarm_restore_since = time.monotonic()
             self._debug_alarm("restoring")
@@ -1897,10 +1915,16 @@ class LogicModule:
             self._alarm_host_changed()
 
         # Before the Host check: an alarm that comes in while the speaker
-        # cannot be found yet still starts as soon as it can.
-        alarm = _slot(inputs, "Alarm")
-        if alarm is not None and alarm.changed:
-            self._alarm_input(alarm.value)
+        # cannot be found yet still starts as soon as it can. All three
+        # first, then one switch (two inputs can change at once).
+        alarm_changed = False
+        for mode, key, _kind in ALARM_INPUTS:
+            slot = _slot(inputs, key)
+            if slot is not None and slot.changed:
+                self._alarm_flags[mode] = bool(_number(slot.value))
+                alarm_changed = True
+        if alarm_changed:
+            self._alarm_apply()
 
         if not self._host:
             self._write_error("NO_HOST_CONFIGURED")
@@ -3441,14 +3465,23 @@ class LogicModule:
 
     _ALARM_DOWN = ("UNREACHABLE", "HOST_IDENTITY_MISMATCH")
 
-    def _alarm_input(self, value):
-        """The Alarm input was written (node context)."""
-        on = bool(_number(value))
-        if on == self._alarm_on:
-            if on:
+    def _alarm_input(self, value, mode=1):
+        """One alarm input was written (node context): Alarm (mode 1),
+        AlarmDrill (2) or AlarmTest (3)."""
+        self._alarm_flags[mode] = bool(_number(value))
+        self._alarm_apply()
+
+    def _alarm_apply(self):
+        """Switch to whatever the alarm inputs ask for now (node context).
+        From one kind to another (a test, then the real alarm) the sound
+        changes but the state kept from before stays."""
+        want = min([m for m, on in self._alarm_flags.items() if on] or [0])
+        if want == self._alarm_mode:
+            if want:
                 self._alarm_kick()      # 1 again: check right away
             return
-        self._alarm_on = on
+        self._alarm_mode = want
+        on = self._alarm_on = bool(want)
         self._alarm_gen += 1
         self._alarm_note = ""
         self._alarm_confirmed = False
@@ -3467,12 +3500,12 @@ class LogicModule:
             with self._sound_lock:
                 self._sound_request = None
                 self._sound_gen += 1
-            self._debug_alarm("on")
+            self._debug_alarm(self._alarm_label())
         else:
             self._alarm_restore_since = time.monotonic()
             self._debug_alarm("restoring" if self._alarm_restore is not None else "off")
         try:
-            self.logger.warning("Alarm %s for %s", "on" if on else "off",
+            self.logger.warning("Alarm %s for %s", self._alarm_label() if on else "off",
                                 self._host_spec or "-")
         except Exception:  # noqa: BLE001
             pass
@@ -3508,19 +3541,19 @@ class LogicModule:
             self._alarm_busy_since = now
             self._alarm_token = token
             self._alarm_again = False
-        gen, on = self._alarm_gen, self._alarm_on
+        gen, mode = self._alarm_gen, self._alarm_mode
         try:
-            self._run_detached(lambda: self._alarm_pass(gen, on, token))
+            self._run_detached(lambda: self._alarm_pass(gen, mode, token))
         except Exception:  # noqa: BLE001 — no thread now: the timer tries again
             with self._alarm_lock:
                 if self._alarm_token is token:
                     self._alarm_token = None
                     self._alarm_busy_since = 0.0
 
-    def _alarm_pass(self, gen, on, token):
+    def _alarm_pass(self, gen, mode, token):
         try:
-            if on:
-                self._alarm_enforce(gen)
+            if mode:
+                self._alarm_enforce(gen, mode)
             else:
                 self._alarm_finish(gen)
         finally:
@@ -3574,8 +3607,9 @@ class LogicModule:
                 self._host = resolved or self._host_spec
         return bool(self._host)
 
-    def _alarm_enforce(self, gen):
-        """One check while the alarm is on (worker thread)."""
+    def _alarm_enforce(self, gen, mode=1):
+        """One check while an alarm input is on (worker thread); mode
+        says which (ALARM_INPUTS)."""
         def current():
             return gen == self._alarm_gen and self._alarm_on
 
@@ -3584,7 +3618,8 @@ class LogicModule:
         if not self._alarm_host():
             self.fw.run_in_context(self._alarm_report, (gen, "down", "NO_HOST_CONFIGURED"))
             return
-        cfg = _admin_alarm_settings(self._host_spec, self._host) or {}
+        cfg = _admin_alarm_settings(self._host_spec, self._host,
+                                    ALARM_KINDS.get(mode, "alarm")) or {}
         try:
             volume = max(1, min(100, int(cfg.get("volume") or ALARM_VOLUME_DEFAULT)))
         except (TypeError, ValueError):
@@ -3715,11 +3750,11 @@ class LogicModule:
         if status == "ok" and not self._alarm_confirmed:
             self._alarm_confirmed = True
             self._set_out("AlarmActive", 1)
-            self._debug_alarm("on" + (" ({})".format(note) if note else ""))
+            self._debug_alarm(self._alarm_label() + (" ({})".format(note) if note else ""))
         elif status == "down" and self._alarm_confirmed:
             self._alarm_confirmed = False
             self._set_out("AlarmActive", 0)
-            self._debug_alarm("on, speaker not answering")
+            self._debug_alarm(self._alarm_label() + ", speaker not answering")
 
     def _alarm_keep_restore(self, snap):
         """The state from before the alarm (node context). Only the first
@@ -3845,6 +3880,10 @@ class LogicModule:
             "uri": uri[:2048] if isinstance(uri, str) else "",
             "meta": meta[:ALARM_META_MAX] if isinstance(meta, str) else "",
         }
+
+    def _alarm_label(self):
+        """"on" for the alarm, "drill" or "test" for the others."""
+        return {2: "drill", 3: "test"}.get(self._alarm_mode, "on")
 
     def _debug_alarm(self, text):
         if self.debug is not None:

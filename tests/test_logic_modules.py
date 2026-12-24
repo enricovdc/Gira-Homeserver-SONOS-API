@@ -9560,7 +9560,149 @@ class TestAlarm(unittest.TestCase):
                                "Alarm": StubSlot(1, changed=True)}))
         self.assertNotIn("Alarm", fw.timers)
 
+    # --- drill and test message -------------------------------------------
+
+    DRILL = "/sounds/snd_d/drill.wav"
+    TEST = "/sounds/snd_t/test.wav"
+
+    def _drill_and_test_sounds(self, drill=True, test=True):
+        adm = self.admin
+        with adm._registry_lock:
+            for sid, name, num, on in (("snd_d", "drill", 2, drill), ("snd_t", "test", 3, test)):
+                adm._sounds[sid] = {"id": sid, "name": name, "filename": name + ".wav",
+                                    "mime": "audio/wav", "source": "uploaded", "size": 4,
+                                    "_data": b"RIFF", "num": num}
+                adm._player_defaults[name + "SoundId"] = sid if on else ""
+
+    def test_alarm_wins_over_a_drill_and_a_drill_over_a_test(self):
+        self._drill_and_test_sounds()
+        fw, lm, sp = self._block(_FakeSpeaker(volume=20, mute=True))
+        lm._alarm_input(1, 3)
+        self.assertEqual(self._path(sp.uri), self.TEST)
+        self.assertEqual((sp.state, sp.volume, sp.mute), ("PLAYING", 60, False))
+        lm._alarm_kick()
+        self.assertEqual(fw.outputs["AlarmActive"], 1)
+        self.assertEqual(fw._debug.fields["Alarm"], "test")
+        lm._alarm_input(1, 2)                       # a drill: its own sound
+        self.assertEqual(self._path(sp.uri), self.DRILL)
+        lm._alarm_input(1, 1)                       # the real alarm: at once
+        self.assertEqual(self._path(sp.uri), self.CLIP)
+        self.assertEqual(fw.outputs["AlarmActive"], 0)   # until seen playing
+        lm._alarm_kick()
+        self.assertEqual(fw.outputs["AlarmActive"], 1)
+        self.assertEqual(fw._debug.fields["Alarm"], "on")
+        # The drill or test going off changes nothing while the alarm is on.
+        sp.calls.clear()
+        lm._alarm_input(0, 3)
+        lm._alarm_input(0, 2)
+        self.assertEqual(sp.changes(), [])
+        self.assertEqual(self._path(sp.uri), self.CLIP)
+        # The state kept is the one from before the test, not a sound.
+        self.assertEqual((lm._alarm_restore["volume"], lm._alarm_restore["uri"]),
+                         (20, _FakeSpeaker.RADIO))
+        lm._alarm_input(0, 1)
+        self.assertEqual((sp.uri, sp.state, sp.volume, sp.mute),
+                         (_FakeSpeaker.RADIO, "STOPPED", 20, True))
+        self.assertEqual(fw._debug.fields["Alarm"], "off")
+
+    def test_alarm_off_falls_back_to_a_test_still_on(self):
+        self._drill_and_test_sounds()
+        fw, lm, sp = self._block(_FakeSpeaker(volume=20))
+        lm._alarm_input(1, 3)
+        lm._alarm_input(1, 1)
+        lm._alarm_input(0, 1)
+        self.assertTrue(lm._alarm_on)
+        self.assertEqual(self._path(sp.uri), self.TEST)
+        self.assertEqual(sp.volume, 60)
+        lm._alarm_input(0, 3)
+        self.assertEqual(sp.volume, 20)
+        self.assertFalse(lm._alarm_on)
+
+    def test_drill_without_a_sound_plays_the_alarm_sound_a_test_none(self):
+        self._drill_and_test_sounds(drill=False, test=False)
+        fw, lm, sp = self._block(_FakeSpeaker(volume=20, mute=False))
+        lm._alarm_input(1, 2)
+        self.assertEqual(self._path(sp.uri), self.CLIP)
+        lm._alarm_input(0, 2)
+        lm._alarm_input(1, 3)                       # no test sound: silent
+        self.assertEqual((sp.state, sp.mute), ("STOPPED", True))
+        self.assertEqual(fw.outputs["LastError"], b"ALARM_NO_SOUND")
+        lm._alarm_input(0, 3)
+        self.assertEqual(sp.mute, False)
+
+    def test_drill_and_test_inputs_on_the_block(self):
+        self._drill_and_test_sounds()
+        fw, lm, sp = self._block()
+        lm.on_calc(make_player_inputs(host=self.SPEC, AlarmTest=StubSlot(1, changed=True)))
+        self.assertEqual(self._path(sp.uri), self.TEST)
+        # Two at once: one switch, to the one that wins.
+        lm.on_calc(make_player_inputs(host=self.SPEC, AlarmTest=StubSlot(0, changed=True),
+                                      AlarmDrill=StubSlot(1, changed=True)))
+        self.assertEqual(self._path(sp.uri), self.DRILL)
+        self.assertEqual(lm._alarm_mode, 2)
+        # Commands are ignored during a drill too.
+        queued = []
+        lm._run_control_threaded = lambda fn, key=None: queued.append(fn)
+        lm.on_calc(make_player_inputs(host=self.SPEC, AlarmDrill=StubSlot(1),
+                                      Play=StubSlot(1, changed=True)))
+        self.assertEqual(queued, [])
+        # A restart during the drill sounds the drill right away.
+        stored = fw.stores["PersistedAlarm"]
+        fw2 = StubFramework()
+        lm2 = self.player.LogicModule(fw2)
+        lm2._soap, lm2._resolve_uuid = sp.soap, (lambda: self.SPEC)
+        lm2._run_detached = lambda fn: lm2._run_safely(fn)
+        sp.uri, sp.state = _FakeSpeaker.RADIO, "PLAYING"
+        lm2.on_init(make_player_inputs(host=self.SPEC, AlarmDrill=StubSlot(1)),
+                    StubSlots({"PersistedAlarm": StubSlot(stored)}))
+        self.assertEqual(lm2._alarm_mode, 2)
+        self.assertEqual(self._path(sp.uri), self.DRILL)
+
+    def test_an_admin_without_drill_and_test_sounds(self):
+        """A new Player block with an Admin from before 1.1.22."""
+        calls = []
+
+        class _OldAdmin:
+            @staticmethod
+            def get_alarm_settings(spec=None):
+                calls.append(spec)
+                return {"volume": 70, "soundId": "", "soundIndex": 0, "soundName": ""}
+        orig = self.player._admin_modules
+        self.player._admin_modules = lambda spec: [_OldAdmin]
+        try:
+            get = self.player._admin_alarm_settings
+            self.assertEqual(get(self.SPEC, None, "alarm")["volume"], 70)
+            self.assertEqual(get(self.SPEC, None, "drill")["volume"], 70)
+            self.assertIsNone(get(self.SPEC, None, "test"))
+        finally:
+            self.player._admin_modules = orig
+        self.assertEqual(calls, [self.SPEC, self.SPEC])
+
     # --- Admin -------------------------------------------------------------
+
+    def test_admin_drill_and_test_sounds(self):
+        adm = self.admin
+        lm = adm.LogicModule(StubFramework())
+        lm._sync_async = lambda: None
+        get = adm.get_alarm_settings
+        self._drill_and_test_sounds(drill=False, test=False)
+        self.assertEqual(get(self.SPEC, "drill")["soundId"], "snd_w")     # the alarm sound
+        self.assertEqual(get(self.SPEC, "test")["soundIndex"], 0)
+        self.assertEqual(get(self.SPEC, "bogus")["soundId"], "snd_w")
+        lm.api_set_player_defaults({"drillSoundId": "snd_d", "testSoundId": "snd_t"})
+        self.assertEqual(get(self.SPEC, "drill")["soundIndex"], 2)
+        self.assertEqual(get(self.SPEC, "test")["soundName"], "test")
+        lm.api_update_player(self.SPEC, {"alarmVolume": "85"})
+        self.assertEqual(get(self.SPEC, "test")["volume"], 85)
+        with self.assertRaises(ValueError):
+            lm.api_set_player_defaults({"testSoundId": "snd_gone"})
+        self.assertEqual(adm._player_defaults["testSoundId"], "snd_t")
+        lm.api_remove_sound("snd_d")
+        self.assertEqual(adm._player_defaults["drillSoundId"], "")
+        self.assertEqual(get(self.SPEC, "drill")["soundId"], "snd_w")
+        lm.api_remove_sound("snd_t")
+        self.assertEqual(get(self.SPEC, "test")["soundId"], "")
+        self.assertEqual(adm._player_defaults["alarmSoundId"], "snd_w")
 
     def test_admin_alarm_settings(self):
         adm = self.admin
@@ -9598,10 +9740,13 @@ class TestAlarm(unittest.TestCase):
         lm.debug = fw.create_debug_section()
         with adm._registry_lock:
             adm._player_defaults["alarmVolume"] = 77
+            adm._player_defaults["drillSoundId"] = "snd_w"
+            adm._player_defaults["testSoundId"] = "snd_w"
         lm._persist()
         with adm._registry_lock:
             adm._player_defaults["alarmSoundId"] = ""
             adm._player_defaults["alarmVolume"] = 60
+            adm._player_defaults["drillSoundId"] = adm._player_defaults["testSoundId"] = ""
 
         class _Slot:
             def __init__(self, v): self.value = v
@@ -9611,13 +9756,18 @@ class TestAlarm(unittest.TestCase):
         lm._load_persisted(_Store())
         self.assertEqual(adm._player_defaults["alarmSoundId"], "snd_w")
         self.assertEqual(adm._player_defaults["alarmVolume"], 77)
+        self.assertEqual(adm._player_defaults["drillSoundId"], "snd_w")
+        self.assertEqual(adm._player_defaults["testSoundId"], "snd_w")
 
     def test_admin_page_has_the_alarm_section(self):
         html = self.admin.INDEX_HTML
         for needle in ('href="#alarm-section"', 'id="alarm-section"', 'id="al-sound"',
                        'id="al-vol"', 'id="al-save"', 'data-field="alarmVolume"',
                        "Not a certified evacuation system", "/^(pd-|al-|c-|ra-hosts$)/",
-                       "This is the alarm sound."):
+                       "This is the alarm sound.", 'id="al-drill"', 'id="al-test"',
+                       "drillSoundId: document", "testSoundId:  document",
+                       "This is the drill sound.", "This is the test sound.",
+                       "<code>AlarmDrill</code>"):
             self.assertIn(needle, html)
 
     def test_alarm_input_and_output_come_last(self):
@@ -9625,8 +9775,10 @@ class TestAlarm(unittest.TestCase):
         order, and wiring of an updated block must not shift."""
         cfg = json.loads((ROOT / "projects" / "sonos_player_hsl3" / "config.json").read_text())
         mod = cfg["module"]
-        self.assertEqual(mod["inputs"][-1]["identifier"], "Alarm")
-        self.assertEqual(mod["inputs"][-2]["identifier"], "VolStep")
+        self.assertEqual([i["identifier"] for i in mod["inputs"][-4:]],
+                         ["VolStep", "Alarm", "AlarmDrill", "AlarmTest"])
+        self.assertEqual([key for _m, key, _k in self.player.ALARM_INPUTS],
+                         ["Alarm", "AlarmDrill", "AlarmTest"])
         self.assertEqual(mod["outputs"][-1]["identifier"], "AlarmActive")
         self.assertEqual(mod["outputs"][-2]["identifier"], "Subscribed")
         self.assertIn("PersistedAlarm", [s["identifier"] for s in mod["stores"]])
@@ -9689,6 +9841,270 @@ class TestAlarm(unittest.TestCase):
                              (ROOT / "sounds" / "slow-whoop-nen2575.wav").read_bytes())
         with self.assertRaises(ValueError):
             gen.one_cycle("triangle")
+
+
+class TestSlowWhoopSpeech(unittest.TestCase):
+    """make_slow_whoop.py --speech: whoop cycles, then a spoken message
+    from a recording, in one WAV the Player repeats."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location(
+            "make_slow_whoop_speech", ROOT / "scripts" / "make_slow_whoop.py")
+        cls.gen = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.gen)
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _syllables(rate=22050, amps=(0.05, 0.4, 0.15, 0.9), hz=1000):
+        """Speech stand-in: 0.5 s silence, tone bursts of different
+        loudness, 0.5 s silence."""
+        sig = [0.0] * (rate // 2)
+        n = rate // 4
+        for a in amps:
+            sig += [a * math.sin(2 * math.pi * hz * i / rate) * math.sin(math.pi * i / n)
+                    for i in range(n)]
+            sig += [0.0] * (rate // 10)
+        return sig + [0.0] * (rate // 2)
+
+    def _read(self, path):
+        import wave
+        import struct
+        with wave.open(str(path)) as w:
+            self.assertEqual((w.getnchannels(), w.getsampwidth(), w.getframerate()), (1, 2, 22050))
+            n = w.getnframes()
+            return struct.unpack("<%dh" % n, w.readframes(n))
+
+    @staticmethod
+    def _tone(sig, hz, rate=22050):
+        """Level of one frequency in sig (a single DFT bin)."""
+        re_ = sum(v * math.cos(2 * math.pi * hz * i / rate) for i, v in enumerate(sig))
+        im_ = sum(v * math.sin(2 * math.pi * hz * i / rate) for i, v in enumerate(sig))
+        return math.hypot(re_, im_) / len(sig)
+
+    def test_chime_is_a_ding_dong(self):
+        g = self.gen
+        c = g.chime()
+        rate = g.RATE
+        self.assertAlmostEqual(max(abs(v) for v in c), 1.0, places=6)
+        self.assertEqual(len(c), int(1.9 * rate))
+        ding, dong = c[int(0.05 * rate):int(0.45 * rate)], c[int(0.7 * rate):int(1.1 * rate)]
+        self.assertGreater(self._tone(ding, 783.99), 4 * self._tone(ding, 659.25))
+        self.assertGreater(self._tone(dong, 659.25), 2 * self._tone(dong, 783.99))
+        self.assertLess(max(abs(v) for v in c[-int(0.05 * rate):]), 0.1)      # rings out
+
+    def test_test_message_has_a_chime_instead_of_the_whoop(self):
+        g = self.gen
+        out, _ = g.write_with_speech(self.tmp / "t.wav", self._syllables(), whoops=0, with_chime=True)
+        s = [v / 32767.0 for v in self._read(out)]
+        rate = g.RATE
+        lead = int(1.9 * rate) + int(round(g.SPEECH_GAP_S * rate))
+        gong = s[:int(1.9 * rate)]
+        self.assertGreater(self._tone(gong[:int(0.4 * rate)], 783.99), 0.05)
+        # As loud as the words, as far as the peak allows.
+        loudest = g.loudness([v * g.LEVEL for v in g.chime()])
+        self.assertAlmostEqual(g.loudness(gong), min(loudest, g.loudness(s[lead:])), delta=1.0)
+        self.assertLessEqual(max(abs(v) for v in gong), g.LEVEL + 1e-4)
+        self.assertEqual(max(abs(v) for v in s[int(1.9 * rate):lead]), 0)
+        # Without whoops or chime: the words straight away.
+        out, _ = g.write_with_speech(self.tmp / "w.wav", self._syllables(), whoops=0)
+        self.assertGreater(max(abs(v) for v in self._read(out)[:int(0.3 * rate)]), 0)
+
+    def test_spoken_sound_files_fit_the_sounds_library(self):
+        import wave
+        g = self.gen
+        rate = g.RATE
+        adm = load_module(ADMIN_PY, "sonos_admin_22001_sounds_fit")
+        total = 0
+        for name, whoop in (("slow-whoop-nen2575-spoken-nl.wav", True),
+                            ("slow-whoop-nen2575-drill-nl.wav", True),
+                            ("test-message-nl.wav", False)):
+            with self.subTest(name):
+                path = ROOT / "sounds" / name
+                size = path.stat().st_size
+                self.assertLessEqual(size, adm.MAX_SOUND_BYTES)
+                total += size
+                with wave.open(str(path)) as w:
+                    self.assertEqual((w.getnchannels(), w.getsampwidth(), w.getframerate()),
+                                     (1, 2, rate))
+                s = [v / 32767.0 for v in self._read(path)]
+                self.assertLessEqual(max(abs(v) for v in s), g.LEVEL + 1e-4)
+                self.assertEqual(max(abs(v) for v in s[-int(0.95 * rate):]), 0)   # loop pause
+                head = s[int(0.05 * rate):int(0.45 * rate)]
+                if whoop:
+                    # Three whoops, 0.5 s pause each, then the words.
+                    for k in range(3):
+                        self.assertEqual(max(abs(v) for v in s[int((4 * k + 3.55) * rate):
+                                                               int((4 * k + 3.95) * rate)]), 0)
+                    self.assertGreater(max(abs(v) for v in s[int(12.7 * rate):int(13.5 * rate)]), 0.3)
+                    self.assertLess(self._tone(head, 783.99), 0.01)
+                else:
+                    # No whoop: a test message must not sound like the alarm.
+                    self.assertGreater(self._tone(head, 783.99), 0.05)
+                    self.assertLess(len(s), 20 * rate)
+        whoop_only = (ROOT / "sounds" / "slow-whoop-nen2575.wav").stat().st_size
+        self.assertLessEqual(total + whoop_only, adm.MAX_SOUNDS_TOTAL_BYTES)
+
+    def test_spoken_message_script(self):
+        """make_spoken_message.py with a stand-in for Piper: sentence by
+        sentence, the voice's own silence cut, one fixed pause between."""
+        import struct
+        import types
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location(
+            "make_spoken_message", ROOT / "scripts" / "make_spoken_message.py")
+        sm = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sm)
+        self.assertEqual(sm.sentences("Attentie, attentie. Gebruik geen lift!  Volg de BHV? "),
+                         ["Attentie, attentie.", "Gebruik geen lift!", "Volg de BHV?"])
+        for kind in ("alarm", "drill", "test"):
+            self.assertTrue(sm.MESSAGES_NL[kind].isascii())
+        self.assertIn("oefening", sm.MESSAGES_NL["drill"])
+        self.assertIn("geen noodsituatie", sm.MESSAGES_NL["test"])
+        self.assertNotIn("geen noodsituatie", sm.MESSAGES_NL["alarm"])
+        self.assertEqual(sm._trim([0, 0, 0]), [])
+        said = []
+
+        class _Voice:
+            config = types.SimpleNamespace(sample_rate=sm.RATE)
+
+            @staticmethod
+            def load(path):
+                return _Voice()
+
+            def synthesize(self, sentence, syn_config=None):
+                said.append((sentence, syn_config.length_scale))
+                # 0.4 s of the voice's own silence around 0.2 s of sound.
+                samples = [0] * 8820 + [8000] * 4410 + [0] * 8820
+                yield types.SimpleNamespace(audio_int16_bytes=struct.pack("<%dh" % len(samples), *samples))
+        fake = types.ModuleType("piper")
+        fake.PiperVoice = _Voice
+        fake.SynthesisConfig = lambda **k: types.SimpleNamespace(**k)
+        with mock.patch.dict(sys.modules, {"piper": fake}):
+            out = sm.speak("voice.onnx", sm.MESSAGES_NL["test"])
+            _Voice.config = types.SimpleNamespace(sample_rate=16000)
+            with self.assertRaises(ValueError):
+                sm.speak("voice.onnx", "Test.")
+        self.assertEqual([x[0] for x in said], sm.sentences(sm.MESSAGES_NL["test"]))
+        self.assertEqual({x[1] for x in said}, {sm.LENGTH_SCALE})
+        keep, pause = int(0.03 * sm.RATE), int(sm.PAUSE_S * sm.RATE)
+        self.assertEqual(len(out), 4 * (4409 + 2 * keep) + 3 * pause)
+
+    def test_whoops_then_words_then_a_pause(self):
+        g = self.gen
+        words = self._syllables()
+        out, size = g.write_with_speech(self.tmp / "a.wav", words, whoops=2)
+        s = self._read(out)
+        rate = g.RATE
+        lead = int(round((2 * 4 + g.SPEECH_GAP_S) * rate))
+        self.assertEqual(max(abs(v) for v in s[int(3.55 * rate):int(3.95 * rate)]), 0)   # whoop pause
+        self.assertGreater(max(abs(v) for v in s[int(4.1 * rate):int(7.4 * rate)]), 1000)  # 2nd whoop
+        self.assertEqual(max(abs(v) for v in s[int(8.0 * rate):lead]), 0)                 # gap
+        self.assertGreater(max(abs(v) for v in s[lead:lead + int(0.3 * rate)]), 0)        # words, trimmed
+        self.assertEqual(max(abs(v) for v in s[-int(0.95 * rate):]), 0)                  # loop pause
+        top = max(abs(v) for v in s[lead:])
+        self.assertLessEqual(top, int(round(32767 * g.LEVEL)) + 1)
+        self.assertGreater(top, 0.95 * 32767 * g.LEVEL)
+        # The words are evened out: the quiet burst comes closer to the loud one.
+        burst = int(0.25 * rate) + int(0.1 * rate)
+        peaks = [max(abs(v) for v in s[lead + k * burst:lead + k * burst + int(0.25 * rate)])
+                 for k in range(4)]
+        self.assertGreater(peaks[0] / peaks[3], 0.15)       # 0.05 / 0.9 = 0.056 before
+
+    def test_loudness_meter_follows_bs1770(self):
+        g = self.gen
+        sine = [math.sin(2 * math.pi * 997 * i / g.RATE) for i in range(g.RATE * 2)]
+        self.assertAlmostEqual(g.loudness(sine), -3.01, delta=0.1)
+        half = [v * 0.5 for v in sine]
+        self.assertAlmostEqual(g.loudness(sine) - g.loudness(half), 6.02, delta=0.05)
+        # Pauses do not count (only the blocks across their edges do a
+        # little, as in BS.1770): the same tone with silence between.
+        gappy = sine + [0.0] * (g.RATE * 2) + sine
+        self.assertAlmostEqual(g.loudness(gappy), g.loudness(sine), delta=0.5)
+        self.assertEqual(g.loudness([0.0] * g.RATE), -200.0)
+
+    def test_limiter_keeps_the_peaks_down_smoothly(self):
+        g = self.gen
+        sig = [0.3 * math.sin(2 * math.pi * 300 * i / g.RATE) for i in range(g.RATE)]
+        for i in range(10000, 10050):
+            sig[i] *= 4                 # a peak 12 dB too loud
+        out = g._limit(sig, 0.8)
+        self.assertLessEqual(max(abs(v) for v in out), 0.8 + 1e-9)
+        # Away from the peak nothing changes.
+        self.assertEqual(out[:9000], sig[:9000])
+        self.assertAlmostEqual(max(abs(v) for v in out[15000:]), 0.3, delta=0.002)
+        # The gain glides: no step bigger than the signal itself could make.
+        gains = [o / v for o, v in zip(out[9800:10300], sig[9800:10300]) if abs(v) > 0.05]
+        self.assertLess(max(abs(a - b) for a, b in zip(gains, gains[1:])), 0.05)
+
+    def test_whoop_balanced_by_loudness(self):
+        g = self.gen
+
+        def balance(db):
+            out, _ = g.write_with_speech(self.tmp / "b.wav", self._syllables(), whoops=1, whoop_db=db)
+            s = [v / 32767.0 for v in self._read(out)]
+            lead = int(round((4 + g.SPEECH_GAP_S) * g.RATE))
+            whoop = s[:int(3.5 * g.RATE)]
+            return g.loudness(whoop) - g.loudness(s[lead:]), max(abs(v) for v in whoop)
+        diff, _peak = balance(g.WHOOP_DB)
+        self.assertAlmostEqual(diff, g.WHOOP_DB, delta=0.6)
+        diff, _peak = balance(-3)
+        self.assertAlmostEqual(diff, -3, delta=0.6)
+        # Never louder than the whoop-only file.
+        _diff, peak = balance(40)
+        self.assertLessEqual(peak, g.LEVEL + 1e-4)
+
+    def test_any_wav_recording_is_read(self):
+        import wave
+        import struct
+        g = self.gen
+        sig = self._syllables(rate=44100, amps=(0.4, 0.9))
+        cases = {
+            "s16_stereo_44k": (2, 2, 44100, lambda v: struct.pack("<hh", int(v * 30000), int(v * 30000))),
+            "u8_mono_44k": (1, 1, 44100, lambda v: bytes([int(128 + v * 120)])),
+            "s24_mono_44k": (1, 3, 44100, lambda v: int(v * 8000000).to_bytes(3, "little", signed=True)),
+        }
+        for name, (ch, width, rate, enc) in cases.items():
+            with self.subTest(name):
+                p = self.tmp / (name + ".wav")
+                with wave.open(str(p), "wb") as w:
+                    w.setnchannels(ch)
+                    w.setsampwidth(width)
+                    w.setframerate(rate)
+                    w.writeframes(b"".join(enc(v) for v in sig))
+                vals = g.read_speech(p)
+                self.assertAlmostEqual(len(vals), len(sig) // 2, delta=2)
+                # The 1 kHz tone is still 1 kHz after resampling.
+                seg = vals[int(0.55 * 22050):int(0.70 * 22050)]
+                zc = sum(1 for i in range(1, len(seg)) if seg[i - 1] < 0 <= seg[i]) / 0.15
+                self.assertAlmostEqual(zc, 1000, delta=20)
+        out, _ = g.write_with_speech(self.tmp / "o.wav", self.tmp / "s16_stereo_44k.wav", whoops=1)
+        self.assertGreater(len(self._read(out)), 4 * 22050)
+
+    def test_refuses_what_does_not_fit(self):
+        g = self.gen
+        with self.assertRaises(ValueError) as cm:
+            g.write_with_speech(self.tmp / "c.wav", [0.3 * math.sin(i / 3.0) for i in range(22050 * 45)])
+        self.assertIn("too long", str(cm.exception))
+        for bad in ([], [0.0] * 500):
+            with self.assertRaises(ValueError):
+                g.write_with_speech(self.tmp / "d.wav", bad)
+        p = self.tmp / "e.wav"
+        p.write_bytes(b"not audio at all")
+        with self.assertRaises(ValueError):     # ffmpeg cannot read it either
+            g.read_speech(p)
+        from unittest import mock
+        with mock.patch.object(g.shutil, "which", lambda name: None):
+            with self.assertRaises(ValueError) as cm:   # no ffmpeg: say what to do
+                g.read_speech(p)
+            self.assertIn("WAV", str(cm.exception))
 
 
 if __name__ == "__main__":

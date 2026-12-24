@@ -140,10 +140,17 @@ _player_defaults = {
     # What a Player block plays while its Alarm input is 1: the id of
     # a sound in the Sounds library ("" = none: the speakers are only
     # stopped and muted) and the volume it plays at. A player card can
-    # set its own alarm volume (see get_alarm_settings).
+    # set its own alarm volume (see get_alarm_settings). AlarmDrill
+    # plays the drill sound ("" = the alarm sound), AlarmTest the test
+    # sound ("" = none), at the same volume.
     "alarmSoundId":      "",
     "alarmVolume":       60,
+    "drillSoundId":      "",
+    "testSoundId":       "",
 }
+# The sound settings, by the kind of alarm a Player block asks for.
+ALARM_SOUND_KEYS = (("alarm", "alarmSoundId"), ("drill", "drillSoundId"),
+                    ("test", "testSoundId"))
 ALARM_VOLUME_DEFAULT = 60
 # One token per execution of this file. Servers live in a process-wide
 # namespace (below) so a newer copy of the module - an LBS update loaded
@@ -516,19 +523,24 @@ def _alarm_volume(value, default=ALARM_VOLUME_DEFAULT):
     return max(1, min(100, v)) if v > 0 else default
 
 
-def get_alarm_settings(spec=None):
+def get_alarm_settings(spec=None, kind="alarm"):
     """What the Sonos Player block for ``spec`` does while its Alarm
-    input is 1: ``{"volume", "soundId", "soundIndex", "soundName"}``.
-    ``soundIndex`` is 0 when no alarm sound is chosen (``soundId`` "")
-    or the chosen one no longer exists (``soundId`` set). An alarm
-    volume on the player record wins over the project-wide one.
-    Never raises."""
+    (kind "alarm"), AlarmDrill ("drill") or AlarmTest ("test") input is
+    1: ``{"volume", "soundId", "soundIndex", "soundName"}``.
+    ``soundIndex`` is 0 when no sound is chosen (``soundId`` "") or the
+    chosen one no longer exists (``soundId`` set). A drill without a
+    sound of its own plays the alarm sound; a test without one has
+    none. An alarm volume on the player record wins over the
+    project-wide one, for all three. Never raises."""
     try:
         with _registry_lock:
             vol = _alarm_volume(_player_defaults.get("alarmVolume"))
             rec = (get_player_record(spec) if spec else None) or {}
             vol = _alarm_volume(rec.get("alarmVolume"), vol)
-            sid = _player_defaults.get("alarmSoundId") or ""
+            key = dict(ALARM_SOUND_KEYS).get(kind, "alarmSoundId")
+            sid = _player_defaults.get(key) or ""
+            if not sid and kind == "drill":
+                sid = _player_defaults.get("alarmSoundId") or ""
             snd = _sounds.get(sid) if sid else None
             return {
                 "volume":     vol,
@@ -2682,9 +2694,12 @@ input.num { width: 64px; font-weight: bold; }
   <section id="alarm-section">
     <h2>Alarm</h2>
     <p class="muted">Wire the evacuation alarm to the <code>Alarm</code> input of every Sonos Player block (1 = on, 0 = off). While it is 1 the speaker leaves its group, is unmuted and plays the alarm sound over and over at the alarm volume; music stops and every other command to the block is ignored. When it goes back to 0 the sound stops, volume and mute return to what they were, and the speaker stays silent. With no alarm sound chosen the speakers are only stopped and muted. Set a different volume for one room under <em>Advanced overrides</em> on its player card.</p>
+    <p class="muted"><code>AlarmDrill</code> (evacuation drill) and <code>AlarmTest</code> (test message, for example while the installation is being tested) work the same way with their own sound. The alarm always wins over a drill, a drill over a test: a real alarm during a test plays the alarm sound at once.</p>
     <p class="muted"><strong>Not a certified evacuation system</strong> (NEN 2575 / EN 54): Sonos has no backup power, depends on the network and a speaker can be switched off. Use it only in addition to the real installation.</p>
     <div class="grid">
       <label for="al-sound">Alarm sound</label><select id="al-sound"><option value="">None - only stop and mute the speakers</option></select>
+      <label for="al-drill">Drill sound</label><select id="al-drill"><option value="">Same as the alarm sound</option></select>
+      <label for="al-test">Test sound</label><select id="al-test"><option value="">None - only stop and mute the speakers</option></select>
       <label for="al-vol">Alarm volume (1-100)</label><input id="al-vol" type="number" min="1" max="100" step="1" placeholder="60">
     </div>
     <div class="row">
@@ -3139,18 +3154,22 @@ async function refreshPlayerDefaults() {
 // The Alarm section needs both the sounds list and the defaults; each
 // refresh keeps its half and redraws.
 let _alarmSounds = null, _alarmDefaults = null;
+const ALARM_SELECTS = [['al-sound', 'alarmSoundId', 'None - only stop and mute the speakers'],
+                       ['al-drill', 'drillSoundId', 'Same as the alarm sound'],
+                       ['al-test', 'testSoundId', 'None - only stop and mute the speakers']];
 function renderAlarm() {
   if (!_alarmSounds || !_alarmDefaults) return;
-  const sel = document.getElementById('al-sound');
-  const want = _alarmDefaults.alarmSoundId || '';
-  if (!_dirty.has('al-sound')) {
-    sel.innerHTML = '<option value="">None - only stop and mute the speakers</option>' +
-      _alarmSounds.map(s => '<option value="' + esc(s.id) + '">#' + esc(s.index) + ' ' +
-                            esc(s.name) + '</option>').join('');
-    sel.value = want;
+  const opts = _alarmSounds.map(s => '<option value="' + esc(s.id) + '">#' + esc(s.index) + ' ' +
+                                     esc(s.name) + '</option>').join('');
+  for (const [id, key, none] of ALARM_SELECTS) {
+    if (_dirty.has(id)) continue;
+    const sel = document.getElementById(id);
+    sel.innerHTML = '<option value="">' + esc(none) + '</option>' + opts;
+    sel.value = _alarmDefaults[key] || '';
   }
+  const want = _alarmDefaults.alarmSoundId || '';
   setField('al-vol', _alarmDefaults.alarmVolume || 60);
-  if (!_dirty.has('al-sound') && !_dirty.has('al-vol')) {
+  if (!ALARM_SELECTS.some(a => _dirty.has(a[0])) && !_dirty.has('al-vol')) {
     document.getElementById('al-state').textContent = want ? '' :
       (_alarmSounds.length ? 'No alarm sound chosen.' : 'Upload a sound under Sounds first.');
   }
@@ -3622,9 +3641,12 @@ document.addEventListener('click', (ev) => withButton(ev.target, async () => {
       refreshAll();
     }
     if (t.dataset.delSound) {
-      const isAlarm = _alarmDefaults && _alarmDefaults.alarmSoundId === t.dataset.delSound;
-      if (!confirm(isAlarm ? 'This is the alarm sound. Remove it? The alarm then only stops and mutes the speakers.'
-                           : 'Remove sound?')) return;
+      const d = _alarmDefaults || {}, id = t.dataset.delSound;
+      const warn = d.alarmSoundId === id ? 'This is the alarm sound. Remove it? The alarm then only stops and mutes the speakers.'
+                 : d.drillSoundId === id ? 'This is the drill sound. Remove it? A drill then plays the alarm sound.'
+                 : d.testSoundId === id ? 'This is the test sound. Remove it? A test then only stops and mutes the speakers.'
+                 : 'Remove sound?';
+      if (!confirm(warn)) return;
       await api('DELETE', '/api/sounds/' + encodeURIComponent(t.dataset.delSound));
       refreshAll();
     }
@@ -3876,6 +3898,8 @@ document.getElementById('pd-save').addEventListener('click', guarded(async () =>
 document.getElementById('al-save').addEventListener('click', guarded(async () => {
   const body = {
     alarmSoundId: document.getElementById('al-sound').value,
+    drillSoundId: document.getElementById('al-drill').value,
+    testSoundId:  document.getElementById('al-test').value,
     alarmVolume:  parseInt(document.getElementById('al-vol').value, 10) || 0,
   };
   try {
@@ -5765,9 +5789,10 @@ class LogicModule:
                 cb = defaults_data.get("callbackBase")
                 if isinstance(cb, str):
                     _player_defaults["callbackBase"] = cb
-                snd = defaults_data.get("alarmSoundId")
-                if isinstance(snd, str):
-                    _player_defaults["alarmSoundId"] = snd[:64]
+                for _kind, key in ALARM_SOUND_KEYS:
+                    snd = defaults_data.get(key)
+                    if isinstance(snd, str):
+                        _player_defaults[key] = snd[:64]
                 if "alarmVolume" in defaults_data:
                     _player_defaults["alarmVolume"] = _alarm_volume(
                         defaults_data.get("alarmVolume"))
@@ -6598,10 +6623,11 @@ class LogicModule:
         with _registry_lock:
             # Checked before anything changes: a sound removed in another
             # tab must not leave the other fields of this save half-applied.
-            if "alarmSoundId" in body:
-                sid = body["alarmSoundId"] or ""
-                if not isinstance(sid, str) or (sid and sid not in _sounds):
-                    raise ValueError("unknown alarm sound (removed?) - reload the page")
+            for kind, key in ALARM_SOUND_KEYS:
+                if key in body:
+                    sid = body[key] or ""
+                    if not isinstance(sid, str) or (sid and sid not in _sounds):
+                        raise ValueError("unknown {} sound (removed?) - reload the page".format(kind))
             if "pollInterval" in body:
                 try:
                     _player_defaults["pollInterval"] = max(10, int(body["pollInterval"] or 0) or 60)
@@ -6634,8 +6660,9 @@ class LogicModule:
                 except (TypeError, ValueError):
                     raise ValueError("alarmVolume must be a number")
                 _player_defaults["alarmVolume"] = _alarm_volume(v)
-            if "alarmSoundId" in body:
-                _player_defaults["alarmSoundId"] = body["alarmSoundId"] or ""
+            for _kind, key in ALARM_SOUND_KEYS:
+                if key in body:
+                    _player_defaults[key] = body[key] or ""
         self._sync_async()
         return {"ok": True, "defaults": dict(_player_defaults)}
 
@@ -6728,10 +6755,12 @@ class LogicModule:
     def api_remove_sound(self, sid):
         with _registry_lock:
             removed = _sounds.pop(sid, None)
-            if removed is not None and _player_defaults.get("alarmSoundId") == sid:
-                # No dangling reference: the Alarm section then shows
-                # "None" and a warning, the Player blocks ALARM_NO_SOUND.
-                _player_defaults["alarmSoundId"] = ""
+            for _kind, key in ALARM_SOUND_KEYS:
+                if removed is not None and _player_defaults.get(key) == sid:
+                    # No dangling reference: the Alarm section then shows
+                    # "None" (a warning for the alarm sound), the Player
+                    # blocks ALARM_NO_SOUND (a drill: the alarm sound).
+                    _player_defaults[key] = ""
         if removed is None:
             raise ValueError("unknown sound id")
         self._sync_async()

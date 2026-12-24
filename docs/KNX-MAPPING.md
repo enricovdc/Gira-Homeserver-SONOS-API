@@ -87,6 +87,19 @@ KNX group address whose flipping drives the action.
 | GA | DPT | Input | Description |
 | --- | --- | --- | --- |
 | 0/7/1 | 1.005 | `Alarm` | 1 = alarm on, 0 = off. **One GA to the `Alarm` input of every Player block.** While 1, the speaker leaves its group, is unmuted, gets the alarm volume and plays the alarm sound over and over (sound and volume in the Admin's Alarm section); every other input is ignored. Every few seconds the block puts right what changed (clip ended, paused or turned down in the app, grouped). At 0 the sound stops and source, volume and mute go back to what they were, without playing. Set the GA to read at start (or retentive) so an alarm still on at a HomeServer start sounds at once. |
+| 0/7/3 | 1.005 | `AlarmDrill` | 1 = evacuation drill. Like `Alarm`, with the drill sound (none chosen: the alarm sound). |
+| 0/7/4 | 1.005 | `AlarmTest` | 1 = test message, e.g. while the installation is being tested. Like `Alarm`, with the test sound (none chosen: stopped and muted). |
+
+`Alarm` wins over `AlarmDrill`, `AlarmDrill` over `AlarmTest`: a real
+alarm during a test plays the alarm sound at once, and when it ends a
+test still on carries on. Never route "installation in test" to switch
+what `Alarm` plays: a status stuck at 1 would then announce a real
+fire as a test. Keep the real alarm on `Alarm`, and send the test or
+drill to its own input (in HomeServer logic, e.g. `AlarmTest` = panel
+alarm AND panel in test, `Alarm` = panel alarm AND NOT in test, if the
+panel sounds its outputs during a test). A test message plays while
+its input is 1; for once, pulse it for the length of the file
+(staircase timer) or use `PlaySound`.
 
 Not a certified evacuation system (NEN 2575 / EN 54): no backup power,
 no line monitoring, speakers can be switched off or lose Wi-Fi. Use it
@@ -104,7 +117,7 @@ sends to the wired KNX group address with the configured DPT.
 | 5/0/100 | 16.001 | `ZoneName`  | The Sonos Zone Name from the Sonos app ("Living Room"). Taken from the Admin registry, so an app-side rename shows up after the Admin's next discovery scan (default 300 s) plus one poll; without the Admin, within one poll interval. |
 | 5/0/101 | 1.002  | `Online`    | 1 = player responded recently |
 | 5/0/102 | 1.002  | `Subscribed`| 1 = both AVTransport + RenderingControl UPnP subscriptions alive |
-| 0/7/2 | 1.002 | `AlarmActive` | 1 = a check found this speaker playing the alarm (without an alarm sound: stopped and muted); 0 = alarm off, or the speaker does not answer during an alarm. Combine all rooms in a logic AND / OR for one "every room sounds" / "a room is silent" signal. |
+| 0/7/2 | 1.002 | `AlarmActive` | 1 = a check found this speaker playing the alarm, drill or test sound (without one: stopped and muted); 0 = alarm off, or the speaker does not answer during an alarm. Combine all rooms in a logic AND / OR for one "every room sounds" / "a room is silent" signal. |
 | 5/0/103 | 16.001 | `LastError` | Last error code (`NO_HOST_CONFIGURED`, `UNREACHABLE`, `HTTP_<status>`, numeric UPnP fault code, `HOST_IDENTITY_MISMATCH`, `PRESET_NOT_FOUND: <n>`, `NO_PRESETS`, `GROUP_NOT_FOUND: <n>`, `GROUP_MASTER_UNKNOWN: <id>`, `GROUP_MASTER_NO_UUID`, `GROUP_MASTER_UNREACHABLE: <room>`, `GROUP_PARTIAL: <room (reason)>, …`, `JOIN_FAILED`, `RADIO_START_FAILED`, `PLAYLIST_NO_UUID`, `SUBSCRIBE_FAILED`, `SOUND_NOT_FOUND: <n>`, `ALARM_NO_SOUND`, `ALARM_SOUND_NOT_FOUND`, `ALARM_SOUND_NOT_PLAYING`, `ALARM_PLAY_FAILED: <fault>`, `ALARM_RESTORE_FAILED`, `EXCEPTION: …`). 14-byte DPT 16.001 cuts the detail off; the debug page shows the full text. Cleared by the first successful poll once the error has been visible for at least 30 s. |
 
 ### Playback state

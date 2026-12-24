@@ -666,3 +666,40 @@ Wi-Fi and can be switched off. The help and the Admin page say so.
   drops out with a click as the sweep rises. `--wave sine` / `--wave
   saw` write the pure tone or a siren-horn variant; a test checks the
   committed file is what the script writes.
+- **Drill and test message.** `AlarmDrill` and `AlarmTest` work like
+  `Alarm`, each with its own sound (`drillSoundId`, `testSoundId` in
+  the Admin; a drill without one plays the alarm sound, a test without
+  one stops and mutes), at the alarm volume. Three inputs, not one
+  "installation in test" flag that changes what `Alarm` plays: such a
+  flag stuck at 1 would announce a real fire as a test. The order is
+  fixed, alarm over drill over test (`ALARM_INPUTS`); switching from
+  one to another is a new generation with the new sound, and keeps the
+  state from before the first, so a test that becomes an alarm and ends
+  still puts the music back. `AlarmActive` does not say which one
+  sounds: the inputs do.
+- **Spoken messages.** `make_slow_whoop.py --speech` puts a spoken
+  message after three whoops, in one file the Player repeats (whoops,
+  0.6 s, the words, 1 s). The words are levelled like a public address
+  system: silence trimmed, a compressor (RMS, 10 ms attack, 150 ms
+  release) evens out loud and quiet words, then a look-ahead limiter
+  takes at most 6 dB off the peaks. Whoop and words are balanced by
+  loudness as heard (ITU-R BS.1770, K-weighted and gated), the whoop
+  3 LU above the words. Speech is far less dense than a square wave,
+  so the whoop in these files is about 10 dB quieter than in the
+  whoop-only file: the alarm volume has to be set higher for them. A
+  test message gets a two-tone gong (G5, E5) instead of the whoop
+  (`--whoops 0 --chime`): it must not sound like an alarm.
+  `scripts/make_spoken_message.py` speaks the texts with Piper (offline
+  text to speech), sentence by sentence, a little slower than normal,
+  0.45 s between sentences. The committed files use the Dutch voice
+  `nl_NL-pim-medium` (its data set is CC0), chosen because a speech
+  recogniser (Whisper small) made the fewest mistakes on it among the
+  CC0 voices alex, pim and ronnie. NEN 2575 sets requirements on
+  intelligibility and asks that a test message says it is a test; it
+  prescribes no wording. The texts are a common Dutch form ("Attentie,
+  attentie. Er is een noodsituatie in het gebouw. Verlaat het gebouw
+  onmiddellijk via de dichtstbijzijnde nooduitgang. Gebruik geen lift.
+  Volg de aanwijzingen van de BHV op."; the drill says "Dit is een
+  oefening"; the test "Dit is een test van het ontruimingsalarm. Er is
+  geen noodsituatie. U hoeft niets te doen."). Check them against the
+  evacuation plan.
