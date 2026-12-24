@@ -9,6 +9,7 @@ nothing reaches a real Sonos player.
 
 import importlib.util
 import json
+import math
 import os
 import re
 import socket
@@ -9657,6 +9658,37 @@ class TestAlarm(unittest.TestCase):
             self.assertAlmostEqual(freq(start + 3.35, start + 3.45), 1180, delta=15)
             self.assertEqual(max(abs(x) for x in s[int((start + 3.55) * rate):int((start + 3.95) * rate)]), 0)
         self.assertLess(max(abs(x) for x in s), 32767)
+
+        # Square wave like an electronic sounder: odd harmonics at 1/k
+        # (3rd -9.5 dB, 5th -14 dB), hardly any even ones. A pure sine
+        # sounds flat next to a real sounder.
+        import cmath
+
+        def level(k, t0=1.0, win=0.04):
+            f0 = 500 + 200 * (t0 + win / 2)     # the sweep's frequency mid-window
+            seg = s[int(t0 * rate):int(t0 * rate) + int(win * rate)]
+            return abs(sum(v * cmath.exp(-2j * math.pi * k * f0 * i / rate)
+                           for i, v in enumerate(seg)))
+        fund = level(1)
+        db = {k: 20 * math.log10(level(k) / fund) for k in (2, 3, 5)}
+        self.assertAlmostEqual(db[3], -9.5, delta=2)
+        self.assertAlmostEqual(db[5], -14, delta=2)
+        self.assertLess(db[2], -30)
+
+    def test_slow_whoop_file_is_what_the_script_writes(self):
+        """The WAV in the repo comes from scripts/make_slow_whoop.py with
+        its defaults, byte for byte (the script is deterministic)."""
+        import tempfile
+        spec = importlib.util.spec_from_file_location(
+            "make_slow_whoop", ROOT / "scripts" / "make_slow_whoop.py")
+        gen = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gen)
+        with tempfile.TemporaryDirectory() as tmp:
+            out, _size = gen.write(Path(tmp) / "w.wav")
+            self.assertEqual(out.read_bytes(),
+                             (ROOT / "sounds" / "slow-whoop-nen2575.wav").read_bytes())
+        with self.assertRaises(ValueError):
+            gen.one_cycle("triangle")
 
 
 if __name__ == "__main__":

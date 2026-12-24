@@ -653,8 +653,16 @@ Wi-Fi and can be switched off. The help and the Admin page say so.
   `ALARM_SOUND_NOT_PLAYING` (three starts, never heard playing: the
   speaker cannot fetch the file), `ALARM_PLAY_FAILED`.
 - **The sound.** `scripts/make_slow_whoop.py` writes the slow whoop as
-  a 16-bit mono WAV at 22.05 kHz: a sine rising linearly from 500 to
+  a 16-bit mono WAV at 22.05 kHz: a tone rising linearly from 500 to
   1200 Hz in 3.5 s, then 0.5 s of silence, 8 cycles (32 s, 1.4 MB,
   under the 2 MB per sound). Sounder tables (Eaton, Siemens, Auer)
   give these values; some give a 3 s rise. Check the current NEN text
-  when the exact timing matters.
+  when the exact timing matters. The tone is a square wave, as
+  electronic sounders drive their transducer with one: its odd
+  harmonics (3rd at 1/3, 5th at 1/5, ...) make the piercing sound
+  people know; a pure sine sounded flat next to a real sounder. The
+  harmonics are added one by one, faded out between 8 and 10 kHz, so
+  nothing folds back above the 11 kHz Nyquist limit and no harmonic
+  drops out with a click as the sweep rises. `--wave sine` / `--wave
+  saw` write the pure tone or a siren-horn variant; a test checks the
+  committed file is what the script writes.
