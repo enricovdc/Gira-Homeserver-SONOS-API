@@ -703,3 +703,21 @@ Wi-Fi and can be switched off. The help and the Admin page say so.
   oefening"; the test "Dit is een test van het ontruimingsalarm. Er is
   geen noodsituatie. U hoeft niets te doen."). Check them against the
   evacuation plan.
+- **Dutch, then English.** For buildings with people who do not speak
+  Dutch, `--speech` takes a second recording: the same message in
+  English 1.2 s after the Dutch, each language levelled on its own
+  (`...-nl-en.wav`). The alarm in both languages is 42 s, still under
+  the 2 MB per sound; the whoop-only file and one set (Dutch, or Dutch
+  then English) fit the 8 MB library together. English voice:
+  `en_GB-cori-high` (LibriVox recordings, public domain); the English
+  text uses "lifts" and "emergency response team" for BHV. Voices with
+  a non-commercial data set (Piper's alan, ryan, hfc, semaine) are not
+  used.
+- **A more natural voice.** `make_spoken_message.py --engine
+  chatterbox` uses Chatterbox Multilingual (Resemble AI, MIT licence):
+  a speech language model that sounds less mechanical than Piper and
+  speaks Dutch and English with the same voice, optionally imitating a
+  short recording (`--voice`). It can swallow or double a syllable, so
+  each sentence has its own seed (`--seed 1,3,1`): a sentence that came
+  out wrong is redone without changing the rest, and the same seeds
+  give the same file again. "BHV" is spelled "B.H.V." for it.

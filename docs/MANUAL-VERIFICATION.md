@@ -572,6 +572,9 @@ interface) and tell the people in the building first.
       alarm sound within a second or two. `Alarm` = 0: back to the test
       message. `AlarmTest` = 0: everything as before the test.
 - [ ] `AlarmDrill` = 1 with no drill sound chosen: the alarm sound.
+- [ ] Dutch then English (`...-nl-en.wav`): both languages understood
+      in the same places; the English starts about a second after the
+      Dutch ends, and the whoop comes back after the English.
 
 ## Sonos Cloud (optional)
 

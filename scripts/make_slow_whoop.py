@@ -34,10 +34,13 @@ until the words are clearly understood everywhere.
 
 With --whoops 0 --chime the message gets a two-tone gong instead of
 the whoop: for a test message, which must not sound like an alarm.
+Give --speech twice for the message in a second language after the
+first (Dutch, then English), 1.2 s apart.
 
 Usage:  python3 scripts/make_slow_whoop.py [output.wav] [--wave square|saw|sine] [--cycles N]
         python3 scripts/make_slow_whoop.py output.wav --speech message.wav [--whoops 3] [--whoop-db 3]
         python3 scripts/make_slow_whoop.py test.wav --speech test-message.wav --whoops 0 --chime
+        python3 scripts/make_slow_whoop.py out.wav --speech message-nl.wav --speech message-en.wav
 """
 
 import argparse
@@ -60,6 +63,7 @@ SPEECH_GAP_S = 0.6    # silence between the last whoop and the words
 LIMIT_DB = 6.0        # the limiter takes at most this much off the highest speech peaks
 WHOOP_DB = 3.0        # whoop this much louder than the words, in LU (it has to draw attention)
 LOOP_GAP_S = 1.0      # silence after the words, before the file starts again
+LANG_GAP_S = 1.2      # silence between the message in one language and the next
 TOP_HZ = 10000.0      # no harmonic above this (Nyquist is 11025 Hz)
 TAPER_HZ = 8000.0     # harmonics above this fade out towards TOP_HZ
 WAVES = ("square", "saw", "sine")
@@ -345,10 +349,20 @@ def chime():
 def write_with_speech(path, speech, whoops=3, wave_name="square", whoop_db=WHOOP_DB,
                       with_chime=False):
     """Whoop cycles (or none), a gong (with_chime), the spoken message,
-    a pause: one WAV file. speech is a file path or RATE mono floats.
-    The whoop gets the loudness of the words (BS.1770) plus whoop_db, at
-    most the whoop-only level; the gong the loudness of the words."""
-    words = level_speech(read_speech(speech) if isinstance(speech, (str, Path)) else speech)
+    a pause: one WAV file. speech is a file path or RATE mono floats, or
+    a list of those: the same message in several languages, one after
+    the other, LANG_GAP_S apart. The whoop gets the loudness of the
+    words (BS.1770) plus whoop_db, at most the whoop-only level; the
+    gong the loudness of the words."""
+    if isinstance(speech, (str, Path)) or (speech and not isinstance(speech[0], (str, Path, list))):
+        speech = [speech]
+    if not speech:
+        raise ValueError("no recording given")
+    words = []
+    for one in speech:
+        if words:
+            words += [0.0] * int(round(LANG_GAP_S * RATE))
+        words += level_speech(read_speech(one) if isinstance(one, (str, Path)) else one)
     target = loudness(words)
     parts = []
     if whoops > 0:
@@ -376,8 +390,9 @@ def main():
                     help="square (electronic sounder, default), saw (siren horn) or sine (pure tone)")
     ap.add_argument("--cycles", type=int, default=8,
                     help="number of 4-second cycles in the file (default 8)")
-    ap.add_argument("--speech", metavar="FILE",
-                    help="recording of a spoken message to put after the whoops")
+    ap.add_argument("--speech", metavar="FILE", action="append",
+                    help="recording of a spoken message to put after the whoops; "
+                         "give it twice for a second language after the first")
     ap.add_argument("--whoops", type=int, default=3,
                     help="with --speech: whoop cycles before the message (default 3, 0 = none)")
     ap.add_argument("--chime", action="store_true",

@@ -125,7 +125,8 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
   seconds. At 0 volume, mute and source go back as they were, without
   playing. `AlarmActive` confirms it per room. `AlarmDrill` and
   `AlarmTest` do the same with a drill or test sound; the alarm always
-  wins. Ready-made Dutch spoken versions are in `sounds/`. An extra on
+  wins. Ready-made spoken versions, Dutch or Dutch then English, are in
+  `sounds/`. An extra on
   top of a certified evacuation system (NEN 2575 / EN 54), not a
   replacement.
 - **Admin via the HomeServer's own HTTPS address.** The Admin block
@@ -179,14 +180,15 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
 ├── scripts/
 │   ├── build_hslz.py            packager → dist/*.hslz
 │   ├── make_slow_whoop.py       writes the whoop files in sounds/ (--speech adds a message)
-│   └── make_spoken_message.py   Dutch alarm / drill / test text to speech (Piper)
+│   └── make_spoken_message.py   alarm / drill / test text to speech, Dutch or English (Piper, Chatterbox)
 ├── sounds/                      to upload under Sounds
 │   ├── slow-whoop-nen2575.wav           evacuation tone
 │   ├── slow-whoop-nen2575-spoken-nl.wav whoop + spoken evacuation message
 │   ├── slow-whoop-nen2575-drill-nl.wav  whoop + "dit is een oefening"
-│   └── test-message-nl.wav              gong + "dit is een test" 
+│   ├── test-message-nl.wav              gong + "dit is een test"
+│   └── *-nl-en.wav                      the same three, Dutch then English
 ├── tests/
-│   └── test_logic_modules.py    441 unit tests with a stubbed framework
+│   └── test_logic_modules.py    442 unit tests with a stubbed framework
 └── dist/
     ├── 22000_sonos_player.hslz  deployable archive (committed)
     ├── 22001_sonos_admin.hslz
@@ -238,7 +240,7 @@ on a machine that has the SDK.
 python3 tests/test_logic_modules.py
 ```
 
-441 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
+442 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
 URI normalisation, play-mode composition, transport-actions parsing,
 iso-8859-15 encoding), the
 `LogicModule` IO contract (string outputs are bytes, numeric outputs

@@ -9922,15 +9922,19 @@ class TestSlowWhoopSpeech(unittest.TestCase):
         g = self.gen
         rate = g.RATE
         adm = load_module(ADMIN_PY, "sonos_admin_22001_sounds_fit")
-        total = 0
+        totals = {"nl": 0, "nl-en": 0}
         for name, whoop in (("slow-whoop-nen2575-spoken-nl.wav", True),
                             ("slow-whoop-nen2575-drill-nl.wav", True),
-                            ("test-message-nl.wav", False)):
+                            ("test-message-nl.wav", False),
+                            ("slow-whoop-nen2575-spoken-nl-en.wav", True),
+                            ("slow-whoop-nen2575-drill-nl-en.wav", True),
+                            ("test-message-nl-en.wav", False)):
             with self.subTest(name):
                 path = ROOT / "sounds" / name
                 size = path.stat().st_size
                 self.assertLessEqual(size, adm.MAX_SOUND_BYTES)
-                total += size
+                both = name.endswith("-nl-en.wav")
+                totals["nl-en" if both else "nl"] += size
                 with wave.open(str(path)) as w:
                     self.assertEqual((w.getnchannels(), w.getsampwidth(), w.getframerate()),
                                      (1, 2, rate))
@@ -9948,9 +9952,50 @@ class TestSlowWhoopSpeech(unittest.TestCase):
                 else:
                     # No whoop: a test message must not sound like the alarm.
                     self.assertGreater(self._tone(head, 783.99), 0.05)
-                    self.assertLess(len(s), 20 * rate)
+                    self.assertLess(len(s), (25 if both else 20) * rate)
+                # Dutch, then English: one pause of LANG_GAP_S between them.
+                start = int((12 + g.SPEECH_GAP_S if whoop else 1.9 + g.SPEECH_GAP_S) * rate)
+                gaps, run = [], 0
+                for v in s[start:-int(1.1 * rate)]:
+                    run = run + 1 if v == 0 else 0
+                    if run == int(1.1 * rate):
+                        gaps.append(1)
+                self.assertEqual(len(gaps), 1 if both else 0)
+        # The whoop-only file and one set fit the library together.
         whoop_only = (ROOT / "sounds" / "slow-whoop-nen2575.wav").stat().st_size
-        self.assertLessEqual(total + whoop_only, adm.MAX_SOUNDS_TOTAL_BYTES)
+        for total in totals.values():
+            self.assertLessEqual(total + whoop_only, adm.MAX_SOUNDS_TOTAL_BYTES)
+
+    def test_a_second_language_after_the_first(self):
+        g = self.gen
+        rate = g.RATE
+        quiet = [v * 0.1 for v in self._syllables()]
+        out, _ = g.write_with_speech(self.tmp / "b.wav", [self._syllables(), quiet], whoops=1)
+        s = [v / 32767.0 for v in self._read(out)]
+        one = len(g.level_speech(self._syllables()))
+        lead = int(round((4 + g.SPEECH_GAP_S) * rate))
+        self.assertEqual(len(s), lead + 2 * one + int(round(g.LANG_GAP_S * rate))
+                         + int(round(g.LOOP_GAP_S * rate)))
+        first, second = s[lead:lead + one], s[lead + one + int(round(g.LANG_GAP_S * rate)):-int(rate)]
+        self.assertEqual(max(abs(v) for v in s[lead + one:lead + one + int(round(g.LANG_GAP_S * rate))]), 0)
+        # Each language levelled on its own: the quiet one as loud as the other.
+        self.assertAlmostEqual(g.loudness(first), g.loudness(second), delta=0.5)
+        # From files too (the command line gives a list of paths).
+        import wave
+        import struct
+        paths = []
+        for k, sig in enumerate((self._syllables(), quiet)):
+            p = self.tmp / ("lang%d.wav" % k)
+            with wave.open(str(p), "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(rate)
+                w.writeframes(struct.pack("<%dh" % len(sig), *[int(v * 32000) for v in sig]))
+            paths.append(str(p))
+        out2, _ = g.write_with_speech(self.tmp / "c.wav", paths, whoops=1)
+        self.assertEqual(len(self._read(out2)), len(s))
+        with self.assertRaises(ValueError):
+            g.write_with_speech(self.tmp / "d.wav", [], whoops=1)
 
     def test_spoken_message_script(self):
         """make_spoken_message.py with a stand-in for Piper: sentence by
@@ -9967,6 +10012,17 @@ class TestSlowWhoopSpeech(unittest.TestCase):
         for kind in ("alarm", "drill", "test"):
             self.assertTrue(sm.MESSAGES_NL[kind].isascii())
         self.assertIn("oefening", sm.MESSAGES_NL["drill"])
+        self.assertEqual(set(sm.MESSAGES), {"nl", "en"})
+        for lang in sm.MESSAGES:
+            self.assertEqual(set(sm.MESSAGES[lang]), {"alarm", "drill", "test"})
+            for kind, text in sm.MESSAGES[lang].items():
+                self.assertTrue(text.isascii())
+                self.assertEqual(len(sm.sentences(text)), len(sm.sentences(sm.MESSAGES_NL[kind])))
+        self.assertIn("drill", sm.MESSAGES_EN["drill"])
+        self.assertIn("no emergency", sm.MESSAGES_EN["test"])
+        self.assertEqual(sm.seeds_for("1", 3), [1, 1, 1])
+        self.assertEqual(sm.seeds_for("1,4", 3), [1, 4, 4])
+        self.assertEqual(sm.seeds_for(2, 2), [2, 2])
         self.assertIn("geen noodsituatie", sm.MESSAGES_NL["test"])
         self.assertNotIn("geen noodsituatie", sm.MESSAGES_NL["alarm"])
         self.assertEqual(sm._trim([0, 0, 0]), [])
@@ -9996,6 +10052,49 @@ class TestSlowWhoopSpeech(unittest.TestCase):
         self.assertEqual({x[1] for x in said}, {sm.LENGTH_SCALE})
         keep, pause = int(0.03 * sm.RATE), int(sm.PAUSE_S * sm.RATE)
         self.assertEqual(len(out), 4 * (4409 + 2 * keep) + 3 * pause)
+
+        # Chatterbox: one seed per sentence, BHV spelled out, its own rate.
+        generated = []
+
+        class _Wav:
+            def __init__(self, vals):
+                self.vals = vals
+
+            def reshape(self, n):
+                return self
+
+            def tolist(self):
+                return self.vals
+
+        class _Model:
+            sr = 24000
+            prompt = None
+
+            @classmethod
+            def from_pretrained(cls, device):
+                return cls()
+
+            def prepare_conditionals(self, path):
+                _Model.prompt = path
+
+            def generate(self, text, language_id=None):
+                generated.append((text, language_id, seeds[-1]))
+                return _Wav([0.0] * 2400 + [0.5] * 4800 + [0.0] * 2400)
+        seeds = []
+        torch = types.ModuleType("torch")
+        torch.manual_seed = seeds.append
+        mtl = types.ModuleType("chatterbox.mtl_tts")
+        mtl.ChatterboxMultilingualTTS = _Model
+        with mock.patch.dict(sys.modules, {"torch": torch, "chatterbox": types.ModuleType("chatterbox"),
+                                           "chatterbox.mtl_tts": mtl}):
+            out, rate = sm.speak_chatterbox(sm.MESSAGES_NL["alarm"], "nl", "pim.wav", "3,1")
+        self.assertEqual(rate, 24000)
+        self.assertEqual(_Model.prompt, "pim.wav")
+        self.assertEqual(seeds, [3, 1, 1, 1, 1])
+        self.assertEqual(generated[-1][0], "Volg de aanwijzingen van de B.H.V. op.")
+        self.assertEqual({g_[1] for g_ in generated}, {"nl"})
+        keep = int(0.03 * 24000)
+        self.assertEqual(len(out), 5 * (4799 + 2 * keep) + 4 * int(sm.PAUSE_S * 24000))
 
     def test_whoops_then_words_then_a_pause(self):
         g = self.gen
