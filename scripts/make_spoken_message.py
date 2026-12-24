@@ -24,12 +24,13 @@ the slow whoop with make_slow_whoop.py --speech:
 
 Chatterbox Multilingual (Resemble AI, MIT licence; pip install
 chatterbox-tts, a few GB with PyTorch, runs on a CPU in a few minutes)
-sounds more natural than Piper, in Dutch and English with the same
-voice. --voice is then optional: a short recording of the voice to
-imitate; without one it uses its built-in voice. It can now and then
-swallow or double a syllable: listen to the result, and give the
-sentence that came out wrong another seed (--seed 1,3,1 is one seed per
-sentence; a run with the same seeds gives the same result):
+is an alternative: Dutch and English with the same voice, --voice then
+optional (a short recording of the voice to imitate). The files in
+sounds/ are Piper, which sounded better: Chatterbox can leave breath-like
+noise with a click after a short sentence, and now and then swallows or
+doubles a syllable. Listen to each sentence, and give one that came out
+wrong another seed (--seed 1,3,1 is one seed per sentence; a run with
+the same seeds gives the same result):
 
     python3 scripts/make_spoken_message.py --engine chatterbox --voice pim.wav message.wav
     python3 scripts/make_spoken_message.py --engine chatterbox --voice pim.wav --lang en message-en.wav

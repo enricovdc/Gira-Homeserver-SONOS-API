@@ -713,11 +713,16 @@ Wi-Fi and can be switched off. The help and the Admin page say so.
   text uses "lifts" and "emergency response team" for BHV. Voices with
   a non-commercial data set (Piper's alan, ryan, hfc, semaine) are not
   used.
-- **A more natural voice.** `make_spoken_message.py --engine
-  chatterbox` uses Chatterbox Multilingual (Resemble AI, MIT licence):
-  a speech language model that sounds less mechanical than Piper and
-  speaks Dutch and English with the same voice, optionally imitating a
-  short recording (`--voice`). It can swallow or double a syllable, so
-  each sentence has its own seed (`--seed 1,3,1`): a sentence that came
-  out wrong is redone without changing the rest, and the same seeds
-  give the same file again. "BHV" is spelled "B.H.V." for it.
+- **Piper, not Chatterbox.** `make_spoken_message.py --engine
+  chatterbox` was tried as a more natural voice: Chatterbox Multilingual
+  (Resemble AI, MIT licence), a speech language model that speaks Dutch
+  and English with the same voice and can imitate a short recording
+  (`--voice`). Listened to next to Piper, the Piper files (Pim, then
+  Cori) sounded better: after a short sentence such as "Attentie,
+  attentie" Chatterbox goes on with a second or so of breath-like noise
+  up to 12 kHz ending in a click, heard as crackle over a loudspeaker,
+  and it now and then swallows or doubles a syllable ("Gebruik je een
+  lift" for "Gebruik geen lift"). The files in `sounds/` are Piper; the
+  option stays in the script, with one seed per sentence (`--seed
+  1,3,1`) to redo a sentence that came out wrong, but its output has to
+  be listened to sentence by sentence before use.
