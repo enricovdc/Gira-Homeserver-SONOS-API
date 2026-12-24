@@ -117,6 +117,14 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
   play / restore cycle. Library starts empty; drop in any MP3 / WAV /
   AAC / M4A / OGG / FLAC (checked by file content) up to 2 MB per
   clip, 8 MB in total (kept in the HomeServer's retentive store).
+- **Evacuation alarm.** One KNX group address on the `Alarm` input of
+  every Player block: while it is 1 every speaker leaves its group, is
+  unmuted and plays the alarm sound (e.g. the slow whoop in
+  `sounds/slow-whoop-nen2575.wav`) at the alarm volume, over and over;
+  whatever someone changes in the Sonos app is put right within a few
+  seconds. At 0 volume, mute and source go back as they were, without
+  playing. `AlarmActive` confirms it per room. An extra on top of a
+  certified evacuation system (NEN 2575 / EN 54), not a replacement.
 - **Admin via the HomeServer's own HTTPS address.** The Admin block
   declares the HSL3 `base_path` / `destination_port` inputs, so the
   HomeServer forwards `https://<HS>/sonos/` to it (same address and
@@ -144,7 +152,7 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
   project-wide *Player Defaults* plus optional per-player *Advanced
   overrides* on each player card. One place to tune, no input wires
   to maintain.
-- **398 unit tests** with a stubbed `Hsl3Framework`, runnable in CI.
+- **424 unit tests** with a stubbed `Hsl3Framework`, runnable in CI.
 
 ## Repository layout
 
@@ -166,9 +174,12 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
 │   ├── sonos_admin_hsl3/        LBS 22001 source: config.json + hsl3_22001_*.py
 │   └── sonos_sound_hsl3/        LBS 22002 source: config.json + hsl3_22002_*.py
 ├── scripts/
-│   └── build_hslz.py            packager → dist/*.hslz
+│   ├── build_hslz.py            packager → dist/*.hslz
+│   └── make_slow_whoop.py       writes sounds/slow-whoop-nen2575.wav
+├── sounds/
+│   └── slow-whoop-nen2575.wav   evacuation tone to upload under Sounds
 ├── tests/
-│   └── test_logic_modules.py    398 unit tests with a stubbed framework
+│   └── test_logic_modules.py    424 unit tests with a stubbed framework
 └── dist/
     ├── 22000_sonos_player.hslz  deployable archive (committed)
     ├── 22001_sonos_admin.hslz
@@ -220,7 +231,7 @@ on a machine that has the SDK.
 python3 tests/test_logic_modules.py
 ```
 
-398 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
+424 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
 URI normalisation, play-mode composition, transport-actions parsing,
 iso-8859-15 encoding), the
 `LogicModule` IO contract (string outputs are bytes, numeric outputs

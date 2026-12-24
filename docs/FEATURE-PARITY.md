@@ -2,8 +2,8 @@
 
 Every user-facing function the integration exposes, and where it lives
 in the HSL3 modules. Refreshed against the modules shipped in this
-repo: **LBS 22000 Sonos Player** v1.1.14 with 25 inputs / 28 outputs
-and one retentive store, **LBS 22001 Sonos Admin** v1.1.20 with 8
+repo: **LBS 22000 Sonos Player** v1.1.15 with 26 inputs / 29 outputs
+and two retentive stores, **LBS 22001 Sonos Admin** v1.1.21 with 8
 inputs / 8 outputs (envelope store `PersistedRegistry` +
 `PersistedSounds`), and **LBS 22002 Sonos Sound Enhancement** v1.1.11
 (optional companion) with 16 inputs / 20 outputs and no persistent
@@ -42,6 +42,7 @@ as in the Sonos app. Volume and mute stay on this player.
 | Break out of current group | `Ungroup` (E22) | Rising edge → `BecomeCoordinatorOfStandaloneGroup` |
 | Play notification sound | `PlaySound` (E23) | Equivalent to Home Assistant's Sonos `announce: true`. Plays a clip from the Admin Sounds library. Primary path is `AudioClip.LoadAudioClip` (S2); falls back to snapshot/restore on S1. |
 | Force UPnP re-subscribe | `Resubscribe` (E24) | Rising edge clears SIDs + re-subscribes |
+| Evacuation alarm | `Alarm` (E26) | 1 = on: `_alarm_input` → checks on their own thread every `ALARM_CHECK_S` (5 s) and on every NOTIFY (`_alarm_enforce`): `BecomeCoordinatorOfStandaloneGroup`, `SetAVTransportURI` + `Play` of the Admin's alarm sound when it is not playing, `SetMute 0`, `SetVolume` to the alarm volume. Every other input is ignored meanwhile. 0 = off: `_alarm_finish` stops the sound, puts the old source back without `Play` (own queue for a group join / TV / line-in), restores volume + mute. |
 
 ## Status / observability (LBS 22000 outputs)
 
@@ -73,8 +74,9 @@ as in the Sonos app. Volume and mute stay on this player.
 | Is coordinator | `IsCoordinator` (A24) | 1 when this player is the group coordinator or standalone, 0 when slave. Derived from `CurrentTrackURI` starting with `x-rincon:` |
 | Active preset index | `ActiveStation` (A25) | 0 = none. 1..10 = the per-player slot last started; 11+ = the global preset's offset index. Stable across name / index / `PresetNextPrev` triggers. |
 | Active preset name | `ActiveStationName` (A26) | Preset's display name (per-player or global, whichever matched). Prefixed with `Loading: ` the moment a preset trigger fires — visible during the SOAP dispatch (matters for group-join and queue playback that take a few seconds). Prefix clears on success. |
-| Last error code | `LastError` (A27) | UPnP code, `UNREACHABLE`, `HTTP_<n>`, `NO_HOST_CONFIGURED`, `HOST_IDENTITY_MISMATCH`, `PRESET_NOT_FOUND: <spec>`, `NO_PRESETS`, `RADIO_START_FAILED`, `JOIN_FAILED`, `GROUP_NOT_FOUND: <spec>`, `GROUP_MASTER_UNKNOWN: <id>`, `GROUP_MASTER_NO_UUID`, `GROUP_MASTER_UNREACHABLE: <name>`, `GROUP_PARTIAL: <name (reason)>, …`, `SOUND_NOT_FOUND: <spec>`, `GET_VOLUME_FAILED`, `SET_PLAY_MODE_FAILED`, `SUBSCRIBE_FAILED`, `EXCEPTION: …` |
+| Last error code | `LastError` (A27) | UPnP code, `UNREACHABLE`, `HTTP_<n>`, `NO_HOST_CONFIGURED`, `HOST_IDENTITY_MISMATCH`, `PRESET_NOT_FOUND: <spec>`, `NO_PRESETS`, `RADIO_START_FAILED`, `JOIN_FAILED`, `GROUP_NOT_FOUND: <spec>`, `GROUP_MASTER_UNKNOWN: <id>`, `GROUP_MASTER_NO_UUID`, `GROUP_MASTER_UNREACHABLE: <name>`, `GROUP_PARTIAL: <name (reason)>, …`, `SOUND_NOT_FOUND: <spec>`, `ALARM_NO_SOUND`, `ALARM_SOUND_NOT_FOUND`, `ALARM_SOUND_NOT_PLAYING`, `ALARM_PLAY_FAILED: <fault>`, `ALARM_RESTORE_FAILED`, `GET_VOLUME_FAILED`, `SET_PLAY_MODE_FAILED`, `SUBSCRIBE_FAILED`, `EXCEPTION: …` |
 | UPnP subscription health | `Subscribed` (A28) | 1 = both AVTransport + RenderingControl subscriptions alive |
+| Alarm confirmed | `AlarmActive` (A29) | 1 once a check found the alarm in place; 0 when off or while the speaker does not answer |
 
 ## Player configuration (LBS 22000 tunable inputs)
 
@@ -135,6 +137,7 @@ Two registries cooperate to drive `StartRadio` / `StartRadioName` /
 | Trigger from KNX / Player block | LBS 22000 input `PlaySound` (E23) | Writes the sound's number (`#`) → `_action_play_sound` → tries native `AudioClip.LoadAudioClip` first → falls back to snapshot/play/restore on failure. |
 | Native announcement (S2) | `AudioClip.LoadAudioClip` SOAP at `/AudioClip/Control` | Service `urn:schemas-sonos-com:service:AudioClip:1`. `ClipType=CUSTOM` + `StreamUrl` makes Sonos fetch the audio and play it on top of the current source — ducking + auto-resume handled by the player firmware. The same service Home Assistant's `announce: true` uses on modern hardware. |
 | Cross-LBS URL resolution | `get_sound_url` module-level helper | Returns `http://<hs-ip>:<admin-port>/sounds/<id>/<filename>` using the Admin's bound port. |
+| Alarm sound | Admin web UI "Alarm" section, `PUT /api/player-defaults {alarmSoundId, alarmVolume}`; per player `alarmVolume` in the Advanced overrides | `get_alarm_settings(spec)` gives the Player the sound and volume. Played through the transport (`SetAVTransportURI`), not AudioClip, so the music is not ducked under it but replaced. Removing the sound clears the choice. `scripts/make_slow_whoop.py` writes `sounds/slow-whoop-nen2575.wav` (500 → 1200 Hz in 3.5 s, 0.5 s silence, 8 cycles). |
 | Fallback for S1 / older firmware | `_snapshot_transport` + `_wait_until_stopped` + `_restore_transport` | Captures CurrentURI + metadata, RelTime, TransportState, Volume, Mute. After the clip ends restores via SetAVTransportURI → Seek(REL_TIME) → SetVolume → SetMute → Play (only if the snapshot was PLAYING). Radio-stream Seek rejection (UPnP 711) is ignored — radio resumes "from now" rather than the original timestamp. |
 
 ## Sound Enhancement (LBS 22002, optional)
@@ -212,6 +215,7 @@ overrides via the same `get_player_tunables(spec)` lookup.
 | `PersistedRegistry` (LBS 22001) | One JSON envelope, written in a single atomic `set_store`: players (incl. per-player presets), global preset library (incl. DIDL-Lite metadata + type tag), group presets, Sonos Cloud credentials + tokens, Player Defaults, remote-access password hash + extra host names | yes |
 | `PersistedSounds` (LBS 22001) | Uploaded notification clips (incl. base64-encoded audio bytes) — separate so a large clip can never block the envelope write | yes |
 | `PersistedActivePreset` (LBS 22000) | Last ActiveStation index + name, republished at start-up | yes |
+| `PersistedAlarm` (LBS 22000) | The speaker's volume, mute and source from before an alarm, until they are put back; empty otherwise | yes |
 
 The older per-registry stores (`PersistedPlayers`, `PersistedStations`,
 `PersistedGroups`, `PersistedCloud`, `PersistedPlayerDefaults`) are

@@ -536,6 +536,29 @@ def _admin_player_defaults():
     return {}
 
 
+def _admin_alarm_settings(spec, speaker_ip=None):
+    """The Admin's alarm settings for this player: ``{"volume",
+    "soundId", "soundIndex", "soundName", "url"}`` ("url" of the alarm
+    sound, "" when there is none), or None without an Admin. The URL
+    comes from the same Admin copy as the settings."""
+    for mod in _admin_modules(spec):
+        fn = getattr(mod, "get_alarm_settings", None)
+        if not callable(fn):
+            continue
+        try:
+            d = fn(spec)
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(d, dict):
+            continue
+        d = dict(d)
+        rec = _sound_record_from(mod, d["soundIndex"], speaker_ip) \
+            if d.get("soundIndex") else None
+        d["url"] = (rec or {}).get("url") or ""
+        return d
+    return None
+
+
 def _admin_note_block(kind, token, spec, host, uuid, interval):
     """Tell the Admin that this block runs and which speaker its Host
     input names, for the player cards. Every Admin copy is told (there
@@ -572,6 +595,28 @@ def _lookup_station_via_admin(idx_or_name, player_spec=None):
     return None
 
 
+def _sound_record_from(mod, idx_or_name, speaker_ip):
+    """``{"name", "url"}`` of a sound in one Admin copy, or None."""
+    get_url = getattr(mod, "get_sound_url", None)
+    get_rec = getattr(mod, "get_sound", None)
+    ref = getattr(mod, "_admin_instance_ref", None)
+    if not (callable(get_url) and callable(get_rec) and ref):
+        return None
+    try:
+        inst = ref.get("instance")
+        if inst is None:
+            return None
+        port = getattr(inst, "listener_port", 0) or 0
+        lan_ip = _get_local_lan_ip(speaker_ip)
+        url = get_url(idx_or_name, lan_ip, port)
+        if not url:
+            return None
+        rec = get_rec(idx_or_name) or {}
+        return {"name": rec.get("name", ""), "url": url}
+    except Exception:
+        return None
+
+
 def _admin_sound_record(idx_or_name, speaker_ip=None):
     """Resolve a sound index/name into ``{"name", "url"}`` so the
     Player can build a native AudioClip envelope (which carries both
@@ -579,24 +624,9 @@ def _admin_sound_record(idx_or_name, speaker_ip=None):
     None when Admin isn't loaded, the sound doesn't exist, or the
     Admin HTTP server hasn't bound a port yet."""
     for mod in _admin_modules(None):
-        get_url = getattr(mod, "get_sound_url", None)
-        get_rec = getattr(mod, "get_sound", None)
-        ref = getattr(mod, "_admin_instance_ref", None)
-        if not (callable(get_url) and callable(get_rec) and ref):
-            continue
-        try:
-            inst = ref.get("instance")
-            if inst is None:
-                continue
-            port = getattr(inst, "listener_port", 0) or 0
-            lan_ip = _get_local_lan_ip(speaker_ip)
-            url = get_url(idx_or_name, lan_ip, port)
-            if not url:
-                continue
-            rec = get_rec(idx_or_name) or {}
-            return {"name": rec.get("name", ""), "url": url}
-        except Exception:
-            pass
+        rec = _sound_record_from(mod, idx_or_name, speaker_ip)
+        if rec:
+            return rec
     return None
 
 
@@ -679,6 +709,63 @@ NOTIFY_PORT_DEFAULT = 8081
 
 # Minimum time LastError stays visible before a healthy poll clears it.
 ERROR_HOLD_S = 30
+
+# Alarm input. While it is 1 the speaker is checked this often (an event
+# from the speaker triggers a check sooner). Right after the alarm sound
+# was started a STOPPED is "still loading", not "the clip ended", for
+# ALARM_START_GRACE_S. After the alarm, volume and mute are put back:
+# tried every 5 s for a minute, then once a minute, for up to a day.
+ALARM_CHECK_S = 5
+ALARM_START_GRACE_S = 4.0
+ALARM_TRANSITION_MAX_S = 10.0  # TRANSITIONING longer than this: start the sound again
+ALARM_RESTORE_FAST_TRIES = 12
+ALARM_RESTORE_SLOW_S = 60
+ALARM_RESTORE_GIVE_UP_S = 24 * 3600
+ALARM_PASS_STUCK_S = 120       # a check this old no longer blocks the next
+ALARM_VOLUME_DEFAULT = 60      # no Admin on the canvas
+ALARM_VOLUME_RETRY_S = 60      # a volume the speaker keeps lower: set again this often
+ALARM_META_MAX = 8000          # metadata kept to put the old source back
+# Commands the block ignores while the alarm is on.
+_ALARM_LOCKED_INPUTS = (
+    "Play", "Pause", "PlayPause", "Stop", "Next", "Prev", "NextPrev",
+    "SetVolume", "VolUp", "VolDown", "VolUpDown", "SetMute", "MuteToggle",
+    "SetShuffle", "SetRepeat", "StartRadio", "StartRadioName",
+    "PresetNextPrev", "GroupPreset", "GroupPresetName", "Ungroup",
+    "PlaySound",
+)
+
+
+def _slot(slots, key):
+    """``slots[key]`` or None: an input or timer this build added is not
+    in what an older caller (or a test) passes in."""
+    try:
+        return slots[key]
+    except Exception:  # noqa: BLE001 — KeyError, or the SDK's own error
+        return None
+
+
+def _uri_path(uri):
+    """Path of an http URL ("/sounds/snd_1/x.wav"); the value itself for
+    anything else. The speaker may spell scheme / host differently from
+    what was sent."""
+    m = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/]*(/.*)$", uri or "")
+    return m.group(1) if m else (uri or "")
+
+
+def _is_admin_sound_uri(uri):
+    """True for a clip from the Admin's Sounds library (the alarm sound,
+    or a PlaySound clip)."""
+    return bool(re.match(r"^https?://[^/]+/sounds/", uri or "", re.I))
+
+
+def _restorable_source(uri):
+    """True when ``uri`` may be put back after the alarm without
+    sound coming out of the speaker: not a group join (it would join a
+    group that may be playing) and not a live input (TV, line-in start
+    playing by themselves)."""
+    if not uri or _is_group_join_uri(uri) or _is_admin_sound_uri(uri):
+        return False
+    return not uri.startswith(("x-sonos-htastream:", "x-rincon-stream:"))
 
 
 # ---------------------------------------------------------------------------
@@ -1677,6 +1764,28 @@ class LogicModule:
         self._sub_callback_base = ""   # callback the current SIDs deliver to
         self._reachable = None         # last tick's poll result (worker side)
         self._notify_port = NOTIFY_PORT_DEFAULT
+        # Alarm input (see _alarm_input). _alarm_on is what the input
+        # asks for; _alarm_gen changes with every switch so a check that
+        # began before it knows it is out of date. _alarm_restore is the
+        # speaker's state from before the alarm (volume, mute, source),
+        # also in the PersistedAlarm store, until it has been put back.
+        self._alarm_on = False
+        self._alarm_gen = 0
+        self._alarm_restore = None
+        self._alarm_lock = threading.Lock()
+        self._alarm_token = None         # the check that runs now
+        self._alarm_busy_since = 0.0     # monotonic; 0 = no check runs
+        self._alarm_again = False        # check once more when it ends
+        self._alarm_confirmed = False    # AlarmActive is 1
+        self._alarm_note = ""            # LastError written for this alarm
+        self._alarm_timer_armed = False
+        self._alarm_restore_tries = 0
+        self._alarm_restore_since = 0.0
+        # Worker side, each tagged with the alarm it belongs to.
+        self._alarm_ungrouped = -1       # gen whose first check left the group
+        self._alarm_started = (-1, 0.0, 0)   # (gen, monotonic, starts unseen)
+        self._alarm_vol_kept = (-1, None, 0.0)   # (gen, volume the speaker kept, when)
+        self._alarm_transition = (-1, 0.0)       # (gen, TRANSITIONING since)
 
     # ----- HSL3 entry points -----------------------------------------------
 
@@ -1699,6 +1808,8 @@ class LogicModule:
         # immediately; a stale entry simply gets overwritten by the
         # first preset trigger or the next NOTIFY.
         self._restore_active_preset(store)
+        # A restart during an alarm: the state from before it.
+        self._load_alarm_state(store)
         # Register under the spec (raw Host input) — typically a UUID — so
         # the NOTIFY routing key stays stable across IP changes.
         self._register_route()
@@ -1739,6 +1850,18 @@ class LogicModule:
         self._marquee_armed = False
         self._ensure_marquee()
 
+        # Alarm still on when the HomeServer starts: sound right away.
+        # Off with a state left to put back (the alarm ended while the
+        # HomeServer was down): put it back.
+        alarm = _slot(inputs, "Alarm")
+        if alarm is not None and _number(alarm.value):
+            self._alarm_input(alarm.value)
+        elif self._alarm_restore is not None:
+            self._alarm_restore_since = time.monotonic()
+            self._debug_alarm("restoring")
+            self._arm_alarm_timer()
+            self._alarm_kick()
+
     def on_calc(self, inputs):
         prev_spec = self._host_spec
         self._reload_config(inputs)
@@ -1771,9 +1894,27 @@ class LogicModule:
                 self._peer_cache.clear()
             # Commands still waiting were meant for the old speaker.
             self._serial.clear()
+            self._alarm_host_changed()
+
+        # Before the Host check: an alarm that comes in while the speaker
+        # cannot be found yet still starts as soon as it can.
+        alarm = _slot(inputs, "Alarm")
+        if alarm is not None and alarm.changed:
+            self._alarm_input(alarm.value)
 
         if not self._host:
             self._write_error("NO_HOST_CONFIGURED")
+            return
+
+        if self._alarm_on:
+            # The speaker belongs to the alarm until the input is 0
+            # again: no command may stop the sound or turn it down.
+            if inputs["Resubscribe"].changed and inputs["Resubscribe"].value != 0:
+                self._resubscribe_now()
+            ignored = sum(1 for k in _ALARM_LOCKED_INPUTS
+                          if getattr(_slot(inputs, k), "changed", False))
+            if ignored and self.debug is not None:
+                self.debug.inc("Commands ignored (alarm)", ignored)
             return
 
         # Edge-triggered controls.
@@ -1900,12 +2041,7 @@ class LogicModule:
             self._run_control_threaded(self._action_ungroup)
 
         if inputs["Resubscribe"].changed and inputs["Resubscribe"].value != 0:
-            # The old subscriptions are cancelled on the speaker first:
-            # dropping them only here left each press one more pair
-            # sending events into the void until they expired.
-            old = (self._sid_av, self._sid_rc)
-            self._drop_subscriptions()
-            self._run_detached(lambda o=old: self._resubscribe_guarded(o))
+            self._resubscribe_now()
 
         # Value-driven toggles. Unlike the rising-edge Play / Pause /
         # Next / Prev / StartRadio inputs above, these dispatch on
@@ -1979,6 +2115,10 @@ class LogicModule:
             self._marquee_armed = False
             self._marquee_tick()
             self._ensure_marquee()
+        alarm = _slot(timer, "Alarm")
+        if alarm is not None and alarm.changed:
+            self._alarm_timer_armed = False
+            self._alarm_on_timer()
 
     # ----- Public API used by the shared NOTIFY listener -------------------
 
@@ -2074,6 +2214,10 @@ class LogicModule:
         if "transportActions" in parsed:
             self._last_allowed = parse_transport_actions(parsed["transportActions"])
         self._publish_outputs()
+        if self._alarm_on:
+            # The clip ended, someone paused or turned it down: check now
+            # rather than at the next Alarm timer.
+            self._alarm_kick()
 
     # ----- Config / input reading ------------------------------------------
 
@@ -2164,6 +2308,14 @@ class LogicModule:
         commands (poll tick, resubscribe)."""
         t = threading.Thread(target=self._run_safely, args=(fn,), daemon=True)
         t.start()
+
+    def _resubscribe_now(self):
+        # The old subscriptions are cancelled on the speaker first:
+        # dropping them only here left each press one more pair
+        # sending events into the void until they expired.
+        old = (self._sid_av, self._sid_rc)
+        self._drop_subscriptions()
+        self._run_detached(lambda o=old: self._resubscribe_guarded(o))
 
     def _resubscribe_guarded(self, old=("", "")):
         # Shares the tick's lock: a tick renewing at the same moment
@@ -3274,6 +3426,432 @@ class LogicModule:
         # Paused / Stopped snapshots stay in their original state.
         if snap.get("state") == "PLAYING":
             soap("AVTransport", "Play", ENV_PLAY)
+
+    # ----- Alarm ------------------------------------------------------------
+    #
+    # While the Alarm input is 1 the speaker plays the Admin's alarm sound
+    # over and over: out of its group, unmuted, at the alarm volume, and
+    # every other command to this block is ignored. Checks run on their
+    # own thread (never behind the command queue), one at a time, every
+    # ALARM_CHECK_S and whenever the speaker sends an event; each check
+    # puts right whatever is not as it should be (the clip ended, someone
+    # paused it in the app, turned it down, grouped the room). When the
+    # input is 0 again the sound stops, the source from before is put
+    # back without playing, and volume and mute return to what they were.
+
+    _ALARM_DOWN = ("UNREACHABLE", "HOST_IDENTITY_MISMATCH")
+
+    def _alarm_input(self, value):
+        """The Alarm input was written (node context)."""
+        on = bool(_number(value))
+        if on == self._alarm_on:
+            if on:
+                self._alarm_kick()      # 1 again: check right away
+            return
+        self._alarm_on = on
+        self._alarm_gen += 1
+        self._alarm_note = ""
+        self._alarm_confirmed = False
+        self._alarm_restore_tries = 0
+        self._set_out("AlarmActive", 0)
+        if on:
+            # Nothing under way may land on top of the alarm: commands
+            # still queued, a preset half-way, a sound clip whose restore
+            # would put the music back.
+            self._serial.clear()
+            self._want_volume = self._want_mute = None
+            self._want_shuffle = self._want_repeat = None
+            self._bump_preset_version()
+            self._pending_steps = 0
+            self._step_burst = False
+            with self._sound_lock:
+                self._sound_request = None
+                self._sound_gen += 1
+            self._debug_alarm("on")
+        else:
+            self._alarm_restore_since = time.monotonic()
+            self._debug_alarm("restoring" if self._alarm_restore is not None else "off")
+        try:
+            self.logger.warning("Alarm %s for %s", "on" if on else "off",
+                                self._host_spec or "-")
+        except Exception:  # noqa: BLE001
+            pass
+        self._arm_alarm_timer()
+        self._alarm_kick()
+
+    def _alarm_host_changed(self):
+        """The Host input names another speaker now (node context): the
+        state kept from before the alarm belongs to the old one."""
+        if self._alarm_restore is not None:
+            self._alarm_restore = None
+            self._persist_alarm()
+            if not self._alarm_on:
+                self._debug_alarm("off")
+        if self._alarm_on:
+            self._alarm_gen += 1
+            self._alarm_note = ""
+            self._alarm_confirmed = False
+            self._set_out("AlarmActive", 0)
+            self._alarm_kick()
+
+    def _alarm_kick(self):
+        """Check the speaker now (node context). A check that still runs
+        is not doubled: it runs once more when it ends."""
+        if not self._alarm_on and self._alarm_restore is None:
+            return
+        now = time.monotonic()
+        token = object()
+        with self._alarm_lock:
+            if self._alarm_busy_since and now - self._alarm_busy_since < ALARM_PASS_STUCK_S:
+                self._alarm_again = True
+                return
+            self._alarm_busy_since = now
+            self._alarm_token = token
+            self._alarm_again = False
+        gen, on = self._alarm_gen, self._alarm_on
+        try:
+            self._run_detached(lambda: self._alarm_pass(gen, on, token))
+        except Exception:  # noqa: BLE001 — no thread now: the timer tries again
+            with self._alarm_lock:
+                if self._alarm_token is token:
+                    self._alarm_token = None
+                    self._alarm_busy_since = 0.0
+
+    def _alarm_pass(self, gen, on, token):
+        try:
+            if on:
+                self._alarm_enforce(gen)
+            else:
+                self._alarm_finish(gen)
+        finally:
+            self.fw.run_in_context(self._alarm_pass_done, (token,))
+
+    def _alarm_pass_done(self, token):
+        with self._alarm_lock:
+            if self._alarm_token is not token:
+                return          # a newer check took over from this stuck one
+            self._alarm_token = None
+            self._alarm_busy_since = 0.0
+            again, self._alarm_again = self._alarm_again, False
+        if again:
+            self._alarm_kick()
+
+    def _arm_alarm_timer(self):
+        """Keep the Alarm timer running while there is something to do
+        (node context)."""
+        if self._alarm_timer_armed:
+            return
+        if self._alarm_on:
+            delay = ALARM_CHECK_S
+        elif self._alarm_restore is not None:
+            delay = (5 if self._alarm_restore_tries < ALARM_RESTORE_FAST_TRIES
+                     else ALARM_RESTORE_SLOW_S)
+        else:
+            return
+        self._alarm_timer_armed = True
+        self.fw.set_timer("Alarm", delay)
+
+    def _alarm_on_timer(self):
+        if not self._alarm_on and self._alarm_restore is not None:
+            self._alarm_restore_tries += 1
+            if time.monotonic() - self._alarm_restore_since > ALARM_RESTORE_GIVE_UP_S:
+                # A day without an answer: the speaker is gone or was
+                # replaced. Stop trying (and stop writing the store).
+                self._alarm_restore = None
+                self._persist_alarm()
+                self._debug_alarm("off (volume not restored)")
+                self._write_error("ALARM_RESTORE_FAILED")
+                return
+        self._arm_alarm_timer()
+        self._alarm_kick()
+
+    def _alarm_host(self):
+        """The speaker's address, resolved now if the block has none yet
+        (an alarm at start-up must not wait for the first poll)."""
+        if not self._host and self._host_spec:
+            resolved = resolve_host_spec(self._host_spec)
+            if resolved or _is_ip_literal(self._host_spec):
+                self._host = resolved or self._host_spec
+        return bool(self._host)
+
+    def _alarm_enforce(self, gen):
+        """One check while the alarm is on (worker thread)."""
+        def current():
+            return gen == self._alarm_gen and self._alarm_on
+
+        if not current():
+            return
+        if not self._alarm_host():
+            self.fw.run_in_context(self._alarm_report, (gen, "down", "NO_HOST_CONFIGURED"))
+            return
+        cfg = _admin_alarm_settings(self._host_spec, self._host) or {}
+        try:
+            volume = max(1, min(100, int(cfg.get("volume") or ALARM_VOLUME_DEFAULT)))
+        except (TypeError, ValueError):
+            volume = ALARM_VOLUME_DEFAULT
+        url, note = cfg.get("url") or "", ""
+        if cfg.get("soundIndex"):
+            if not url:
+                note = "ALARM_SOUND_NOT_FOUND"
+        else:
+            # No Admin, no alarm sound chosen, or the chosen one is gone:
+            # the speaker is only stopped and muted.
+            note = "ALARM_SOUND_NOT_FOUND" if cfg.get("soundId") else "ALARM_NO_SOUND"
+
+        ok, body, err = self._soap("RenderingControl", "GetVolume", ENV_GET_VOLUME)
+        if not ok and err in self._ALARM_DOWN:
+            self.fw.run_in_context(self._alarm_report, (gen, "down", err))
+            return
+        try:
+            vol = int(extract_response_field(body, "CurrentVolume")) if ok else None
+        except (TypeError, ValueError):
+            vol = None
+        ok, body, _err = self._soap("RenderingControl", "GetMute", ENV_GET_MUTE)
+        mute = (extract_response_field(body, "CurrentMute") == "1") if ok else None
+        ok, body, _err = self._soap("AVTransport", "GetMediaInfo", ENV_GET_MEDIA)
+        uri = unescape_xml(extract_response_field(body, "CurrentURI") or "") if ok else ""
+        if self._alarm_restore is None:
+            # What to put back afterwards: read before anything changes.
+            meta = unescape_xml(extract_response_field(body, "CurrentURIMetaData") or "") if ok else ""
+            self.fw.run_in_context(self._alarm_keep_restore, ({
+                "spec": self._host_spec, "volume": vol, "mute": mute,
+                "uri": uri[:2048], "meta": meta if len(meta) <= ALARM_META_MAX else "",
+            },))
+        if not current():
+            return
+        fixed = False       # something had to be put right in this check
+
+        # Out of its group: always at the first check (a coordinator too:
+        # its members carry on with their own source), later only when
+        # something put it back into one.
+        was_member = bool(self._last_group_master) or _is_group_join_uri(uri)
+        if self._alarm_ungrouped != gen or was_member:
+            ok, _b, err = self._soap("AVTransport", "BecomeCoordinatorOfStandaloneGroup",
+                                     ENV_STANDALONE)
+            if ok:
+                self._left_group()
+            if ok or err not in self._ALARM_DOWN:
+                self._alarm_ungrouped = gen
+            fixed = fixed or was_member
+
+        ok, body, err = self._soap("AVTransport", "GetTransportInfo", ENV_GET_TRANSPORT)
+        if not ok and err in self._ALARM_DOWN:
+            self.fw.run_in_context(self._alarm_report, (gen, "down", err))
+            return
+        state = (extract_response_field(body, "CurrentTransportState") or "") if ok else ""
+        if not current():
+            return
+        if url:
+            sg, since, unseen = self._alarm_started
+            if sg != gen:
+                since, unseen = 0.0, 0
+            same = _uri_path(uri) == _uri_path(url)
+            now = time.monotonic()
+            tg, t_since = self._alarm_transition
+            if state != "TRANSITIONING" or tg != gen:
+                t_since = now
+            self._alarm_transition = (gen, t_since)
+            if same and state == "PLAYING":
+                unseen = 0
+            elif same and (now - since < ALARM_START_GRACE_S
+                           or (state == "TRANSITIONING" and now - t_since < ALARM_TRANSITION_MAX_S)):
+                fixed = True    # just started, or still loading the file
+            else:
+                fixed = True
+                env = ENV_SET_URI.replace("{uri}", _xml_escape(url)).replace("{meta}", "")
+                ok, _b, err = self._soap("AVTransport", "SetAVTransportURI", env)
+                if ok and current():
+                    ok, _b, err = self._soap("AVTransport", "Play", ENV_PLAY)
+                    if ok:
+                        self.fw.run_in_context(self._mark_state, ("TRANSITIONING",))
+                since, unseen = now, unseen + 1
+                if not ok and not note:
+                    note = "ALARM_PLAY_FAILED: {}".format(err or "?")
+                elif unseen >= 3 and not note:
+                    # Started three times, never heard playing: the
+                    # speaker cannot load the file (firewall, VLAN?).
+                    note = "ALARM_SOUND_NOT_PLAYING"
+            self._alarm_started = (gen, since, unseen)
+        elif state in ("PLAYING", "TRANSITIONING"):
+            fixed = True
+            ok, _b, _err = self._soap("AVTransport", "Stop", ENV_STOP)
+            if ok:
+                self.fw.run_in_context(self._mark_state, ("STOPPED",))
+
+        if not current():
+            return
+        want_mute = not url
+        if mute is None or mute != want_mute:
+            fixed = True
+            ok, _b, _err = self._soap("RenderingControl", "SetMute",
+                                      ENV_SET_MUTE.format(mute="1" if want_mute else "0"))
+            if ok:
+                self.fw.run_in_context(self._mark_mute, (want_mute,))
+        if url and vol is not None and vol != volume:
+            kg, kept, when = self._alarm_vol_kept
+            # The speaker may keep a lower volume (volume limit in the
+            # Sonos app, fixed line-out): then set it once a minute, not
+            # every check.
+            if kg != gen or vol != kept or time.monotonic() - when > ALARM_VOLUME_RETRY_S:
+                fixed = True
+                ok, _b, _err = self._soap("RenderingControl", "SetVolume",
+                                          ENV_SET_VOLUME.format(level=volume))
+                kept = (self._get_volume_blocking() if ok else None)
+                kept = vol if kept is None else kept
+                self._alarm_vol_kept = (gen, kept, time.monotonic())
+                self.fw.run_in_context(self._mark_volume, (kept,))
+        self.fw.run_in_context(self._alarm_report,
+                               (gen, "fixing" if fixed else "ok", note))
+
+    def _alarm_report(self, gen, status, note):
+        """Result of a check (node context): "ok" = the speaker plays the
+        alarm (or is silent and muted without an alarm sound), "fixing" =
+        something was put right, "down" = no answer."""
+        if gen != self._alarm_gen or not self._alarm_on:
+            return
+        if note and note != self._alarm_note:
+            self._alarm_note = note
+            self._write_error(note)
+        if status == "ok" and not self._alarm_confirmed:
+            self._alarm_confirmed = True
+            self._set_out("AlarmActive", 1)
+            self._debug_alarm("on" + (" ({})".format(note) if note else ""))
+        elif status == "down" and self._alarm_confirmed:
+            self._alarm_confirmed = False
+            self._set_out("AlarmActive", 0)
+            self._debug_alarm("on, speaker not answering")
+
+    def _alarm_keep_restore(self, snap):
+        """The state from before the alarm (node context). Only the first
+        one counts: a second alarm before the first was put back must
+        not save the alarm volume as "the old volume"."""
+        if self._alarm_restore is not None:
+            return
+        self._alarm_restore = snap
+        self._persist_alarm()
+        if not self._alarm_on:
+            # Switched off before this arrived: put it back now.
+            self._alarm_restore_since = time.monotonic()
+            with self._alarm_lock:
+                self._alarm_again = True
+            self._debug_alarm("restoring")
+            self._arm_alarm_timer()
+
+    def _alarm_finish(self, gen):
+        """Put back what the alarm changed (worker thread)."""
+        snap = self._alarm_restore
+        if snap is None or gen != self._alarm_gen or self._alarm_on:
+            return
+        if not self._alarm_host():
+            return
+
+        def current():
+            return gen == self._alarm_gen and not self._alarm_on
+
+        ok, body, err = self._soap("AVTransport", "GetMediaInfo", ENV_GET_MEDIA)
+        if not ok and err in self._ALARM_DOWN:
+            return
+        uri = unescape_xml(extract_response_field(body, "CurrentURI") or "") if ok else ""
+        # Source not known (the speaker answered with an error): it may
+        # be the alarm sound, so it is stopped all the same.
+        if (_is_admin_sound_uri(uri) or not ok) and current():
+            # The alarm sound is the source: stop it, and give the
+            # speaker its old source back without playing it (or its own,
+            # maybe empty, queue): Play pressed on the speaker later must
+            # not bring the alarm sound back.
+            ok, _b, err = self._soap("AVTransport", "Stop", ENV_STOP)
+            if not ok and err in self._ALARM_DOWN:
+                return
+            back = snap.get("uri") or ""
+            done = False
+            if _restorable_source(back):
+                env = (ENV_SET_URI.replace("{uri}", _xml_escape(back))
+                       .replace("{meta}", _xml_escape(snap.get("meta") or "")))
+                done, _b, err = self._soap("AVTransport", "SetAVTransportURI", env)
+                if not done and err in self._ALARM_DOWN:
+                    return
+            uuid = "" if done else self._resolve_uuid()
+            if uuid and current():
+                env = (ENV_SET_URI.replace("{uri}", _xml_escape("x-rincon-queue:{}#0".format(uuid)))
+                       .replace("{meta}", ""))
+                self._soap("AVTransport", "SetAVTransportURI", env)
+            self.fw.run_in_context(self._mark_state, ("STOPPED",))
+        if snap.get("volume") is not None and current():
+            level = max(0, min(100, int(snap["volume"])))
+            ok, _b, err = self._soap("RenderingControl", "SetVolume",
+                                     ENV_SET_VOLUME.format(level=level))
+            if not ok and err in self._ALARM_DOWN:
+                return
+            if ok:
+                self.fw.run_in_context(self._mark_volume, (level,))
+        if snap.get("mute") is not None and current():
+            m = bool(snap["mute"])
+            ok, _b, err = self._soap("RenderingControl", "SetMute",
+                                     ENV_SET_MUTE.format(mute="1" if m else "0"))
+            if not ok and err in self._ALARM_DOWN:
+                return
+            if ok:
+                self.fw.run_in_context(self._mark_mute, (m,))
+        if current():
+            self.fw.run_in_context(self._alarm_restored, (gen,))
+
+    def _alarm_restored(self, gen):
+        if gen != self._alarm_gen or self._alarm_on:
+            return          # on again meanwhile: keep the state from before
+        self._alarm_restore = None
+        self._alarm_restore_tries = 0
+        self._persist_alarm()
+        self._debug_alarm("off")
+
+    def _persist_alarm(self):
+        """PersistedAlarm = the state from before the alarm, "" when there
+        is none (node context). JSON escapes everything to ASCII."""
+        try:
+            payload = ("" if self._alarm_restore is None else
+                       json.dumps(self._alarm_restore, separators=(",", ":")))
+            self.fw.set_store("PersistedAlarm", payload.encode("ascii", "replace"))
+        except Exception:  # noqa: BLE001 — best effort, like the preset store
+            pass
+
+    def _load_alarm_state(self, store):
+        try:
+            raw = store["PersistedAlarm"].value
+        except Exception:  # noqa: BLE001 — store missing (older config)
+            return
+        if isinstance(raw, bytes):
+            raw = raw.decode("iso-8859-15", "replace")
+        if not raw:
+            return
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            data = None
+        if not isinstance(data, dict) or data.get("spec") != self._host_spec:
+            # Unreadable, or kept for the speaker this block named before.
+            self._persist_alarm()
+            return
+
+        def level(v):
+            try:
+                return max(0, min(100, int(v)))
+            except (TypeError, ValueError):
+                return None
+        mute = data.get("mute")
+        uri, meta = data.get("uri"), data.get("meta")
+        self._alarm_restore = {
+            "spec": self._host_spec,
+            "volume": level(data.get("volume")),
+            "mute": mute if isinstance(mute, bool) else None,
+            "uri": uri[:2048] if isinstance(uri, str) else "",
+            "meta": meta[:ALARM_META_MAX] if isinstance(meta, str) else "",
+        }
+
+    def _debug_alarm(self, text):
+        if self.debug is not None:
+            try:
+                self.debug.set("Alarm", str(text))
+            except Exception:  # noqa: BLE001
+                pass
 
     # ----- Periodic tick ----------------------------------------------------
 

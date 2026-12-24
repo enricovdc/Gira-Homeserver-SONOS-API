@@ -10,6 +10,7 @@ nothing reaches a real Sonos player.
 import importlib.util
 import json
 import os
+import re
 import socket
 import sys
 import threading
@@ -9099,6 +9100,563 @@ class TestRunningBlocks(unittest.TestCase):
         finally:
             self.admin.note_block = orig
         self.assertIn("Tick", fw.timers)
+
+
+def _xesc(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+class _FakeSpeaker:
+    """A Sonos speaker as far as the alarm sees it: volume, mute, source
+    and transport state, changed by the SOAP actions it gets."""
+
+    RADIO = "x-sonosapi-stream:s24939?sid=254&flags=8224"
+    RADIO_META = '<DIDL-Lite><item id="R:0/0/0"><dc:title>Radio 1</dc:title></item></DIDL-Lite>'
+
+    def __init__(self, volume=20, mute=True, uri=RADIO, meta=RADIO_META,
+                 state="PLAYING", unescape=None):
+        self.volume, self.mute, self.uri, self.meta = volume, mute, uri, meta
+        self.state = state
+        self.limit = 100        # volume limit set in the Sonos app
+        self.loads = True       # Play gets the clip going
+        self.down = False
+        self.fail = set()       # actions that answer with a SOAP fault
+        self.calls = []
+        self._unescape = unescape
+
+    def soap(self, service, action, envelope, host=None):
+        self.calls.append((action, envelope))
+        if self.down:
+            return False, "", "UNREACHABLE"
+        if action in self.fail:
+            return False, "", "UPNP_ERROR_402"
+
+        def field(tag):
+            m = re.search("<%s>(.*?)</%s>" % (tag, tag), envelope, re.S)
+            return self._unescape(m.group(1)) if m else ""
+        if action == "GetVolume":
+            return True, "<CurrentVolume>%d</CurrentVolume>" % self.volume, ""
+        if action == "GetMute":
+            return True, "<CurrentMute>%d</CurrentMute>" % int(self.mute), ""
+        if action == "GetMediaInfo":
+            return True, ("<CurrentURI>%s</CurrentURI><CurrentURIMetaData>%s"
+                          "</CurrentURIMetaData>" % (_xesc(self.uri), _xesc(self.meta))), ""
+        if action == "GetTransportInfo":
+            return True, "<CurrentTransportState>%s</CurrentTransportState>" % self.state, ""
+        if action == "BecomeCoordinatorOfStandaloneGroup":
+            if self.uri.startswith("x-rincon:"):
+                self.uri, self.meta, self.state = "x-rincon-queue:RINCON_AL1#0", "", "STOPPED"
+        elif action == "SetAVTransportURI":
+            self.uri, self.meta = field("CurrentURI"), field("CurrentURIMetaData")
+            self.state = "STOPPED"
+        elif action == "Play":
+            self.state = "PLAYING" if self.loads else "STOPPED"
+        elif action == "Stop":
+            self.state = "STOPPED"
+        elif action == "SetVolume":
+            self.volume = min(self.limit, int(field("DesiredVolume")))
+        elif action == "SetMute":
+            self.mute = field("DesiredMute") == "1"
+        return True, "", ""
+
+    def actions(self):
+        return [a for a, _e in self.calls]
+
+    def changes(self):
+        return [a for a in self.actions() if not a.startswith("Get")]
+
+
+class TestAlarm(unittest.TestCase):
+    """Alarm input: while it is 1 the speaker plays the Admin's alarm
+    sound over and over, out of its group, unmuted, at the alarm volume,
+    and ignores every other command; at 0 it is put back as it was."""
+
+    SPEC = "RINCON_AL1"
+    CLIP = "/sounds/snd_w/slow-whoop.wav"
+
+    @classmethod
+    def setUpClass(cls):
+        sys.modules.setdefault("requests", _make_requests_stub())
+        cls.admin = load_module(ADMIN_PY, "sonos_admin_22001_alarm")
+        cls.player = load_module(PLAYER_PY, "sonos_player_22000_alarm")
+
+    def setUp(self):
+        adm = self.admin
+        self._defaults = dict(adm._player_defaults)
+        self._ref = dict(adm._admin_instance_ref)
+        self._grace = self.player.ALARM_START_GRACE_S
+        with adm._registry_lock:
+            adm._players.clear()
+            adm._sounds.clear()
+            adm._players[self.SPEC] = {"id": self.SPEC, "name": "Aula", "uuid": self.SPEC,
+                                       "ip": "10.0.0.31", "mac": "", "presets": []}
+            adm._players["RINCON_AL2"] = {"id": "RINCON_AL2", "name": "Gym", "uuid": "RINCON_AL2",
+                                          "ip": "10.0.0.32", "mac": "", "presets": []}
+            adm._sounds["snd_w"] = {"id": "snd_w", "name": "Slow whoop",
+                                    "filename": "slow-whoop.wav", "mime": "audio/wav",
+                                    "source": "uploaded", "size": 4, "_data": b"RIFF", "num": 1}
+            adm._player_defaults["alarmSoundId"] = "snd_w"
+            adm._player_defaults["alarmVolume"] = 60
+
+        class _Live:
+            listener_port = 8080
+        adm._admin_instance_ref["instance"] = _Live()
+        self.player._instances_by_host.clear()
+        self.player._listener_started = True
+        self.player._listener_port = 8081
+
+    def tearDown(self):
+        adm = self.admin
+        self.player.ALARM_START_GRACE_S = self._grace
+        with adm._registry_lock:
+            adm._players.clear()
+            adm._sounds.clear()
+            adm._player_defaults.clear()
+            adm._player_defaults.update(self._defaults)
+        adm._admin_instance_ref.clear()
+        adm._admin_instance_ref.update(self._ref)
+
+    def _block(self, speaker=None):
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        lm._host_spec, lm._host = self.SPEC, "10.0.0.31"
+        sp = speaker or _FakeSpeaker()
+        sp._unescape = self.player.unescape_xml
+        lm._soap = sp.soap
+        lm._resolve_uuid = lambda: self.SPEC
+        lm._run_detached = lambda fn: lm._run_safely(fn)     # checks run inline
+        return fw, lm, sp
+
+    def _path(self, uri):
+        return self.player._uri_path(uri)
+
+    # --- taking the speaker over ---------------------------------------
+
+    def test_alarm_takes_the_speaker_over(self):
+        fw, lm, sp = self._block(_FakeSpeaker(volume=20, mute=True, state="PLAYING"))
+        lm._alarm_input(1)
+        self.assertEqual(self._path(sp.uri), self.CLIP)
+        self.assertEqual((sp.state, sp.volume, sp.mute), ("PLAYING", 60, False))
+        self.assertIn("BecomeCoordinatorOfStandaloneGroup", sp.actions())
+        # Put right, but not yet seen in order: AlarmActive waits.
+        self.assertEqual(fw.outputs["AlarmActive"], 0)
+        snap = lm._alarm_restore
+        self.assertEqual((snap["volume"], snap["mute"], snap["uri"]),
+                         (20, True, _FakeSpeaker.RADIO))
+        self.assertEqual(snap["meta"], _FakeSpeaker.RADIO_META)
+        self.assertEqual(json.loads(fw.stores["PersistedAlarm"].decode())["volume"], 20)
+        self.assertEqual(fw.timers["Alarm"], self.player.ALARM_CHECK_S)
+        # The next check finds everything in order and changes nothing.
+        sp.calls.clear()
+        lm._alarm_kick()
+        self.assertEqual(sp.changes(), [])
+        self.assertEqual(fw.outputs["AlarmActive"], 1)
+        self.assertEqual(fw._debug.fields["Alarm"], "on")
+
+    def test_alarm_is_put_right_whatever_happens_to_it(self):
+        self.player.ALARM_START_GRACE_S = 0
+        fw, lm, sp = self._block()
+        lm._alarm_input(1)
+        lm._alarm_kick()
+        cases = (
+            ("the clip ended", lambda: setattr(sp, "state", "STOPPED"), "Play"),
+            ("paused in the app", lambda: setattr(sp, "state", "PAUSED_PLAYBACK"), "Play"),
+            ("other source", lambda: setattr(sp, "uri", _FakeSpeaker.RADIO), "SetAVTransportURI"),
+            ("turned down", lambda: setattr(sp, "volume", 10), "SetVolume"),
+            ("muted", lambda: setattr(sp, "mute", True), "SetMute"),
+            ("grouped", lambda: setattr(lm, "_last_group_master", "RINCON_M"),
+             "BecomeCoordinatorOfStandaloneGroup"),
+        )
+        for what, do, fix in cases:
+            with self.subTest(what):
+                sp.calls.clear()
+                do()
+                lm._alarm_kick()
+                self.assertIn(fix, sp.changes())
+                self.assertEqual((self._path(sp.uri), sp.state, sp.volume, sp.mute),
+                                 (self.CLIP, "PLAYING", 60, False))
+                # A restart is no fault: AlarmActive stays 1.
+                self.assertEqual(fw.outputs["AlarmActive"], 1)
+
+    def test_an_event_from_the_speaker_triggers_a_check(self):
+        self.player.ALARM_START_GRACE_S = 0
+        fw, lm, sp = self._block()
+        lm._alarm_input(1)
+        sp.calls.clear()
+        sp.state = "STOPPED"
+        lm._apply_notify_parsed({"state": "STOPPED"})
+        self.assertIn("Play", sp.changes())
+
+    def test_stopped_right_after_the_start_is_still_loading(self):
+        fw, lm, sp = self._block()
+        sp.loads = False        # the speaker never gets the file going
+        lm._alarm_input(1)
+        sp.calls.clear()
+        lm._alarm_kick()
+        self.assertNotIn("SetAVTransportURI", sp.actions())
+        # Past the grace time it is started again; after three starts
+        # without ever playing the integrator is told.
+        self.player.ALARM_START_GRACE_S = 0
+        lm._alarm_kick()
+        lm._alarm_kick()
+        self.assertEqual(sp.actions().count("SetAVTransportURI"), 2)
+        self.assertEqual(fw.outputs["LastError"], b"ALARM_SOUND_NOT_PLAYING")
+        self.assertEqual(fw.outputs["AlarmActive"], 0)
+
+    def test_a_speaker_stuck_loading_gets_the_sound_again(self):
+        self.player.ALARM_START_GRACE_S = 0
+        fw, lm, sp = self._block()
+        lm._alarm_input(1)
+        sp.state = "TRANSITIONING"
+        sp.calls.clear()
+        lm._alarm_kick()
+        lm._alarm_kick()
+        self.assertNotIn("SetAVTransportURI", sp.actions())    # still loading
+        g, since = lm._alarm_transition
+        lm._alarm_transition = (g, since - self.player.ALARM_TRANSITION_MAX_S - 1)
+        lm._alarm_kick()
+        self.assertIn("SetAVTransportURI", sp.actions())
+        self.assertEqual(sp.state, "PLAYING")
+
+    def test_a_volume_the_speaker_keeps_lower_is_not_set_every_check(self):
+        sp = _FakeSpeaker()
+        sp.limit = 40           # volume limit in the Sonos app
+        fw, lm, sp = self._block(sp)
+        lm._alarm_input(1)
+        self.assertEqual(sp.volume, 40)
+        sp.calls.clear()
+        lm._alarm_kick()
+        self.assertNotIn("SetVolume", sp.actions())
+        self.assertEqual(fw.outputs["AlarmActive"], 1)
+        # Once a minute it is tried again (the limit may be gone).
+        g, kept, when = lm._alarm_vol_kept
+        lm._alarm_vol_kept = (g, kept, when - self.player.ALARM_VOLUME_RETRY_S - 1)
+        sp.limit = 100
+        lm._alarm_kick()
+        self.assertEqual(sp.volume, 60)
+
+    def test_a_group_member_leaves_its_group(self):
+        sp = _FakeSpeaker(uri="x-rincon:RINCON_MASTER", meta="")
+        fw, lm, sp = self._block(sp)
+        lm._last_group_master = "RINCON_MASTER"
+        lm._alarm_input(1)
+        self.assertIn("BecomeCoordinatorOfStandaloneGroup", sp.actions())
+        self.assertEqual(lm._last_group_master, "")
+        self.assertEqual(self._path(sp.uri), self.CLIP)
+
+    # --- commands during the alarm -----------------------------------------
+
+    def test_commands_are_ignored_while_the_alarm_is_on(self):
+        fw, lm, sp = self._block()
+        queued = []
+        lm._run_control_threaded = lambda fn, key=None: queued.append(fn)
+        lm._run_merged = lambda *a, **k: queued.append(a)
+        lm._request_sound = lambda idx: queued.append(idx)
+        lm.on_calc(make_player_inputs(host=self.SPEC, Alarm=StubSlot(1, changed=True)))
+        self.assertTrue(lm._alarm_on)
+        lm.on_calc(make_player_inputs(
+            host=self.SPEC, Alarm=StubSlot(1),
+            Play=StubSlot(1, changed=True), SetVolume=StubSlot(5, changed=True),
+            StartRadio=StubSlot(3, changed=True), PlaySound=StubSlot(2, changed=True),
+            Ungroup=StubSlot(1, changed=True), PresetNextPrev=StubSlot(1, changed=True)))
+        self.assertEqual(queued, [])
+        self.assertEqual(fw._debug.counters["Commands ignored (alarm)"], 6)
+        # Off again: commands work as before.
+        lm.on_calc(make_player_inputs(host=self.SPEC, Alarm=StubSlot(0, changed=True)))
+        lm.on_calc(make_player_inputs(host=self.SPEC, Play=StubSlot(1, changed=True)))
+        self.assertEqual(len(queued), 1)
+
+    def test_alarm_cancels_what_was_under_way(self):
+        fw, lm, sp = self._block()
+        v, g = lm._preset_version, lm._sound_gen
+        lm._sound_request = 3
+        lm._want_volume = 15
+        lm._alarm_input(1)
+        self.assertGreater(lm._preset_version, v)       # a preset half-way gives up
+        self.assertGreater(lm._sound_gen, g)            # a clip does not restore
+        self.assertIsNone(lm._sound_request)
+        self.assertIsNone(lm._want_volume)
+
+    # --- after the alarm -------------------------------------------------------
+
+    def test_alarm_off_puts_the_speaker_back_without_playing(self):
+        fw, lm, sp = self._block(_FakeSpeaker(volume=20, mute=True))
+        lm._alarm_input(1)
+        lm._alarm_kick()
+        sp.calls.clear()
+        lm._alarm_input(0)
+        self.assertEqual((sp.uri, sp.meta), (_FakeSpeaker.RADIO, _FakeSpeaker.RADIO_META))
+        self.assertEqual(sp.state, "STOPPED")
+        self.assertNotIn("Play", sp.actions())
+        self.assertEqual((sp.volume, sp.mute), (20, True))
+        self.assertIsNone(lm._alarm_restore)
+        self.assertEqual(fw.stores["PersistedAlarm"], b"")
+        self.assertEqual(fw.outputs["AlarmActive"], 0)
+        self.assertEqual(fw._debug.fields["Alarm"], "off")
+
+    def test_alarm_off_stops_the_sound_when_the_source_cannot_be_read(self):
+        fw, lm, sp = self._block(_FakeSpeaker(volume=20))
+        lm._alarm_input(1)
+        sp.fail.add("GetMediaInfo")
+        lm._alarm_input(0)
+        self.assertEqual(sp.state, "STOPPED")
+        self.assertEqual(sp.uri, _FakeSpeaker.RADIO)
+        self.assertEqual(sp.volume, 20)
+        self.assertIsNone(lm._alarm_restore)
+
+    def test_no_way_back_to_a_group_or_live_input(self):
+        """A group join would join a group that may be playing, a TV or
+        line-in input plays by itself: the speaker gets its own queue as
+        source instead, so Play on it cannot bring the alarm back."""
+        for uri in ("x-rincon:RINCON_MASTER", "x-sonos-htastream:RINCON_AL1:spdif", ""):
+            with self.subTest(uri):
+                fw, lm, sp = self._block(_FakeSpeaker(uri=uri, meta=""))
+                lm._alarm_input(1)
+                lm._alarm_input(0)
+                self.assertEqual(sp.uri, "x-rincon-queue:RINCON_AL1#0")
+                self.assertEqual(sp.state, "STOPPED")
+
+    def test_without_an_alarm_sound_the_speaker_is_stopped_and_muted(self):
+        with self.admin._registry_lock:
+            self.admin._player_defaults["alarmSoundId"] = ""
+        fw, lm, sp = self._block(_FakeSpeaker(volume=20, mute=False, state="PLAYING"))
+        lm._alarm_input(1)
+        self.assertEqual((sp.state, sp.mute, sp.volume, sp.uri),
+                         ("STOPPED", True, 20, _FakeSpeaker.RADIO))
+        self.assertEqual(fw.outputs["LastError"], b"ALARM_NO_SOUND")
+        lm._alarm_kick()
+        self.assertEqual(fw.outputs["AlarmActive"], 1)
+        sp.calls.clear()
+        lm._alarm_input(0)
+        self.assertFalse(sp.mute)
+        self.assertNotIn("SetAVTransportURI", sp.actions())    # the music stays its source
+
+    def test_an_unreachable_speaker_is_taken_over_when_it_answers(self):
+        sp = _FakeSpeaker(volume=20)
+        sp.down = True
+        fw, lm, sp = self._block(sp)
+        lm._alarm_input(1)
+        self.assertIsNone(lm._alarm_restore)        # nothing read, nothing changed
+        self.assertEqual(fw.outputs["LastError"], b"UNREACHABLE")
+        sp.down = False
+        lm._alarm_kick()
+        lm._alarm_kick()
+        self.assertEqual(fw.outputs["AlarmActive"], 1)
+        self.assertEqual(lm._alarm_restore["volume"], 20)
+        sp.down = True
+        lm._alarm_kick()
+        self.assertEqual(fw.outputs["AlarmActive"], 0)
+
+    def test_a_second_alarm_before_the_restore_keeps_the_first_state(self):
+        fw, lm, sp = self._block(_FakeSpeaker(volume=20))
+        lm._alarm_input(1)
+        sp.down = True
+        lm._alarm_input(0)                  # speaker gone: nothing put back yet
+        self.assertEqual(lm._alarm_restore["volume"], 20)
+        # Restore retries: every 5 s for a minute, then every minute.
+        for _ in range(self.player.ALARM_RESTORE_FAST_TRIES):
+            lm.on_timer(StubSlots({"Tick": StubSlot(0), "Marquee": StubSlot(0),
+                                   "Alarm": StubSlot(1, changed=True)}))
+        self.assertEqual(fw.timers["Alarm"], self.player.ALARM_RESTORE_SLOW_S)
+        sp.down = False
+        lm._alarm_input(1)                  # the speaker still plays at 60
+        lm._alarm_input(0)
+        self.assertEqual(sp.volume, 20)
+
+    def test_restore_gives_up_after_a_day(self):
+        fw, lm, sp = self._block(_FakeSpeaker(volume=20))
+        lm._alarm_input(1)
+        sp.down = True
+        lm._alarm_input(0)
+        lm._alarm_restore_since -= self.player.ALARM_RESTORE_GIVE_UP_S + 1
+        lm.on_timer(StubSlots({"Tick": StubSlot(0), "Marquee": StubSlot(0),
+                               "Alarm": StubSlot(1, changed=True)}))
+        self.assertIsNone(lm._alarm_restore)
+        self.assertEqual(fw.stores["PersistedAlarm"], b"")
+        self.assertEqual(fw.outputs["LastError"], b"ALARM_RESTORE_FAILED")
+
+    # --- restarts ------------------------------------------------------------
+
+    def _restarted(self, stored, alarm, speaker):
+        fw = StubFramework()
+        lm = self.player.LogicModule(fw)
+        sp = speaker
+        sp._unescape = self.player.unescape_xml
+        lm._soap = sp.soap
+        lm._resolve_uuid = lambda: self.SPEC
+        lm._run_detached = lambda fn: lm._run_safely(fn)
+        store = StubSlots({"PersistedAlarm": StubSlot(stored)})
+        lm.on_init(make_player_inputs(host=self.SPEC, Alarm=StubSlot(alarm)), store)
+        return fw, lm
+
+    def test_restart_during_the_alarm_keeps_the_state_from_before(self):
+        fw, lm, sp = self._block(_FakeSpeaker(volume=20))
+        lm._alarm_input(1)
+        stored = fw.stores["PersistedAlarm"]
+        fw2, lm2 = self._restarted(stored, 1, sp)       # speaker still at 60
+        self.assertTrue(lm2._alarm_on)
+        self.assertEqual(lm2._alarm_restore["volume"], 20)
+        self.assertEqual(self._path(sp.uri), self.CLIP)
+        lm2._alarm_input(0)
+        self.assertEqual(sp.volume, 20)
+
+    def test_restart_after_the_alarm_ended_puts_the_speaker_back(self):
+        fw, lm, sp = self._block(_FakeSpeaker(volume=20, mute=True))
+        lm._alarm_input(1)
+        stored = fw.stores["PersistedAlarm"]
+        fw2, lm2 = self._restarted(stored, 0, sp)
+        self.assertFalse(lm2._alarm_on)
+        self.assertIsNone(lm2._alarm_restore)
+        self.assertEqual((sp.volume, sp.mute, sp.uri), (20, True, _FakeSpeaker.RADIO))
+        self.assertEqual(fw2.stores["PersistedAlarm"], b"")
+
+    def test_a_kept_state_of_another_speaker_is_dropped(self):
+        stored = json.dumps({"spec": "RINCON_OTHER", "volume": 5}).encode()
+        sp = _FakeSpeaker(volume=33)
+        fw, lm = self._restarted(stored, 0, sp)
+        self.assertIsNone(lm._alarm_restore)
+        self.assertEqual(fw.stores["PersistedAlarm"], b"")
+        self.assertEqual(sp.volume, 33)
+        for junk in (b"{not json", b"[1,2]", b""):
+            fw, lm = self._restarted(junk, 0, _FakeSpeaker())
+            self.assertIsNone(lm._alarm_restore)
+
+    # --- one check at a time ---------------------------------------------
+
+    def test_a_running_check_is_not_doubled(self):
+        fw, lm, sp = self._block()
+        started = []
+        lm._run_detached = lambda fn: started.append(fn)
+        lm._alarm_input(1)
+        lm._alarm_kick()
+        lm._alarm_kick()
+        self.assertEqual(len(started), 1)
+        started[0]()                    # ends, and runs once more
+        self.assertEqual(len(started), 2)
+        started[1]()
+        self.assertEqual(len(started), 2)
+        # A check stuck past ALARM_PASS_STUCK_S no longer blocks.
+        lm._alarm_kick()
+        self.assertEqual(len(started), 3)
+        lm._alarm_busy_since -= self.player.ALARM_PASS_STUCK_S + 1
+        lm._alarm_kick()
+        self.assertEqual(len(started), 4)
+        started[2]()                    # the stuck one ends late: no effect
+        self.assertIsNotNone(lm._alarm_token)
+
+    def test_alarm_timer_runs_only_while_needed(self):
+        fw, lm, sp = self._block()
+        lm._alarm_input(0)
+        self.assertNotIn("Alarm", fw.timers)
+        lm._alarm_input(1)
+        self.assertEqual(fw.timers.pop("Alarm"), self.player.ALARM_CHECK_S)
+        lm.on_timer(StubSlots({"Tick": StubSlot(0), "Marquee": StubSlot(0),
+                               "Alarm": StubSlot(1, changed=True)}))
+        self.assertEqual(fw.timers.pop("Alarm"), self.player.ALARM_CHECK_S)
+        lm._alarm_input(0)              # put back at once
+        lm.on_timer(StubSlots({"Tick": StubSlot(0), "Marquee": StubSlot(0),
+                               "Alarm": StubSlot(1, changed=True)}))
+        self.assertNotIn("Alarm", fw.timers)
+
+    # --- Admin -------------------------------------------------------------
+
+    def test_admin_alarm_settings(self):
+        adm = self.admin
+        lm = adm.LogicModule(StubFramework())
+        lm._sync_async = lambda: None
+        get = adm.get_alarm_settings
+        self.assertEqual(get(self.SPEC), {"volume": 60, "soundId": "snd_w",
+                                          "soundIndex": 1, "soundName": "Slow whoop"})
+        lm.api_set_player_defaults({"alarmVolume": 150})
+        self.assertEqual(get(self.SPEC)["volume"], 100)
+        lm.api_set_player_defaults({"alarmVolume": 0})
+        self.assertEqual(get(self.SPEC)["volume"], adm.ALARM_VOLUME_DEFAULT)
+        # A sound that is not there is refused, and nothing else changes.
+        with self.assertRaises(ValueError):
+            lm.api_set_player_defaults({"pollInterval": 99, "alarmSoundId": "snd_gone"})
+        self.assertNotEqual(adm._player_defaults["pollInterval"], 99)
+        # One room louder.
+        lm.api_update_player(self.SPEC, {"alarmVolume": "85"})
+        self.assertEqual(get(self.SPEC)["volume"], 85)
+        self.assertEqual(get("RINCON_AL2")["volume"], 60)
+        lm.api_update_player(self.SPEC, {"alarmVolume": 500})
+        self.assertEqual(get(self.SPEC)["volume"], 100)
+        lm.api_update_player(self.SPEC, {"alarmVolume": ""})
+        self.assertNotIn("alarmVolume", adm._players[self.SPEC])
+        # Removing the alarm sound leaves no dangling reference.
+        lm.api_remove_sound("snd_w")
+        self.assertEqual(get(self.SPEC)["soundId"], "")
+        self.assertEqual(get(self.SPEC)["soundIndex"], 0)
+        self.assertEqual(get(None)["volume"], 60)
+
+    def test_admin_alarm_settings_survive_a_restart(self):
+        adm = self.admin
+        fw = StubFramework()
+        lm = adm.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        with adm._registry_lock:
+            adm._player_defaults["alarmVolume"] = 77
+        lm._persist()
+        with adm._registry_lock:
+            adm._player_defaults["alarmSoundId"] = ""
+            adm._player_defaults["alarmVolume"] = 60
+
+        class _Slot:
+            def __init__(self, v): self.value = v
+
+        class _Store(dict):
+            def __getitem__(self, k): return _Slot(fw.stores.get(k, b""))
+        lm._load_persisted(_Store())
+        self.assertEqual(adm._player_defaults["alarmSoundId"], "snd_w")
+        self.assertEqual(adm._player_defaults["alarmVolume"], 77)
+
+    def test_admin_page_has_the_alarm_section(self):
+        html = self.admin.INDEX_HTML
+        for needle in ('href="#alarm-section"', 'id="alarm-section"', 'id="al-sound"',
+                       'id="al-vol"', 'id="al-save"', 'data-field="alarmVolume"',
+                       "Not a certified evacuation system", "/^(pd-|al-|c-|ra-hosts$)/",
+                       "This is the alarm sound."):
+            self.assertIn(needle, html)
+
+    def test_alarm_input_and_output_come_last(self):
+        """New inputs / outputs go at the end: Experte numbers them in
+        order, and wiring of an updated block must not shift."""
+        cfg = json.loads((ROOT / "projects" / "sonos_player_hsl3" / "config.json").read_text())
+        mod = cfg["module"]
+        self.assertEqual(mod["inputs"][-1]["identifier"], "Alarm")
+        self.assertEqual(mod["inputs"][-2]["identifier"], "VolStep")
+        self.assertEqual(mod["outputs"][-1]["identifier"], "AlarmActive")
+        self.assertEqual(mod["outputs"][-2]["identifier"], "Subscribed")
+        self.assertIn("PersistedAlarm", [s["identifier"] for s in mod["stores"]])
+        self.assertIn("Alarm", [t["identifier"] for t in mod["timers"]])
+        for tr in mod["translations"]:
+            self.assertEqual(len(tr["translation_inputs"]), len(mod["inputs"]))
+            self.assertEqual(len(tr["translation_outputs"]), len(mod["outputs"]))
+
+    def test_slow_whoop_file_fits_the_sounds_library(self):
+        import wave
+        path = ROOT / "sounds" / "slow-whoop-nen2575.wav"
+        data = path.read_bytes()
+        self.assertLessEqual(len(data), self.admin.MAX_SOUND_BYTES)
+        self.assertEqual(self.admin._sniff_audio_mime(data), "audio/wav")
+        with wave.open(str(path)) as w:
+            rate, n = w.getframerate(), w.getnframes()
+            self.assertEqual((w.getnchannels(), w.getsampwidth()), (1, 2))
+            frames = w.readframes(n)
+        import struct
+        s = struct.unpack("<%dh" % n, frames)
+        self.assertAlmostEqual(n / rate, 32.0, places=2)
+
+        def freq(a, b):
+            seg = s[int(a * rate):int(b * rate)]
+            return sum(1 for i in range(1, len(seg)) if seg[i - 1] < 0 <= seg[i]) / (b - a)
+        # 500 Hz rising to 1200 Hz in 3.5 s, then 0.5 s of silence; every 4 s.
+        for start in (0.0, 4.0, 28.0):
+            self.assertAlmostEqual(freq(start + 0.05, start + 0.15), 520, delta=15)
+            self.assertAlmostEqual(freq(start + 3.35, start + 3.45), 1180, delta=15)
+            self.assertEqual(max(abs(x) for x in s[int((start + 3.55) * rate):int((start + 3.95) * rate)]), 0)
+        self.assertLess(max(abs(x) for x in s), 32767)
 
 
 if __name__ == "__main__":

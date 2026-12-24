@@ -43,6 +43,9 @@
   <div class="descr">
     Every player card shows which HomeServer blocks use that speaker: <em>Player block</em> and <em>Sound block</em> for a running LBS 22000 / 22002 whose Host input names it, <em>no block</em> when none does, and a warning such as <em>2 Player blocks</em> when several blocks name the same speaker. Below the UUID the card lists each block with its Host input as typed in the project, so you can find the block in Experte. The blocks report on every status poll, so a new block shows up within one poll and a removed one disappears after about three missed polls. Type <code>no-block</code> in the filter box to list the speakers without a block. Under <em>Diagnostics</em> the page lists blocks whose Host input matches no player in the list (a typo, an empty input, or an IP that was never added). This list is kept in memory only.
   </div>
+  <div class="descr">
+    <em>Alarm</em> section: the sound and volume for the Alarm input of LBS 22000 (evacuation alarm). Upload the sound under <em>Sounds</em> first; a slow whoop (500 to 1200 Hz in 3.5 s, then 0.5 s silence, as used in the Netherlands under NEN 2575) is in the repository as <code>sounds/slow-whoop-nen2575.wav</code>, made by <code>scripts/make_slow_whoop.py</code>. One room louder or quieter: <em>Alarm volume</em> in the Advanced overrides of its player card. With <em>None</em> the speakers are only stopped and muted during an alarm. The alarm sound is fetched from this node&apos;s web server, so the speakers must reach TCP 8080 on the HomeServer. Not a certified evacuation system (NEN 2575 / EN 54).
+  </div>
   <div class="alert-box ibox-hint">
     <div class="box-title">Note</div>
     <div class="box-text"><div class="descr">
@@ -91,7 +94,7 @@
   <h2 class="t-line"><a id="auto_index_anchor_4_"></a><span class="t-chapter">4.</span><span class="t-text">Other</span></h2>
   <table class="table-logic-info">
     <tr><td>LBS</td><td>22001</td></tr>
-    <tr><td>Version</td><td>1.1.20</td></tr>
+    <tr><td>Version</td><td>1.1.21</td></tr>
     <tr><td>Firmware</td><td>HSL3, HS 4.13 or newer</td></tr>
     <tr><td>External libraries</td><td>requests (bundled, only for the optional Sonos Cloud sign-in)</td></tr>
     <tr><td>Network</td><td>TCP 8080 inbound (web UI), TCP 18080 inbound (start page tile redirect), UDP 1900 multicast (SSDP), HTTPS outbound (OAuth)</td></tr>

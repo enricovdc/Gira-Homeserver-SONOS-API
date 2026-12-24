@@ -528,6 +528,42 @@ Checks:
 - [ ] The filter box above the player cards finds a room by name, IP
       or model.
 
+## Evacuation alarm
+
+Background in DESIGN-DECISIONS section 20. Upload
+`sounds/slow-whoop-nen2575.wav` under *Sounds*, choose it in the
+*Alarm* section, wire one alarm GA to the `Alarm` input of every Player
+block. Test with the alarm GA only (not with the real fire alarm
+interface) and tell the people in the building first.
+
+- [ ] Music playing in some rooms, two rooms grouped, one room muted,
+      one at volume 5: alarm GA = 1. Within a few seconds every room
+      plays the slow whoop at the alarm volume, the grouped rooms each
+      on their own, the muted one unmuted. `AlarmActive` = 1 in every
+      room.
+- [ ] The whoop keeps going after the file's 32 s (a gap of a few
+      seconds at most).
+- [ ] During the alarm: pause in the Sonos app, turn a room down,
+      group two rooms, press Play / Next on a speaker, send a preset
+      by KNX. Within a few seconds the alarm is back as it was; the
+      KNX command is counted as *Commands ignored (alarm)*.
+- [ ] Volume limit set in the Sonos app for one room: that room
+      sounds at the limit, LastError stays empty, `AlarmActive` = 1.
+- [ ] Pull the power of one speaker during the alarm: its
+      `AlarmActive` goes to 0; power back: it sounds again within
+      about a minute (boot time) and `AlarmActive` = 1.
+- [ ] Alarm GA = 0: the sound stops everywhere, volume and mute are
+      as before, nothing plays. Play in the Sonos app plays the old
+      radio / playlist, not the whoop. The grouped rooms stay apart.
+- [ ] Restart the HomeServer with the alarm GA at 1 (GA read at
+      start or retentive): the whoop starts again right after the
+      start. Set it to 0: volume and mute go back to the values from
+      before the alarm.
+- [ ] Alarm section set to *None*: alarm GA = 1 stops and mutes every
+      room; LastError `ALARM_NO_SOUND`. GA = 0: mute back as before.
+- [ ] Speakers in a VLAN that cannot reach TCP 8080 on the HomeServer:
+      LastError `ALARM_SOUND_NOT_PLAYING` within about 15 s.
+
 ## Sonos Cloud (optional)
 
 - [ ] In the Admin UI's *Sonos Cloud* section, paste a developer

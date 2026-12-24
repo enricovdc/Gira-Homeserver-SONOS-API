@@ -4,7 +4,7 @@
     "context": "sonos.bridge",
     "category": "Multimedia\\Sonos",
     "name": "Sonos Player",
-    "version": "1.1.14",
+    "version": "1.1.15",
     "hsl_filename": "22000_sonos_player.hsl",
     "inputs": [
       { "type": "string", "identifier": "Host",          "init_value": "",  "label": "Player Host UUID MAC name or IP" },
@@ -31,7 +31,8 @@
       { "type": "number", "identifier": "Ungroup",       "init_value": 0,   "label": "Ungroup this Player" },
       { "type": "number", "identifier": "PlaySound",     "init_value": 0,   "label": "Play Sound by Index 1 to N" },
       { "type": "number", "identifier": "Resubscribe",   "init_value": 0,   "label": "Force Re-subscribe" },
-      { "type": "number", "identifier": "VolStep",       "init_value": 2,   "label": "Volume Up Down Step" }
+      { "type": "number", "identifier": "VolStep",       "init_value": 2,   "label": "Volume Up Down Step" },
+      { "type": "number", "identifier": "Alarm",         "init_value": 0,   "label": "Alarm 1 On 0 Off" }
     ],
     "outputs": [
       { "type": "string", "identifier": "ZoneName",      "init_value": "", "label": "Sonos Zone Name" },
@@ -61,14 +62,17 @@
       { "type": "number", "identifier": "ActiveStation", "init_value": 0,  "label": "Active Preset Index" },
       { "type": "string", "identifier": "ActiveStationName","init_value": "", "label": "Active Preset Name" },
       { "type": "string", "identifier": "LastError",     "init_value": "", "label": "Last Error" },
-      { "type": "number", "identifier": "Subscribed",    "init_value": 0,  "label": "UPnP Subscribed" }
+      { "type": "number", "identifier": "Subscribed",    "init_value": 0,  "label": "UPnP Subscribed" },
+      { "type": "number", "identifier": "AlarmActive",   "init_value": 0,  "label": "Alarm Active on this Speaker" }
     ],
     "stores": [
-      { "type": "string", "identifier": "PersistedActivePreset", "init_value": "" }
+      { "type": "string", "identifier": "PersistedActivePreset", "init_value": "" },
+      { "type": "string", "identifier": "PersistedAlarm", "init_value": "" }
     ],
     "timers": [
       { "identifier": "Tick" },
-      { "identifier": "Marquee" }
+      { "identifier": "Marquee" },
+      { "identifier": "Alarm" }
     ],
     "scripts": [
       { "filename": "hsl3_22000_sonos_player.py" }
@@ -103,7 +107,8 @@
           { "label": "Diesen Player aus Gruppe loesen" },
           { "label": "Sound per Index 1 bis N abspielen" },
           { "label": "Erneut abonnieren" },
-          { "label": "Lautstaerke-Schritt" }
+          { "label": "Lautstaerke-Schritt" },
+          { "label": "Alarm 1 Ein 0 Aus" }
         ],
         "translation_outputs": [
           { "label": "Sonos Zonen-Name" },
@@ -133,7 +138,8 @@
           { "label": "Aktiver Preset-Index" },
           { "label": "Aktiver Preset-Name" },
           { "label": "Letzter Fehler" },
-          { "label": "UPnP Abonniert" }
+          { "label": "UPnP Abonniert" },
+          { "label": "Alarm aktiv auf diesem Lautsprecher" }
         ]
       }
     ]

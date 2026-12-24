@@ -597,3 +597,64 @@ way to list the blocks of a project, so each block reports itself:
   raises, and the block ignores any error from it: a broken or missing
   Admin cannot stop a poll. Each block carries a random token, so two
   blocks on the same speaker count as two (the card warns about that).
+
+## 20. Evacuation alarm
+
+The Player's `Alarm` input lets an evacuation alarm (a KNX group
+address from the fire alarm interface) sound on the Sonos speakers:
+the slow whoop in the Netherlands (NEN 2575), or any other uploaded
+sound. It is an extra on top of a certified system, never instead of
+one: the speakers have no backup power and no line monitoring, run on
+Wi-Fi and can be switched off. The help and the Admin page say so.
+
+- **The transport, not AudioClip.** `PlaySound` uses the native
+  AudioClip announcement, which ducks the music and lets the Sonos
+  app's controls stop the clip. The alarm instead replaces the source
+  with `SetAVTransportURI` + `Play` of the Admin's `/sounds/` URL: a
+  plain WAV over HTTP plays on every Sonos (S1 and S2), and the block
+  can see from `GetMediaInfo` / `GetTransportInfo` whether it plays.
+- **Enforced, not fired once.** While the input is 1, a check runs
+  every `ALARM_CHECK_S` (5 s) and on every event from the speaker. It
+  puts right whatever is not as it should be: out of the group (the
+  first check always, a coordinator too, so its members carry on by
+  themselves), the alarm sound as source and playing (the file ends
+  after 32 s and is started again), unmuted, the alarm volume. A start
+  gets `ALARM_START_GRACE_S` to load; TRANSITIONING longer than
+  `ALARM_TRANSITION_MAX_S` is started again. A speaker that keeps a
+  lower volume (volume limit in the Sonos app) is set again once a
+  minute, not every check.
+- **One check at a time, off the command queue.** A check runs on its
+  own thread, never behind commands. A token marks the running one; a
+  kick while it runs makes it run once more when it ends, and one stuck
+  for `ALARM_PASS_STUCK_S` no longer blocks the next. Each alarm (every
+  0 → 1 or 1 → 0) gets a generation number, so a check of an earlier
+  alarm changes nothing.
+- **Everything else waits.** At 1 the command queue is cleared, a
+  preset or group preset under way gives up (its version is bumped),
+  and a clip's restore is cancelled. Every other input is ignored and
+  counted on the debug page (`Commands ignored (alarm)`), except
+  `Resubscribe`.
+- **Put back after, without playing.** The first check reads volume,
+  mute, source and its metadata before it changes anything; that state
+  is kept in the retentive store `PersistedAlarm`, so a HomeServer
+  restart in the middle of an alarm still puts the speaker back. At 0
+  the sound is stopped and the old source is set again without `Play`;
+  a group join, TV or line-in input is not set again (it would join a
+  group that may be playing, or play by itself): the speaker gets its
+  own queue, so Play on the speaker cannot bring the alarm back. Then
+  volume and mute. A speaker that does not answer is tried every 5 s
+  for a minute, then every minute, for a day (`ALARM_RESTORE_FAILED`).
+  The room is not put back into its group.
+- **Visible.** `AlarmActive` is 1 once a check found everything in
+  order, and 0 while the speaker does not answer, so a logic block can
+  combine the rooms into one "every room sounds" signal. Faults go to
+  `LastError` once per alarm: `ALARM_NO_SOUND` (no sound chosen: the
+  speaker is stopped and muted instead), `ALARM_SOUND_NOT_FOUND`,
+  `ALARM_SOUND_NOT_PLAYING` (three starts, never heard playing: the
+  speaker cannot fetch the file), `ALARM_PLAY_FAILED`.
+- **The sound.** `scripts/make_slow_whoop.py` writes the slow whoop as
+  a 16-bit mono WAV at 22.05 kHz: a sine rising linearly from 500 to
+  1200 Hz in 3.5 s, then 0.5 s of silence, 8 cycles (32 s, 1.4 MB,
+  under the 2 MB per sound). Sounder tables (Eaton, Siemens, Auer)
+  give these values; some give a 3 s rise. Check the current NEN text
+  when the exact timing matters.
