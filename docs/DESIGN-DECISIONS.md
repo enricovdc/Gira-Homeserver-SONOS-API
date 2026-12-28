@@ -820,17 +820,26 @@ before it are read once and written into the banks at the first start;
 project's LBS 23001 (`MSB2`), with fewer stores per bank because the
 store list may not change.
 
-**Sounds as files.** The bytes of an uploaded sound are a file in
-`/tmp/gira-sonos-admin/sounds` (written whole or not at all: temporary
-file, fsync, rename), in the HTTP thread: an upload no longer holds up
-the node context that all Sonos blocks share. The registry keeps each
-sound's name, number, size and SHA-256. At start every file is read and
-checked; a file that is gone or changed makes the sound **missing**: it
-stays in the list with its number and its place in the Alarm section,
-the page and `LastError` (`SOUNDS_MISSING: n sounds lost at a restart`)
-say so, and uploading a file under the same name fills it in again. The
-1 MB / 3 MB limits stay (the sounds are held in memory too, and MP3 is
-plenty).
+**Sounds as files.** The bytes of an uploaded sound are files (written
+whole or not at all: temporary file, fsync, rename), in the HTTP
+thread: an upload no longer holds up the node context that all Sonos
+blocks share. 1.1.25 kept them in `/tmp/gira-sonos-admin/sounds`, and on
+the owner's HomeServer all of them were gone after a restart, while the
+Matter diagnostics' hidden marker directly in `/tmp` had survived one:
+what removes what is not known (a start script that empties `/tmp/*`
+spares only hidden names). Since 1.1.27 every sound is written, under a
+hidden name in a hidden directory, to each of `/var/tmp/.gira-sonos-admin`
+(Debian does not empty `/var/tmp` at boot), `/tmp/.gira-sonos-admin` and
+`~/.gira-sonos-admin` that takes it; the start reads the first copy whose
+size and digest match, writes the others again, and the debug page
+shows *Sound files at start*: the copies each directory still had. That
+answers which place lasts after the next restart. The registry keeps
+each sound's name, number, size and SHA-256. With no good copy left the
+sound is **missing**: it stays in the list with its number and its
+place in the Alarm section, the page and `LastError` (`SOUNDS_MISSING:
+n sounds lost at a restart`) say so, and *Upload again* on its row (or
+an upload under the same name) fills it in again. The 1 MB / 3 MB
+limits stay (the sounds are held in memory too, and MP3 is plenty).
 
 **The built-in slow whoop.** The Admin makes the slow whoop itself, the
 same samples as `scripts/make_slow_whoop.py` (a test checks they are

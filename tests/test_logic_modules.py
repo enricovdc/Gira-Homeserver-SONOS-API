@@ -52,8 +52,9 @@ def load_module(path: Path, mod_name: str):
     mod = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = mod
     spec.loader.exec_module(mod)
-    if hasattr(mod, "SOUND_DIR"):
-        mod.SOUND_DIR = TEST_SOUND_DIR
+    if hasattr(mod, "SOUND_DIRS"):
+        mod.SOUND_DIRS = (os.path.join(TEST_SOUND_DIR, "var-tmp"), os.path.join(TEST_SOUND_DIR, "tmp"))
+        mod.SOUND_DIR_OLD = os.path.join(TEST_SOUND_DIR, "old")
     return mod
 
 
@@ -10485,8 +10486,9 @@ class TestStorageOnTheHomeServer(unittest.TestCase):
         lm.api_set_player_defaults({"alarmSoundId": sid, "drillSoundId": sid, "testSoundId": sid})
         num = adm._sounds[sid]["num"]
         adm._remove_sound_file(sid)                     # a firmware update, say
-        with open(adm._sound_file(other), "ab") as fh:
-            fh.write(b"x")                              # changed: does not match its digest
+        for d in adm._sound_dirs():
+            with open(adm._sound_file(other, d), "ab") as fh:
+                fh.write(b"x")                          # changed: does not match its digest
         fw2, lm2 = self._restart(fw.stores)
         listed = {x["id"]: x for x in lm2.api_list_sounds()["sounds"]}
         self.assertTrue(listed[sid]["missing"] and listed[other]["missing"])
@@ -10511,6 +10513,74 @@ class TestStorageOnTheHomeServer(unittest.TestCase):
         fw3, lm3 = self._restart(fw2.stores)
         self.assertEqual(adm.get_sound_bytes(sid), data)
         adm._remove_sound_file(sid)
+
+    def test_a_copy_that_is_gone_is_made_again_from_another(self):
+        """Every sound goes to each directory; at the start one good copy
+        is enough, and the others are written again. The debug page says
+        how many copies each directory still had."""
+        adm = self.adm
+        fw, lm = self._admin()
+        data = b"ID3" + os.urandom(3000)
+        sid = self._upload(lm, "Ontruiming", data)
+        dirs = adm._sound_dirs()
+        self.assertEqual(len(dirs), 2)
+        for d in dirs:
+            self.assertTrue(os.path.basename(adm._sound_file(sid, d)).startswith("."))
+            with open(adm._sound_file(sid, d), "rb") as fh:
+                self.assertEqual(fh.read(), data)
+        os.remove(adm._sound_file(sid, dirs[0]))         # this one wiped at the restart
+        fw2, lm2 = self._restart(fw.stores)
+        self.assertEqual(adm.get_sound_bytes(sid), data)
+        self.assertEqual(fw2._debug.fields["Sound files at start"],
+                         "1 sound; copies found: %s 0, %s 1" % (dirs[0], dirs[1]))
+        with open(adm._sound_file(sid, dirs[0]), "rb") as fh:
+            self.assertEqual(fh.read(), data)            # made again
+        # One directory not writable: the other still takes the upload.
+        real = adm.SOUND_DIRS
+        try:
+            adm.SOUND_DIRS = ("/proc/nonexistent/dir",) + tuple(dirs)
+            sid2 = self._upload(lm2, "Bel", b"ID3" + b"\0" * 50)
+            self.assertTrue(os.path.exists(adm._sound_file(sid2, dirs[1])))
+        finally:
+            adm.SOUND_DIRS = real
+        adm._remove_sound_file(sid)
+        adm._remove_sound_file(sid2)
+
+    def test_files_of_1_1_25_are_moved_from_the_old_directory(self):
+        adm = self.adm
+        fw, lm = self._admin()
+        data = b"ID3" + os.urandom(2000)
+        sid = self._upload(lm, "Bel", data)
+        os.makedirs(adm.SOUND_DIR_OLD, exist_ok=True)
+        with open(adm._old_sound_file(sid), "wb") as fh:
+            fh.write(data)
+        for d in adm._sound_dirs():
+            os.remove(adm._sound_file(sid, d))
+        fw2, lm2 = self._restart(fw.stores)
+        self.assertEqual(adm.get_sound_bytes(sid), data)
+        self.assertTrue(all(os.path.exists(adm._sound_file(sid, d)) for d in adm._sound_dirs()))
+        self.assertFalse(os.path.exists(adm._old_sound_file(sid)))
+        adm._remove_sound_file(sid)
+
+    def test_upload_again_on_a_row_restores_that_sound(self):
+        adm = self.adm
+        fw, lm = self._admin()
+        data = b"ID3" + os.urandom(1000)
+        sid = self._upload(lm, "Slow Whoop NEN2575 (Spoken NL / EN)", data)
+        other = self._upload(lm, "Bel", b"ID3" + os.urandom(100))
+        adm._remove_sound_file(sid)
+        fw2, lm2 = self._restart(fw.stores)
+        r = lm2.api_add_sound({"name": "whatever the browser sends", "filename": "x.mp3", "restoreId": sid,
+                               "data_b64": base64.b64encode(data).decode()})
+        self.assertEqual(r["sound"]["id"], sid)
+        self.assertEqual(adm._sounds[sid]["name"], "whatever the browser sends")
+        self.assertNotIn("missing", adm._sounds[sid])
+        with self.assertRaises(ValueError):            # not missing: refused, nothing changed
+            lm2.api_add_sound({"name": "Bel", "restoreId": other,
+                               "data_b64": base64.b64encode(b"ID3xx").decode()})
+        self.assertNotEqual(adm.get_sound_bytes(other), b"ID3xx")
+        adm._remove_sound_file(sid)
+        adm._remove_sound_file(other)
 
     def test_an_upload_the_homeserver_cannot_save_is_refused(self):
         adm = self.adm

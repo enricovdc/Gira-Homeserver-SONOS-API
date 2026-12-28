@@ -3,7 +3,7 @@
 Every user-facing function the integration exposes, and where it lives
 in the HSL3 modules. Refreshed against the modules shipped in this
 repo: **LBS 22000 Sonos Player** v1.1.19 with 29 inputs / 29 outputs
-and two retentive stores, **LBS 22001 Sonos Admin** v1.1.26 with 8
+and two retentive stores, **LBS 22001 Sonos Admin** v1.1.27 with 8
 inputs / 8 outputs (the registry in two banks of three stores, sounds
 as files), and **LBS 22002 Sonos Sound Enhancement** v1.1.11
 (optional companion) with 16 inputs / 20 outputs and no persistent
@@ -215,7 +215,7 @@ overrides via the same `get_player_tunables(spec)` lookup.
 | --- | --- | --- |
 | Bank A `PersistedRegistry`, `PersistedPlayers`, `PersistedStations`; bank B `PersistedGroups`, `PersistedCloud`, `PersistedPlayerDefaults` (LBS 22001) | The registry - players (incl. per-player presets), global preset library (incl. DIDL-Lite metadata + type tag), group presets, Sonos Cloud credentials + tokens, Player Defaults, remote-access password hash + extra host names, what the uploaded sounds are (name, number, size, SHA-256) - packed (zlib, base64) in pieces of at most 9,000 bytes; the banks are written in turn (DESIGN-DECISIONS section 21) | yes |
 | `PersistedSounds` (LBS 22001) | Emptied: held the sounds up to 1.1.24 (read once and moved into files) | - |
-| Files in `/tmp/gira-sonos-admin/sounds` (LBS 22001) | The bytes of each uploaded sound, checked against size and SHA-256 at start; one that is gone shows as missing | yes (restart and OS reboot; a firmware update not known) |
+| Files `.snd-<id>` in `/var/tmp/.gira-sonos-admin`, `/tmp/.gira-sonos-admin`, `~/.gira-sonos-admin` (LBS 22001) | The bytes of each uploaded sound, a copy in each directory, checked against size and SHA-256 at start; a lost copy is made again from another, with none left the sound shows as missing (*Upload again*) | yes (restart and OS reboot; a firmware update not known) |
 | `PersistedActivePreset` (LBS 22000) | Last ActiveStation index + name, republished at start-up | yes |
 | `PersistedAlarm` (LBS 22000) | The speaker's volume, mute and source from before an alarm, until they are put back; empty otherwise | yes |
 

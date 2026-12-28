@@ -593,10 +593,11 @@ interface) and tell the people in the building first.
       there. Restart the HomeServer from Expert: still all there, and
       *Saved state* names the same save.
 - [ ] Sounds uploaded, HomeServer restarted from Expert: every sound is
-      still in the list and plays (they are files in
-      `/tmp/gira-sonos-admin/sounds` now). After a firmware update: the
-      sounds are there, or the list says *file lost* and LastError
-      `SOUNDS_MISSING`; uploading the same name fills it in again.
+      still in the list and plays. Note the debug page's *Sound files at
+      start* (copies found in `/var/tmp`, `/tmp`, home): it shows which
+      place lasts. After a firmware update: the sounds are there, or the
+      list says *file lost* and LastError `SOUNDS_MISSING`; *Upload
+      again* on the row fills it in with its number.
 - [ ] With the alarm sound's file lost (or chosen and then the file
       removed by hand on a test system): `Alarm` = 1 plays the built-in
       slow whoop everywhere, Player LastError `ALARM_SOUND_NOT_FOUND`.

@@ -1202,7 +1202,7 @@ MAX_SOUNDS_TOTAL_BYTES = 3 * 1024 * 1024
 # "SSB1 <generation> <index> <count> " and its piece; the bank is a header
 # line ({"g", "n", "p", "sha256"}) and the packed registry. The seventh
 # store held the sounds before 1.1.25 and is emptied: sounds are files
-# (SOUND_DIR).
+# (SOUND_DIRS).
 # ---------------------------------------------------------------------------
 
 STORE_BANKS = (("PersistedRegistry", "PersistedPlayers", "PersistedStations"),
@@ -1320,49 +1320,87 @@ def sb_load(get):
 
 # ---------------------------------------------------------------------------
 # Sound files. Uploaded sounds are kept as files, not in the stores (a
-# store keeps 10,000 bytes): /tmp on the HomeServer is an ext4 disk (not a
-# RAM disk, no clean-up rules) where a module may write, and a file there
-# survived a restart and an OS reboot (the same Matter diagnostics). Not
-# known: a firmware update. The registry keeps each sound's name, number,
-# size and SHA-256; a file that is gone or changed makes the sound
-# "missing" (it keeps its number and its place in the Alarm section until
-# it is uploaded again under the same name, or removed).
+# store keeps 10,000 bytes). On the owner's HomeServer a hidden file
+# directly in /tmp (the Matter diagnostics' marker) survived a restart and
+# an OS reboot, but the Admin 1.1.25 files in /tmp/gira-sonos-admin/sounds
+# were all gone after a restart: what removes what is not known (a start
+# script that empties /tmp/* would spare only hidden names). So every
+# sound is written, under a hidden name in a hidden directory, to each of
+# SOUND_DIRS that takes it - /var/tmp (Debian does not empty it at boot),
+# /tmp and the module's home directory - and read from the first copy
+# whose size and SHA-256 match; a copy that is gone is written again from
+# another. The debug page counts, per directory, the copies found at the
+# start. The registry keeps each sound's name, number, size and SHA-256;
+# with no copy left the sound is "missing" (it keeps its number and its
+# place in the Alarm section until it is uploaded again, or removed).
 # ---------------------------------------------------------------------------
 
-SOUND_DIR = "/tmp/gira-sonos-admin/sounds"
+SOUND_DIRS = ("/var/tmp/.gira-sonos-admin", "/tmp/.gira-sonos-admin", "~/.gira-sonos-admin")
+SOUND_DIR_OLD = "/tmp/gira-sonos-admin/sounds"      # 1.1.25 and 1.1.26: read, then moved
 SOUND_FILE_MAX = 4 * 1024 * 1024        # read limit (sounds of the old 2 MB limit included)
 
 
-def _sound_file(sid):
-    return os.path.join(SOUND_DIR, re.sub(r"[^A-Za-z0-9_-]", "_", str(sid))[:80] + ".snd")
+def _sound_dirs():
+    """The directories a sound is written to, in the order they are read."""
+    out = []
+    for d in SOUND_DIRS:
+        if d.startswith("~"):
+            home = os.environ.get("HOME") or ""
+            if not home or home == "/":
+                continue
+            d = os.path.join(home, d[2:])
+        if d not in out:
+            out.append(d)
+    return out
+
+
+def _sound_name(sid):
+    return ".snd-" + re.sub(r"[^A-Za-z0-9_-]", "_", str(sid))[:80]
+
+
+def _sound_file(sid, directory=None):
+    """The path of a sound's copy in ``directory`` (the first one)."""
+    return os.path.join(directory or _sound_dirs()[0], _sound_name(sid))
+
+
+def _old_sound_file(sid):
+    return os.path.join(SOUND_DIR_OLD, re.sub(r"[^A-Za-z0-9_-]", "_", str(sid))[:80] + ".snd")
 
 
 def _write_sound_file(sid, data):
-    """Write the file whole or not at all (temporary file, fsync,
-    rename). Raises OSError."""
-    os.makedirs(SOUND_DIR, mode=0o700, exist_ok=True)
-    path = _sound_file(sid)
-    tmp = path + ".tmp"
-    with open(tmp, "wb") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
-    try:
-        fd = os.open(SOUND_DIR, os.O_RDONLY)
+    """Write a copy into every directory that takes it, each whole or not
+    at all (temporary file, fsync, rename). Returns how many; raises the
+    last OSError when none did."""
+    done, last = 0, None
+    for d in _sound_dirs():
         try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    except OSError:
-        pass
+            os.makedirs(d, exist_ok=True)
+            path = _sound_file(sid, d)
+            tmp = path + ".tmp"
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+            try:
+                fd = os.open(d, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+            done += 1
+        except OSError as exc:
+            last = exc
+    if not done:
+        raise last or OSError("no directory to write to")
+    return done
 
 
-def _read_sound_file(sid, size, sha256):
-    """The file's bytes when it is there with that size and digest,
-    else None."""
+def _read_one(path, size, sha256):
     try:
-        with open(_sound_file(sid), "rb") as fh:
+        with open(path, "rb") as fh:
             data = fh.read(SOUND_FILE_MAX + 1)
     except OSError:
         return None
@@ -1371,12 +1409,35 @@ def _read_sound_file(sid, size, sha256):
     return data
 
 
+def _read_sound_file(sid, size, sha256, found=None):
+    """The bytes of the first copy with that size and digest, or None.
+    ``found``: a dict counting the good copies per directory; with it,
+    the result is (data, every directory held a good copy)."""
+    data, complete = None, True
+    for d in _sound_dirs():
+        one = _read_one(_sound_file(sid, d), size, sha256)
+        if one is None:
+            complete = False
+        else:
+            if found is not None:
+                found[d] = found.get(d, 0) + 1
+            data = data if data is not None else one
+        if data is not None and found is None:
+            return data
+    if data is None:
+        data = _read_one(_old_sound_file(sid), size, sha256)
+        if data is not None and found is not None:
+            found[SOUND_DIR_OLD] = found.get(SOUND_DIR_OLD, 0) + 1
+    return (data, complete) if found is not None else data
+
+
 def _remove_sound_file(sid):
-    for path in (_sound_file(sid), _sound_file(sid) + ".tmp"):
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+    for path in [_sound_file(sid, d) for d in _sound_dirs()] + [_old_sound_file(sid)]:
+        for p in (path, path + ".tmp"):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -2724,6 +2785,9 @@ section { scroll-margin-top: 48px; }
 .pill.blk-many { border-color: #d08000; background: #fff4e0; color: #7a4a00; }
 .player-card .pc-blocks { margin-top: 4px; font-size: 11px; color: #505050; }
 .snd-lost { color: #c0392b; font-weight: bold; }
+.btn-like { display: inline-block; cursor: pointer; padding: 4px 10px; border-radius: 14px; background: #505050; color: #fff; font-size: 12px; white-space: nowrap; vertical-align: middle; }
+#sounds td:last-child { white-space: nowrap; }
+.btn-like:hover { background: #303030; }
 .player-card .pc-blocks > span + span::before { content: " \00b7  "; color: #a0a0a0; }
 .blk-unmatched { margin-top: 8px; color: #7a4a00; }
 .blk-unmatched ul { margin: 4px 0; padding-left: 18px; }
@@ -3001,7 +3065,7 @@ input.num { width: 64px; font-weight: bold; }
   <section id="sounds-section">
     <h2>Sounds</h2>
     <p class="muted">Notification clips (doorbell, alarm, …) the Sonos Player block can play via the <code>PlaySound</code> input. Upload an MP3/WAV/AAC/OGG/FLAC, write the row&apos;s <strong>#</strong> into <code>PlaySound</code> on a Player block — the player snapshots its current state, plays the clip, then restores what was playing (preset, queue position, volume, mute).</p>
-    <p class="muted">Upload MP3 (64 kbit/s mono is plenty for speech and alarm tones), up to 1 MB per sound and 3 MB together. The files are kept on the HomeServer&apos;s disk (/tmp), which survives a restart; after a firmware update they may be gone: the list then says so, and the alarm plays the built-in slow whoop until you upload them again. The built-in slow whoop (#900) needs no file.</p>
+    <p class="muted">Upload MP3 (64 kbit/s mono is plenty for speech and alarm tones), up to 1 MB per sound and 3 MB together. The files are kept on the HomeServer&apos;s disk, in three places (/var/tmp, /tmp and the module&apos;s home directory); a copy that is gone is made again from another. Should all copies be gone, the list says so: <em>Upload again</em> on that row restores it with its number, and meanwhile the alarm plays the built-in slow whoop. The built-in slow whoop (#900) needs no file.</p>
     <p id="snd-usage" class="muted"></p>
     <div class="tscroll"><table id="sounds">
       <thead><tr>
@@ -3542,12 +3606,14 @@ async function refreshSounds() {
       '<td><code>' + esc(s.filename) + '</code></td>' +
       '<td>' + (s.missing ? '<span class="snd-lost" title="The file was lost at a restart. Upload it again under this name: it keeps its number and its place in the Alarm section.">file lost</span>'
                 : builtin ? 'built in' : fmtSize(s.size)) + '</td>' +
-      '<td>' + (builtin ? '' : '<button class="danger small" title="Remove" data-del-sound="' + esc(s.id) + '" aria-label="Remove">&times;</button>') + '</td>';
+      '<td>' + (s.missing ? '<label class="btn-like small" title="Choose the file again: it keeps this number and its place in the Alarm section">Upload again' +
+                '<input type="file" accept="audio/*" data-restore-sound="' + esc(s.id) + '" data-restore-name="' + esc(s.name) + '" hidden></label> ' : '') +
+      (builtin ? '' : '<button class="danger small" title="Remove" data-del-sound="' + esc(s.id) + '" aria-label="Remove">&times;</button>') + '</td>';
     tbody.appendChild(tr);
   }
   if (r.missing) {
     usage.textContent = usage.textContent.replace(/\.?$/, '. ') + r.missing + (r.missing === 1 ? ' sound was' : ' sounds were') +
-      ' lost at a restart: upload the file again under the same name.';
+      ' lost at a restart: use Upload again on its row.';
     usage.style.color = '#c0392b';
   }
   if (!(r.sounds || []).length) {
@@ -4212,6 +4278,27 @@ function fileToBase64(file) {
     r.readAsDataURL(file);
   });
 }
+// "Upload again" on a row whose file was lost: that sound, same number.
+document.addEventListener('change', async (ev) => {
+  const inp = ev.target;
+  if (!inp || !inp.dataset || !inp.dataset.restoreSound) return;
+  const file = inp.files && inp.files[0];
+  if (!file) return;
+  if (_soundMaxBytes && file.size > _soundMaxBytes) {
+    inp.value = '';
+    return toast('file is ' + fmtSize(file.size) + ', the limit is ' + fmtSize(_soundMaxBytes), true);
+  }
+  const stateEl = document.getElementById('snd-state');
+  stateEl.textContent = 'Uploading ' + fmtSize(file.size) + '...';
+  try {
+    const data_b64 = await fileToBase64(file);
+    await api('POST', '/api/sounds', {name: inp.dataset.restoreName, filename: file.name,
+                                      mime: file.type || '', data_b64, restoreId: inp.dataset.restoreSound});
+    stateEl.textContent = 'Restored';
+    setTimeout(() => { stateEl.textContent = ''; }, 2000);
+    refreshSounds();
+  } catch (e) { stateEl.textContent = ''; inp.value = ''; toast(e.message, true); }
+});
 document.getElementById('snd-upload').addEventListener('click', guarded(async () => {
   const name = document.getElementById('snd-name').value.trim();
   const fileInput = document.getElementById('snd-file');
@@ -5336,6 +5423,7 @@ class LogicModule:
         self._sb_problems = []
         self._spare_dirty = False
         self._sound_files_failed = False
+        self._sound_copies = ""
         # True while the stores must not be written: during on_init
         # until they have been read (an early discovery or UI request
         # would otherwise overwrite the saved registry with an empty
@@ -6200,6 +6288,7 @@ class LogicModule:
             # (PersistedSounds before 1.1.25, or an envelope of the build
             # that bundled them) are moved into files.
             to_write = []
+            found = {}
             records = list(sounds_meta) if isinstance(sounds_meta, list) else []
             if isinstance(legacy_sounds, list):
                 records += [r for r in legacy_sounds if isinstance(r, dict) and r.get("data_b64")]
@@ -6227,20 +6316,33 @@ class LogicModule:
                     except (TypeError, ValueError):
                         size = 0
                     sha = m.get("sha256") if isinstance(m.get("sha256"), str) else ""
-                    data = _read_sound_file(rec["id"], size, sha) if sha else None
+                    data, complete = _read_sound_file(rec["id"], size, sha, found) if sha else (None, False)
                     rec.update(size=size, sha256=sha, _data=data or b"")
                     if data is None:
                         rec["missing"] = True
+                    elif not complete:
+                        to_write.append((rec["id"], data))      # a copy is gone: again
                 _sounds[rec["id"]] = rec
             # Libraries saved before stable numbers existed get them now,
             # in the alphabetical order they were numbered by until then.
             for reg in (_stations, _groups, _sounds):
                 _assign_nums(reg)
-        # Sounds moved out of the old store into files (once).
+        # Sounds moved out of the old store into files (once), and copies
+        # that were gone written again from another.
         self._sound_files_failed = False
+        n_sounds = sum(1 for r in _sounds.values() if r.get("source") != "builtin")
+        self._sound_copies = "%d sound%s; copies found: %s" % (
+            n_sounds, "" if n_sounds == 1 else "s",
+            ", ".join("%s %d" % (d, found.get(d, 0)) for d in _sound_dirs() + (
+                [SOUND_DIR_OLD] if found.get(SOUND_DIR_OLD) else [])))
         for sid, data in to_write:
             try:
                 _write_sound_file(sid, data)
+                for path in (_old_sound_file(sid),):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
             except OSError as exc:
                 self._sound_files_failed = True
                 try:
@@ -6410,6 +6512,11 @@ class LogicModule:
 
     def _check_sounds(self):
         """SOUNDS_MISSING while a sound's file is gone (node context)."""
+        if self.debug is not None and getattr(self, "_sound_copies", ""):
+            try:
+                self.debug.set("Sound files at start", self._sound_copies[:300])
+            except Exception:  # noqa: BLE001
+                pass
         n = _missing_sound_count()
         if n:
             self._write_error("SOUNDS_MISSING: %d sound%s lost at a restart; upload %s again"
@@ -7155,11 +7262,18 @@ class LogicModule:
         # to plain characters (the id in the path keeps it unique).
         filename = re.sub(r"[^A-Za-z0-9._ -]", "_", filename)[:80] or "sound"
         sha = hashlib.sha256(data).hexdigest()
+        restore = body.get("restoreId") or ""
         with _registry_lock:
-            # A sound whose file was lost, uploaded again under its name,
-            # keeps its id and number (and its place in the Alarm section).
-            lost = next((r for r in _sounds.values() if r.get("missing")
-                         and (r.get("name") or "").lower() == name.lower()), None)
+            # A sound whose file was lost, uploaded again (its row's
+            # "Upload again", or under its name), keeps its id and number
+            # (and its place in the Alarm section).
+            if restore:
+                lost = _sounds.get(restore)
+                if lost is None or not lost.get("missing") or lost.get("_writing"):
+                    raise ValueError("that sound is not missing (reload the page)")
+            else:
+                lost = next((r for r in _sounds.values() if r.get("missing") and not r.get("_writing")
+                             and (r.get("name") or "").lower() == name.lower()), None)
             used = _uploaded_sound_bytes()
             if used + len(data) > MAX_SOUNDS_TOTAL_BYTES:
                 raise ValueError(

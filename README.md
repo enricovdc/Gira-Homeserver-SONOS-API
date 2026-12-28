@@ -118,9 +118,10 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
   On S1 hardware (no AudioClip service) it falls back to a snapshot /
   play / restore cycle. Library starts empty; drop in any MP3 / WAV /
   AAC / M4A / OGG / FLAC (checked by file content) up to 1 MB per
-  clip, 3 MB in total, kept as files on the HomeServer's disk (a
-  sound whose file is lost, e.g. after a firmware update, says so and
-  is filled in again by uploading it under the same name). A slow
+  clip, 3 MB in total, kept as files on the HomeServer's disk, a copy
+  in each of three places (a sound with no copy left, e.g. after a
+  firmware update, says so; *Upload again* on its row restores it with
+  its number). A slow
   whoop is built in (#900): the alarm plays it when the chosen sound's
   file is missing.
 - **Evacuation alarm.** One KNX group address on the `Alarm` input of
@@ -196,7 +197,7 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
 │   ├── test-message-nl.mp3              gong + "dit is een test"
 │   └── *-nl-en.mp3                      the same three, Dutch then English
 ├── tests/
-│   └── test_logic_modules.py    469 unit tests with a stubbed framework
+│   └── test_logic_modules.py    472 unit tests with a stubbed framework
 └── dist/
     ├── 22000_sonos_player.hslz  deployable archive (committed)
     ├── 22001_sonos_admin.hslz
@@ -248,7 +249,7 @@ on a machine that has the SDK.
 python3 tests/test_logic_modules.py
 ```
 
-469 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
+472 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
 URI normalisation, play-mode composition, transport-actions parsing,
 iso-8859-15 encoding), the
 `LogicModule` IO contract (string outputs are bytes, numeric outputs
