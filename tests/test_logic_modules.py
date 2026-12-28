@@ -9865,6 +9865,123 @@ class TestAlarm(unittest.TestCase):
         self.assertEqual(sp.state, "STOPPED")
         self.assertNotIn("Play", sp.actions()[-2:])
 
+    # --- after an alarm or drill: silent, or play on -------------------
+
+    def _resume_press(self, lm):
+        lm.on_calc(make_player_inputs(host=self.SPEC, AlarmResume=StubSlot(1, changed=True)))
+
+    def test_after_an_alarm_the_admin_can_let_the_music_play_on(self):
+        self._drill_and_test_sounds()
+        for after, kind in (("resume", 1), ("resume", 2), ("silent", 1)):
+            with self.subTest(after=after, kind=kind):
+                with self.admin._registry_lock:
+                    self.admin._player_defaults["alarmAfter"] = after
+                fw, lm, sp = self._block(self._playing_queue())
+                lm._alarm_input(1, kind)
+                lm._alarm_input(0, kind)
+                if after == "resume":
+                    self.assertEqual((sp.uri, sp.track, sp.rel, sp.state, sp.volume),
+                                     (self.QUEUE, 4, "0:01:23", "PLAYING", 20))
+                else:       # the queue back without playing (AlarmResume plays it on)
+                    self.assertEqual((sp.uri, sp.state, sp.volume), (self.QUEUE, "STOPPED", 20))
+        with self.admin._registry_lock:
+            self.admin._player_defaults["alarmAfter"] = "silent"
+
+    def test_alarm_resume_plays_on_what_was_playing(self):
+        """Left silent after the alarm: a 1 on AlarmResume (a button)
+        brings the music back as after a test message - the source, the
+        track and position in a queue - at the volume already restored."""
+        fw, lm, sp = self._block(self._playing_queue())
+        lm._alarm_input(1)
+        lm._alarm_input(0)
+        self.assertEqual((sp.state, sp.track), ("STOPPED", 1))     # the queue back, from the start
+        sp.volume = 25                                             # turned up after the alarm
+        sp.calls.clear()
+        self._resume_press(lm)
+        self.assertEqual((sp.uri, sp.track, sp.rel, sp.state, sp.volume),
+                         (self.QUEUE, 4, "0:01:23", "PLAYING", 25))
+        self.assertNotIn("SetVolume", sp.actions())
+        self.assertEqual(fw._debug.fields["Alarm"], "off (played on)")
+        # Once: a second press does nothing.
+        sp.state, sp.calls[:] = "STOPPED", []
+        self._resume_press(lm)
+        self.assertEqual(sp.changes(), [])
+        self.assertEqual(fw._debug.fields["Alarm"], "off (nothing to play on)")
+
+    def test_alarm_resume_brings_a_group_member_back(self):
+        fw, lm, sp = self._block(_FakeSpeaker(uri="x-rincon:RINCON_MASTER", meta="", state="PLAYING"))
+        lm._alarm_input(1)
+        lm._alarm_input(0)
+        self.assertEqual(sp.uri, "x-rincon-queue:RINCON_AL1#0")
+        self._resume_press(lm)
+        self.assertEqual(sp.uri, "x-rincon:RINCON_MASTER")
+        self.assertNotIn("Play", sp.actions()[-2:])
+
+    def test_alarm_resume_is_ignored_during_an_alarm_and_after_a_day(self):
+        fw, lm, sp = self._block(self._playing_queue())
+        lm._alarm_input(1)
+        sp.calls.clear()
+        self._resume_press(lm)
+        self.assertNotIn("Play", sp.actions())
+        self.assertEqual(self._path(sp.uri), self.CLIP)
+        lm._alarm_input(0)
+        lm._alarm_resumable = (lm._alarm_resumable[0],
+                               lm._alarm_resumable[1] - self.player.ALARM_RESUME_KEEP_S - 1)
+        sp.calls.clear()
+        self._resume_press(lm)
+        self.assertEqual(sp.changes(), [])
+        # Paused before the alarm: nothing to play on.
+        fw, lm, sp = self._block(self._playing_queue())
+        sp.state = "PAUSED_PLAYBACK"
+        lm._alarm_input(1)
+        lm._alarm_input(0)
+        self.assertIsNone(lm._alarm_resumable)
+        # A new alarm replaces what could be played on.
+        fw, lm, sp = self._block(self._playing_queue())
+        lm._alarm_input(1)
+        lm._alarm_input(0)
+        self.assertIsNotNone(lm._alarm_resumable)
+        lm._alarm_input(1)
+        self.assertIsNone(lm._alarm_resumable)
+
+    def test_alarm_resume_while_the_speaker_is_still_being_put_back(self):
+        sp = self._playing_queue()
+        fw, lm, sp = self._block(sp)
+        lm._alarm_input(1)
+        sp.down = True
+        lm._alarm_input(0)
+        self.assertIsNotNone(lm._alarm_restore)          # waiting for the speaker
+        self._resume_press(lm)
+        self.assertTrue(lm._alarm_resume_wanted)
+        sp.down = False
+        lm._alarm_on_timer()
+        self.assertEqual((sp.uri, sp.track, sp.state, sp.volume), (self.QUEUE, 4, "PLAYING", 20))
+        self.assertIsNone(lm._alarm_restore)
+        self.assertFalse(lm._alarm_resume_wanted)
+
+    def test_admin_alarm_after_setting(self):
+        adm = self.admin
+        lm = adm.LogicModule(StubFramework())
+        lm._sync_async = lambda: None
+        self.assertEqual(adm._player_defaults["alarmAfter"], "silent")
+        self.assertEqual(adm.get_alarm_settings()["after"], "silent")
+        self.assertEqual(adm.get_alarm_settings(None, "test")["after"], "resume")
+        with self.assertRaises(ValueError):
+            lm.api_set_player_defaults({"alarmAfter": "loud", "alarmVolume": 90})
+        self.assertEqual(adm._player_defaults["alarmVolume"], 60)          # nothing applied
+        lm.api_set_player_defaults({"alarmAfter": "resume"})
+        self.assertEqual(adm.get_alarm_settings(None, "drill")["after"], "resume")
+        fw = StubFramework()
+        lm2 = adm.LogicModule(fw)
+        lm2._persist()
+        self.assertEqual(saved_registry(adm, fw.stores)["defaults"]["alarmAfter"], "resume")
+        with adm._registry_lock:
+            adm._player_defaults["alarmAfter"] = "silent"
+        lm2._load_persisted(_HsStore(fw.stores))
+        self.assertEqual(adm._player_defaults["alarmAfter"], "resume")
+        with adm._registry_lock:
+            adm._player_defaults["alarmAfter"] = "silent"
+
     def test_a_restart_remembers_whether_it_was_only_a_test(self):
         self._drill_and_test_sounds()
         fw, lm, sp = self._block(self._playing_queue())
@@ -9967,7 +10084,7 @@ class TestAlarm(unittest.TestCase):
         lm._sync_async = lambda: None
         get = adm.get_alarm_settings
         self.assertEqual(get(self.SPEC), {"volume": 60, "soundId": "snd_w", "fallback": False,
-                                          "soundIndex": 1, "soundName": "Slow whoop"})
+                                          "soundIndex": 1, "soundName": "Slow whoop", "after": "silent"})
         lm.api_set_player_defaults({"alarmVolume": 150})
         self.assertEqual(get(self.SPEC)["volume"], 100)
         lm.api_set_player_defaults({"alarmVolume": 0})
@@ -10032,8 +10149,8 @@ class TestAlarm(unittest.TestCase):
         order, and wiring of an updated block must not shift."""
         cfg = json.loads((ROOT / "projects" / "sonos_player_hsl3" / "config.json").read_text())
         mod = cfg["module"]
-        self.assertEqual([i["identifier"] for i in mod["inputs"][-4:]],
-                         ["VolStep", "Alarm", "AlarmDrill", "AlarmTest"])
+        self.assertEqual([i["identifier"] for i in mod["inputs"][-5:]],
+                         ["VolStep", "Alarm", "AlarmDrill", "AlarmTest", "AlarmResume"])
         self.assertEqual([key for _m, key, _k in self.player.ALARM_INPUTS],
                          ["Alarm", "AlarmDrill", "AlarmTest"])
         self.assertEqual(mod["outputs"][-1]["identifier"], "AlarmActive")

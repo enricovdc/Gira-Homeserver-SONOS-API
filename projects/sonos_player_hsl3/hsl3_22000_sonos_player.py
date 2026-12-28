@@ -744,13 +744,16 @@ ALARM_KINDS = dict((mode, kind) for mode, _key, kind in ALARM_INPUTS)
 # continues; after an alarm or a drill (also one during a test) the
 # speaker stays silent.
 ALARM_RESUME_MODE = 3
+# A speaker left silent after an alarm or drill plays its music on at a
+# 1 on AlarmResume, this long after the alarm ended (memory only).
+ALARM_RESUME_KEEP_S = 24 * 3600
 # Commands the block ignores while the alarm is on.
 _ALARM_LOCKED_INPUTS = (
     "Play", "Pause", "PlayPause", "Stop", "Next", "Prev", "NextPrev",
     "SetVolume", "VolUp", "VolDown", "VolUpDown", "SetMute", "MuteToggle",
     "SetShuffle", "SetRepeat", "StartRadio", "StartRadioName",
     "PresetNextPrev", "GroupPreset", "GroupPresetName", "Ungroup",
-    "PlaySound",
+    "PlaySound", "AlarmResume",
 )
 
 
@@ -1796,6 +1799,11 @@ class LogicModule:
         self._alarm_flags = dict((mode, False) for mode in ALARM_KINDS)
         self._alarm_mode = 0
         self._alarm_worst = 0
+        # (state from before, monotonic time it was left silent): what a
+        # 1 on AlarmResume plays on; _alarm_resume_wanted: AlarmResume
+        # came while the speaker was still being put back.
+        self._alarm_resumable = None
+        self._alarm_resume_wanted = False
         self._alarm_on = False
         self._alarm_gen = 0
         self._alarm_restore = None
@@ -1951,6 +1959,10 @@ class LogicModule:
             if ignored and self.debug is not None:
                 self.debug.inc("Commands ignored (alarm)", ignored)
             return
+
+        resume = _slot(inputs, "AlarmResume")
+        if resume is not None and resume.changed and _number(resume.value):
+            self._alarm_resume_request()
 
         # Edge-triggered controls.
         if inputs["Play"].changed and inputs["Play"].value != 0:
@@ -3499,6 +3511,8 @@ class LogicModule:
         self._alarm_restore_tries = 0
         self._set_out("AlarmActive", 0)
         if on:
+            self._alarm_resumable = None
+            self._alarm_resume_wanted = False
             worst = min(self._alarm_worst or want, want)
             if worst != self._alarm_worst:
                 self._alarm_worst = worst
@@ -3814,8 +3828,15 @@ class LogicModule:
         def current():
             return gen == self._alarm_gen and not self._alarm_on
 
-        # Only test messages since the state was kept: the music goes on.
-        resume = self._alarm_worst == ALARM_RESUME_MODE
+        # Only test messages since the state was kept, the Admin's "play on
+        # after an alarm or drill", or AlarmResume pressed meanwhile: the
+        # music goes on.
+        worst = self._alarm_worst
+        resume = worst == ALARM_RESUME_MODE or self._alarm_resume_wanted
+        if not resume and worst:
+            cfg = _admin_alarm_settings(self._host_spec, self._host,
+                                        ALARM_KINDS.get(worst, "alarm")) or {}
+            resume = cfg.get("after") == "resume"
         ok, body, err = self._soap("AVTransport", "GetMediaInfo", ENV_GET_MEDIA)
         if not ok and err in self._ALARM_DOWN:
             return
@@ -3875,7 +3896,41 @@ class LogicModule:
             if ok:
                 self.fw.run_in_context(self._mark_state, ("TRANSITIONING",))
         if current():
-            self.fw.run_in_context(self._alarm_restored, (gen,))
+            self.fw.run_in_context(self._alarm_restored, (gen, None if resume else snap))
+
+    def _alarm_resume_request(self):
+        """A 1 on AlarmResume (node context): play on what was playing
+        before the last alarm or drill that left the speaker silent."""
+        if self._alarm_restore is not None:
+            # Still being put back: play on when that is done.
+            self._alarm_resume_wanted = True
+            self._alarm_kick()
+            return
+        kept, self._alarm_resumable = self._alarm_resumable, None
+        if not kept or time.monotonic() - kept[1] > ALARM_RESUME_KEEP_S:
+            self._debug_alarm("off (nothing to play on)")
+            return
+        snap = kept[0]
+        self._run_detached(lambda: self._alarm_resume_later(snap))
+
+    def _alarm_resume_later(self, snap):
+        """Worker: the source from before the alarm back (track and
+        position, the group) and Play, as after a test message. Volume
+        and mute were put back when the alarm ended."""
+        if self._alarm_on or not self._alarm_host():
+            return
+        ok, body, err = self._soap("AVTransport", "GetMediaInfo", ENV_GET_MEDIA)
+        if not ok and err in self._ALARM_DOWN:
+            self.fw.run_in_context(self._write_error, (err,))
+            return
+        uri = unescape_xml(extract_response_field(body, "CurrentURI") or "") if ok else ""
+        done, playable = self._alarm_resume_source(snap, uri, ok)
+        if done and playable and not self._alarm_on and snap.get("state") in ("PLAYING", "TRANSITIONING"):
+            ok, _b, _err = self._soap("AVTransport", "Play", ENV_PLAY)
+            if ok:
+                self.fw.run_in_context(self._mark_state, ("TRANSITIONING",))
+        if done:
+            self.fw.run_in_context(self._debug_alarm, ("off (played on)",))
 
     def _alarm_resume_source(self, snap, uri, uri_known):
         """After test messages (worker thread): the source from before
@@ -3931,12 +3986,17 @@ class LogicModule:
         if rel and rel not in ("0:00:00", "NOT_IMPLEMENTED"):
             self._soap("AVTransport", "Seek", ENV_SEEK_REL_TIME.format(pos=rel))
 
-    def _alarm_restored(self, gen):
+    def _alarm_restored(self, gen, silent_snap=None):
         if gen != self._alarm_gen or self._alarm_on:
             return          # on again meanwhile: keep the state from before
         self._alarm_restore = None
         self._alarm_restore_tries = 0
         self._alarm_worst = 0
+        self._alarm_resume_wanted = False
+        # Left silent: what AlarmResume can play on (if it was playing).
+        self._alarm_resumable = None
+        if silent_snap and silent_snap.get("state") in ("PLAYING", "TRANSITIONING"):
+            self._alarm_resumable = (dict(silent_snap), time.monotonic())
         self._persist_alarm()
         self._debug_alarm("off")
 

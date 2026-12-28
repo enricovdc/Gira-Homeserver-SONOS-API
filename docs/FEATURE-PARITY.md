@@ -2,8 +2,8 @@
 
 Every user-facing function the integration exposes, and where it lives
 in the HSL3 modules. Refreshed against the modules shipped in this
-repo: **LBS 22000 Sonos Player** v1.1.18 with 28 inputs / 29 outputs
-and two retentive stores, **LBS 22001 Sonos Admin** v1.1.25 with 8
+repo: **LBS 22000 Sonos Player** v1.1.19 with 29 inputs / 29 outputs
+and two retentive stores, **LBS 22001 Sonos Admin** v1.1.26 with 8
 inputs / 8 outputs (the registry in two banks of three stores, sounds
 as files), and **LBS 22002 Sonos Sound Enhancement** v1.1.11
 (optional companion) with 16 inputs / 20 outputs and no persistent
@@ -43,7 +43,7 @@ as in the Sonos app. Volume and mute stay on this player.
 | Play notification sound | `PlaySound` (E23) | Equivalent to Home Assistant's Sonos `announce: true`. Plays a clip from the Admin Sounds library. Primary path is `AudioClip.LoadAudioClip` (S2); falls back to snapshot/restore on S1. |
 | Force UPnP re-subscribe | `Resubscribe` (E24) | Rising edge clears SIDs + re-subscribes |
 | Evacuation alarm | `Alarm` (E26) | 1 = on: `_alarm_input` → checks on their own thread every `ALARM_CHECK_S` (5 s) and on every NOTIFY (`_alarm_enforce`): `BecomeCoordinatorOfStandaloneGroup`, `SetAVTransportURI` + `Play` of the Admin's alarm sound when it is not playing, `SetMute 0`, `SetVolume` to the alarm volume. Every other input is ignored meanwhile. 0 = off: `_alarm_finish` stops the sound, puts the old source back without `Play` (own queue for a group join / TV / line-in), restores volume + mute. |
-| Evacuation drill, test message | `AlarmDrill` (E27), `AlarmTest` (E28) | The same, with the drill or test sound (after test messages alone the music goes on: source, queue track and position, group, then Play after volume and mute); `_alarm_apply` picks the input that wins (`ALARM_INPUTS`: alarm, drill, test) and switches the sound with a new generation, keeping the state from before the first. |
+| Evacuation drill, test message | `AlarmDrill` (E27), `AlarmTest` (E28), `AlarmResume` (E29) | The same, with the drill or test sound (after test messages alone the music goes on: source, queue track and position, group, then Play after volume and mute; after an alarm or drill too when the Admin's `alarmAfter` is `resume`, else at a 1 on `AlarmResume` within a day); `_alarm_apply` picks the input that wins (`ALARM_INPUTS`: alarm, drill, test) and switches the sound with a new generation, keeping the state from before the first. |
 
 ## Status / observability (LBS 22000 outputs)
 

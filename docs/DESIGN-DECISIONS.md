@@ -689,6 +689,18 @@ Wi-Fi and can be switched off. The help and the Admin page say so.
   also one that came during a test, the speaker stays silent as
   before: the building is being evacuated. A state kept by an older
   version has no record of what sounded and counts as an alarm.
+- **After an alarm or drill: silent, or play on.** Whether the music
+  should come back after a real alarm or a drill is the site's choice:
+  the Admin's `alarmAfter` (`silent`, the default, or `resume`) applies
+  to both (`get_alarm_settings` returns it as `after`; a test is always
+  `resume`). Left silent, a speaker keeps the state from before in
+  memory for a day: a 1 on `AlarmResume` (E29, a button on one GA for
+  every Player block) plays it on the same way - source, queue track
+  and position, group, Play - at the volume it has now (volume and mute
+  came back when the alarm ended). Once; ignored while an alarm input
+  is on; a new alarm replaces it. Pressed while the speaker is still
+  being put back (it did not answer yet), the put-back plays on when it
+  gets through. Memory only: not across a restart.
 - **Spoken messages.** `make_slow_whoop.py --speech` puts a spoken
   message after three whoops, in one file the Player repeats (whoops,
   0.6 s, the words, 1 s). The words are levelled like a public address

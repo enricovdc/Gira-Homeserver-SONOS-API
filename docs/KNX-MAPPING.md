@@ -89,6 +89,7 @@ KNX group address whose flipping drives the action.
 | 0/7/1 | 1.005 | `Alarm` | 1 = alarm on, 0 = off. **One GA to the `Alarm` input of every Player block.** While 1, the speaker leaves its group, is unmuted, gets the alarm volume and plays the alarm sound over and over (sound and volume in the Admin's Alarm section); every other input is ignored. Every few seconds the block puts right what changed (clip ended, paused or turned down in the app, grouped). At 0 the sound stops and source, volume and mute go back to what they were, without playing. Set the GA to read at start (or retentive) so an alarm still on at a HomeServer start sounds at once. |
 | 0/7/3 | 1.005 | `AlarmDrill` | 1 = evacuation drill. Like `Alarm`, with the drill sound (none chosen: the alarm sound). |
 | 0/7/4 | 1.005 | `AlarmTest` | 1 = test message, e.g. while the installation is being tested. Like `Alarm`, with the test sound (none chosen: stopped and muted). Afterwards the music that was playing goes on, unless an alarm or drill came in between. |
+| 0/7/5 | 1.017 | `AlarmResume` | 1 = play the music on after an alarm or drill that left the speakers silent (a button; all Player blocks on the same GA). Not needed when the Admin's *After an alarm or drill* is set to play on. |
 
 `Alarm` wins over `AlarmDrill`, `AlarmDrill` over `AlarmTest`: a real
 alarm during a test plays the alarm sound at once, and when it ends a

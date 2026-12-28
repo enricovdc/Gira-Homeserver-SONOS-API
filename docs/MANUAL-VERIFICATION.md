@@ -579,6 +579,12 @@ interface) and tell the people in the building first.
       back, at the old volume (never a moment at the alarm volume). A
       room that was paused stays paused.
 - [ ] `AlarmDrill` = 1 with no drill sound chosen: the alarm sound.
+- [ ] Music playing (a playlist half-way, a radio station, a group),
+      `Alarm` = 1, then 0: silent. `AlarmResume` = 1 on the shared GA:
+      the playlist at the same track and position, the radio, the group
+      back, at the volume the rooms have now. Then *After an alarm or
+      drill* set to play on: the same happens by itself when `Alarm`
+      goes back to 0.
 - [ ] Every speaker model in the building plays the MP3 alarm sounds
       (64 kbit/s mono, 44.1 kHz), and the loop has no extra gap.
 - [ ] After the update to Admin 1.1.25: the debug page shows *Saved

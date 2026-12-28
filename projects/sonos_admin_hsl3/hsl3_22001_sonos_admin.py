@@ -150,7 +150,12 @@ _player_defaults = {
     "alarmVolume":       60,
     "drillSoundId":      "",
     "testSoundId":       "",
+    # After an alarm or a drill: "silent" (the music stays off; a
+    # Player block's AlarmResume input plays it on) or "resume" (the
+    # music that was playing goes on, as after a test message).
+    "alarmAfter":        "silent",
 }
+ALARM_AFTER = ("silent", "resume")
 # The sound settings, by the kind of alarm a Player block asks for.
 ALARM_SOUND_KEYS = (("alarm", "alarmSoundId"), ("drill", "drillSoundId"),
                     ("test", "testSoundId"))
@@ -529,7 +534,8 @@ def _alarm_volume(value, default=ALARM_VOLUME_DEFAULT):
 def get_alarm_settings(spec=None, kind="alarm"):
     """What the Sonos Player block for ``spec`` does while its Alarm
     (kind "alarm"), AlarmDrill ("drill") or AlarmTest ("test") input is
-    1: ``{"volume", "soundId", "soundIndex", "soundName"}``.
+    1: ``{"volume", "soundId", "soundIndex", "soundName", "fallback",
+    "after"}``.
     ``soundIndex`` is 0 when no sound is chosen (``soundId`` "") or the
     chosen one no longer exists (``soundId`` set). A drill without a
     sound of its own plays the alarm sound; a test without one has
@@ -560,10 +566,14 @@ def get_alarm_settings(spec=None, kind="alarm"):
                 "soundIndex": int(snd.get("num") or 0) if snd else 0,
                 "soundName":  (snd.get("name") or "") if snd else "",
                 "fallback":   fallback,
+                # What happens afterwards: a test message always lets the
+                # music go on; an alarm or a drill as the Admin says.
+                "after":      "resume" if kind == "test" or
+                              _player_defaults.get("alarmAfter") == "resume" else "silent",
             }
     except Exception:  # noqa: BLE001 — an alarm must never fail on this
         return {"volume": ALARM_VOLUME_DEFAULT, "soundId": "",
-                "soundIndex": 0, "soundName": "", "fallback": False}
+                "soundIndex": 0, "soundName": "", "fallback": False, "after": "silent"}
 
 
 def _norm_mac(mac):
@@ -3013,13 +3023,14 @@ input.num { width: 64px; font-weight: bold; }
   <section id="alarm-section">
     <h2>Alarm</h2>
     <p class="muted">Wire the evacuation alarm to the <code>Alarm</code> input of every Sonos Player block (1 = on, 0 = off). While it is 1 the speaker leaves its group, is unmuted and plays the alarm sound over and over at the alarm volume; music stops and every other command to the block is ignored. When it goes back to 0 the sound stops, volume and mute return to what they were, and the speaker stays silent. With no alarm sound chosen the speakers are only stopped and muted. Set a different volume for one room under <em>Advanced overrides</em> on its player card.</p>
-    <p class="muted"><code>AlarmDrill</code> (evacuation drill) and <code>AlarmTest</code> (test message, for example while the installation is being tested) work the same way with their own sound. The alarm always wins over a drill, a drill over a test: a real alarm during a test plays the alarm sound at once. After test messages alone the music that was playing goes on where it was; after an alarm or a drill (also one during a test) the speakers stay silent.</p>
+    <p class="muted"><code>AlarmDrill</code> (evacuation drill) and <code>AlarmTest</code> (test message, for example while the installation is being tested) work the same way with their own sound. The alarm always wins over a drill, a drill over a test: a real alarm during a test plays the alarm sound at once. After test messages alone the music that was playing goes on where it was. After an alarm or a drill (also one during a test) the speakers stay silent, unless <em>After an alarm or drill</em> says to play on; a 1 on a Player block&apos;s <code>AlarmResume</code> input (a button) plays its music on later, up to a day after.</p>
     <p class="muted"><strong>Not a certified evacuation system</strong> (NEN 2575 / EN 54): Sonos has no backup power, depends on the network and a speaker can be switched off. Use it only in addition to the real installation.</p>
     <div class="grid">
       <label for="al-sound">Alarm sound</label><select id="al-sound"><option value="">None - only stop and mute the speakers</option></select>
       <label for="al-drill">Drill sound</label><select id="al-drill"><option value="">Same as the alarm sound</option></select>
       <label for="al-test">Test sound</label><select id="al-test"><option value="">None - only stop and mute the speakers</option></select>
       <label for="al-vol">Alarm volume (1-100)</label><input id="al-vol" type="number" min="1" max="100" step="1" placeholder="60">
+      <label for="al-after">After an alarm or drill</label><select id="al-after"><option value="silent">Stay silent - the AlarmResume input plays the music on</option><option value="resume">Play the music on, as before the alarm</option></select>
     </div>
     <div class="row">
       <button id="al-save">Save alarm</button>
@@ -3495,7 +3506,8 @@ function renderAlarm() {
   }
   const want = _alarmDefaults.alarmSoundId || '';
   setField('al-vol', _alarmDefaults.alarmVolume || 60);
-  if (!ALARM_SELECTS.some(a => _dirty.has(a[0])) && !_dirty.has('al-vol')) {
+  setField('al-after', _alarmDefaults.alarmAfter || 'silent');
+  if (!ALARM_SELECTS.some(a => _dirty.has(a[0])) && !_dirty.has('al-vol') && !_dirty.has('al-after')) {
     const lost = ALARM_SELECTS.filter(a => a[1] !== 'testSoundId' && (gone(a[1]) ||
       _alarmSounds.some(s => s.missing && s.id === _alarmDefaults[a[1]])));
     document.getElementById('al-state').textContent = lost.length
@@ -4244,6 +4256,7 @@ document.getElementById('al-save').addEventListener('click', guarded(async () =>
     drillSoundId: document.getElementById('al-drill').value,
     testSoundId:  document.getElementById('al-test').value,
     alarmVolume:  parseInt(document.getElementById('al-vol').value, 10) || 0,
+    alarmAfter:   document.getElementById('al-after').value,
   };
   try {
     await api('PUT', '/api/player-defaults', body);
@@ -6173,6 +6186,8 @@ class LogicModule:
                 if "alarmVolume" in defaults_data:
                     _player_defaults["alarmVolume"] = _alarm_volume(
                         defaults_data.get("alarmVolume"))
+                if defaults_data.get("alarmAfter") in ALARM_AFTER:
+                    _player_defaults["alarmAfter"] = defaults_data["alarmAfter"]
             # Remote-access password (salted PBKDF2 hash, never the
             # password itself).
             if isinstance(access_data, dict):
@@ -7049,6 +7064,8 @@ class LogicModule:
                     if kind == "test" and sid == BUILTIN_WHOOP_ID:
                         # A test message must not sound like the alarm.
                         raise ValueError("the slow whoop cannot be the test sound")
+            if "alarmAfter" in body and body["alarmAfter"] not in ALARM_AFTER:
+                raise ValueError("alarmAfter must be one of: " + ", ".join(ALARM_AFTER))
             if "pollInterval" in body:
                 try:
                     _player_defaults["pollInterval"] = max(10, int(body["pollInterval"] or 0) or 60)
@@ -7084,6 +7101,8 @@ class LogicModule:
             for _kind, key in ALARM_SOUND_KEYS:
                 if key in body:
                     _player_defaults[key] = body[key] or ""
+            if "alarmAfter" in body:
+                _player_defaults["alarmAfter"] = body["alarmAfter"]
         self._sync_async()
         return {"ok": True, "defaults": dict(_player_defaults)}
 
