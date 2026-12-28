@@ -1135,10 +1135,15 @@ def get_station_indices(player_spec=None):
 # whatever was playing before (preset, queue position, volume, mute).
 # ---------------------------------------------------------------------------
 
-# Hard cap on uploaded sound size. Retentive stores have a finite
-# budget; 2 MB is plenty for a 10-second clip at decent quality. The
+# Hard cap on uploaded sound size. All uploaded sounds live together in
+# one retentive store, written again in full (base64, a third larger)
+# after every upload, rename or removal - in the node context that every
+# Sonos block of the project shares. After a library of WAV files near
+# the old 8 MB limit (an 11 MB store) was uploaded to a HomeServer, every
+# Sonos block stood still for minutes; that write is the likely cause.
+# 1 MB is a 2-minute MP3 at 64 kbit/s: compress, don't store WAV. The
 # upload form in the web UI shows the limit.
-MAX_SOUND_BYTES = 2 * 1024 * 1024
+MAX_SOUND_BYTES = 1024 * 1024
 # Request bodies: a sound upload is base64 JSON; everything else is a
 # few KB at most (a preset with its music-service metadata). Checked
 # against Content-Length before a byte is read, so nobody - logged in
@@ -1146,10 +1151,18 @@ MAX_SOUND_BYTES = 2 * 1024 * 1024
 JSON_MAX_BYTES = 256 * 1024
 SOUND_UPLOAD_MAX_BYTES = MAX_SOUND_BYTES * 2
 LOGIN_MAX_BYTES = 4096
-# Total budget for all uploaded sounds together. They live base64-encoded
-# in one retentive store; the SDK documents no store size limit, so stay
-# conservative.
-MAX_SOUNDS_TOTAL_BYTES = 8 * 1024 * 1024
+# Total budget for all uploaded sounds together (see MAX_SOUND_BYTES).
+# A library saved under the old 8 MB limit still loads in full; uploads
+# are refused until sounds are removed to below this.
+MAX_SOUNDS_TOTAL_BYTES = 3 * 1024 * 1024
+
+
+def _uploaded_sound_bytes():
+    """Bytes of audio the uploaded sounds hold together (what the
+    retentive store carries, before base64)."""
+    with _registry_lock:
+        return sum(len(r.get("_data") or b"") for r in _sounds.values()
+                   if r.get("source") != "builtin")
 
 
 def get_sound(index_or_name):
@@ -2674,6 +2687,8 @@ input.num { width: 64px; font-weight: bold; }
   <section id="sounds-section">
     <h2>Sounds</h2>
     <p class="muted">Notification clips (doorbell, alarm, …) the Sonos Player block can play via the <code>PlaySound</code> input. Upload an MP3/WAV/AAC/OGG/FLAC, write the row&apos;s <strong>#</strong> into <code>PlaySound</code> on a Player block — the player snapshots its current state, plays the clip, then restores what was playing (preset, queue position, volume, mute). Library starts empty; the file lives in HomeServer retentive storage.</p>
+    <p class="muted">Upload MP3 (64 kbit/s mono is plenty for speech and alarm tones), not WAV: the whole library is saved again after every change, and while the HomeServer writes it every Sonos block waits. Up to 1 MB per sound, 3 MB together.</p>
+    <p id="snd-usage" class="muted"></p>
     <div class="tscroll"><table id="sounds">
       <thead><tr>
         <th style="width:5%">#</th>
@@ -3183,6 +3198,12 @@ function fmtSize(n) {
 async function refreshSounds() {
   const r = await api('GET', '/api/sounds');
   _soundMaxBytes = r.maxBytes || 0;
+  const usage = document.getElementById('snd-usage');
+  const over = r.maxTotalBytes && r.usedBytes > r.maxTotalBytes;
+  usage.textContent = r.maxTotalBytes ? 'Library: ' + (r.usedBytes ? fmtSize(r.usedBytes) : 'empty, room for') +
+    (r.usedBytes ? ' of ' : ' ') + fmtSize(r.maxTotalBytes) +
+    (over ? ' - too large: remove sounds (upload them again as MP3) before adding new ones.' : '') : '';
+  usage.style.color = over ? '#c0392b' : '';
   const tbody = document.querySelector('#sounds tbody');
   tbody.innerHTML = '';
   for (const s of (r.sounds || [])) {
@@ -5879,7 +5900,7 @@ class LogicModule:
     def _seed_persist_cache(self):
         """Right after loading, the stores already hold what _persist
         would write: remember that, so the first save after a reboot
-        does not rewrite the envelope and up to ~10 MB of sounds for
+        does not rewrite the envelope and up to ~4 MB of sounds for
         nothing (flash wear, and a large allocation in node context)."""
         snap = self._persist_snapshot()
         if snap is None:
@@ -6676,7 +6697,8 @@ class LogicModule:
             pub = _public_sound(rec)
             pub["index"] = rec["num"]
             out.append(pub)
-        return {"ok": True, "sounds": out, "maxBytes": MAX_SOUND_BYTES}
+        return {"ok": True, "sounds": out, "maxBytes": MAX_SOUND_BYTES,
+                "usedBytes": _uploaded_sound_bytes(), "maxTotalBytes": MAX_SOUNDS_TOTAL_BYTES}
 
     def api_add_sound(self, body):
         """Upload a sound. ``body`` is JSON with:
@@ -6721,8 +6743,7 @@ class LogicModule:
             "_data":    data,
         }
         with _registry_lock:
-            used = sum(len(r.get("_data") or b"") for r in _sounds.values()
-                       if r.get("source") != "builtin")
+            used = _uploaded_sound_bytes()
             if used + len(data) > MAX_SOUNDS_TOTAL_BYTES:
                 raise ValueError(
                     "total uploaded audio would exceed {} bytes; "

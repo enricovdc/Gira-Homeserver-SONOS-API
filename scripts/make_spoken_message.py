@@ -8,18 +8,18 @@ the slow whoop with make_slow_whoop.py --speech:
     # voice: nl_NL-pim-medium.onnx + .onnx.json from
     # https://huggingface.co/rhasspy/piper-voices/tree/main/nl/nl_NL/pim/medium
     python3 scripts/make_spoken_message.py --voice nl_NL-pim-medium.onnx message.wav
-    python3 scripts/make_slow_whoop.py sounds/slow-whoop-nen2575-spoken-nl.wav --speech message.wav
+    python3 scripts/make_slow_whoop.py sounds/slow-whoop-nen2575-spoken-nl.mp3 --speech message.wav
 
     # Evacuation drill and test message:
     python3 scripts/make_spoken_message.py --voice nl_NL-pim-medium.onnx --message drill drill.wav
-    python3 scripts/make_slow_whoop.py sounds/slow-whoop-nen2575-drill-nl.wav --speech drill.wav
+    python3 scripts/make_slow_whoop.py sounds/slow-whoop-nen2575-drill-nl.mp3 --speech drill.wav
     python3 scripts/make_spoken_message.py --voice nl_NL-pim-medium.onnx --message test test.wav
-    python3 scripts/make_slow_whoop.py sounds/test-message-nl.wav --speech test.wav --whoops 0 --chime
+    python3 scripts/make_slow_whoop.py sounds/test-message-nl.mp3 --speech test.wav --whoops 0 --chime
 
     # Dutch, then English (an English voice, e.g. en_GB-cori-high from
     # .../piper-voices/tree/main/en/en_GB/cori/high):
     python3 scripts/make_spoken_message.py --voice en_GB-cori-high.onnx --lang en message-en.wav
-    python3 scripts/make_slow_whoop.py sounds/slow-whoop-nen2575-spoken-nl-en.wav \
+    python3 scripts/make_slow_whoop.py sounds/slow-whoop-nen2575-spoken-nl-en.mp3 \
         --speech message.wav --speech message-en.wav
 
 Chatterbox Multilingual (Resemble AI, MIT licence; pip install

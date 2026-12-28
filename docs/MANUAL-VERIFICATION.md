@@ -531,7 +531,7 @@ Checks:
 ## Evacuation alarm
 
 Background in DESIGN-DECISIONS section 20. Upload
-`sounds/slow-whoop-nen2575.wav` under *Sounds*, choose it in the
+`sounds/slow-whoop-nen2575.mp3` under *Sounds*, choose it in the
 *Alarm* section, wire one alarm GA to the `Alarm` input of every Player
 block. Test with the alarm GA only (not with the real fire alarm
 interface) and tell the people in the building first.
@@ -563,7 +563,7 @@ interface) and tell the people in the building first.
       room; LastError `ALARM_NO_SOUND`. GA = 0: mute back as before.
 - [ ] Speakers in a VLAN that cannot reach TCP 8080 on the HomeServer:
       LastError `ALARM_SOUND_NOT_PLAYING` within about 15 s.
-- [ ] Spoken message (`slow-whoop-nen2575-spoken-nl.wav` as alarm
+- [ ] Spoken message (`slow-whoop-nen2575-spoken-nl.mp3` as alarm
       sound): understood in the largest hall, a stairwell and a
       corridor with people in it; alarm volume raised until it is (the
       whoop in this file is quieter than in the whoop-only file).
@@ -572,7 +572,13 @@ interface) and tell the people in the building first.
       alarm sound within a second or two. `Alarm` = 0: back to the test
       message. `AlarmTest` = 0: everything as before the test.
 - [ ] `AlarmDrill` = 1 with no drill sound chosen: the alarm sound.
-- [ ] Dutch then English (`...-nl-en.wav`): both languages understood
+- [ ] Every speaker model in the building plays the MP3 alarm sounds
+      (64 kbit/s mono, 44.1 kHz), and the loop has no extra gap.
+- [ ] Uploading the seven sounds one after the other: Player blocks keep
+      answering (a volume change from KNX arrives within a second) and
+      the Admin shows every Player block; *Sounds* shows "Library: 1.52 MB
+      of 3.00 MB".
+- [ ] Dutch then English (`...-nl-en.mp3`): both languages understood
       in the same places; the English starts about a second after the
       Dutch ends, and the whoop comes back after the English.
 

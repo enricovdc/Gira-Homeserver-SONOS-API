@@ -14,10 +14,14 @@ too, which sounds more like a siren horn. The harmonics are added one
 by one up to 10 kHz and faded out above 8 kHz (a band-limited wave), so
 the sweep stays clean and nothing folds back into audible noise.
 
-The file is a plain 16-bit mono WAV at 22.05 kHz: every Sonos speaker
-plays it, and 8 cycles (32 s) stay well under the Admin's 2 MB limit
-per sound. The Player block starts the file again when it ends, so the
-alarm keeps sounding for as long as the Alarm input is 1.
+The sound is made at 22.05 kHz and written as MP3 (64 kbit/s mono at
+44.1 kHz, the most common MP3 form; needs ffmpeg) when the output name
+ends in .mp3, the default: 8 cycles (32 s) are 0.25 MB. The Admin takes
+at most 1 MB per sound and 3 MB together, because it saves its whole
+library again after every change, while every Sonos block waits: as a
+WAV (16-bit mono) a sound can be at most 23 s. The Player block starts
+the file again when it ends, so the alarm keeps sounding for as long as
+the Alarm input is 1.
 
 With --speech the file holds a few whoop cycles (--whoops, default 3)
 followed by a spoken message from a recording, then 1 s of silence;
@@ -37,10 +41,10 @@ the whoop: for a test message, which must not sound like an alarm.
 Give --speech twice for the message in a second language after the
 first (Dutch, then English), 1.2 s apart.
 
-Usage:  python3 scripts/make_slow_whoop.py [output.wav] [--wave square|saw|sine] [--cycles N]
-        python3 scripts/make_slow_whoop.py output.wav --speech message.wav [--whoops 3] [--whoop-db 3]
-        python3 scripts/make_slow_whoop.py test.wav --speech test-message.wav --whoops 0 --chime
-        python3 scripts/make_slow_whoop.py out.wav --speech message-nl.wav --speech message-en.wav
+Usage:  python3 scripts/make_slow_whoop.py [output.mp3] [--wave square|saw|sine] [--cycles N]
+        python3 scripts/make_slow_whoop.py output.mp3 --speech message.wav [--whoops 3] [--whoop-db 3]
+        python3 scripts/make_slow_whoop.py test.mp3 --speech test-message.wav --whoops 0 --chime
+        python3 scripts/make_slow_whoop.py out.mp3 --speech message-nl.wav --speech message-en.wav
 """
 
 import argparse
@@ -48,6 +52,7 @@ import math
 import shutil
 import struct
 import subprocess
+import tempfile
 import wave
 from pathlib import Path
 
@@ -58,7 +63,9 @@ RISE_S = 3.5          # seconds the tone rises
 PAUSE_S = 0.5         # seconds of silence after each rise
 LEVEL = 0.8           # peak level (-2 dBFS): loud, never clipped
 FADE_S = 0.01         # 10 ms in and out, so the tone starts and ends without a click
-MAX_BYTES = 2 * 1024 * 1024   # the Admin's limit per sound (MAX_SOUND_BYTES)
+MAX_BYTES = 1024 * 1024       # the Admin's limit per sound (MAX_SOUND_BYTES)
+MP3_KBPS = 64         # MP3 bit rate: plenty for speech and alarm tones, mono
+MP3_RATE = 44100      # MP3 sample rate: MPEG-1, which every player decodes
 SPEECH_GAP_S = 0.6    # silence between the last whoop and the words
 LIMIT_DB = 6.0        # the limiter takes at most this much off the highest speech peaks
 WHOOP_DB = 3.0        # whoop this much louder than the words, in LU (it has to draw attention)
@@ -68,7 +75,7 @@ TOP_HZ = 10000.0      # no harmonic above this (Nyquist is 11025 Hz)
 TAPER_HZ = 8000.0     # harmonics above this fade out towards TOP_HZ
 WAVES = ("square", "saw", "sine")
 
-DEFAULT_OUT = Path(__file__).resolve().parents[1] / "sounds" / "slow-whoop-nen2575.wav"
+DEFAULT_OUT = Path(__file__).resolve().parents[1] / "sounds" / "slow-whoop-nen2575.mp3"
 
 
 def _harmonics(wave_name):
@@ -131,14 +138,50 @@ def one_cycle(wave_name="square"):
 
 
 def _write_frames(path, frames):
+    """Write 16-bit RATE mono frames as WAV, or as MP3 when the name ends
+    in .mp3. (path, bytes written); ValueError when the file would not
+    fit the Admin's library (MAX_BYTES)."""
     path = Path(path)
+    seconds = len(frames) / 2.0 / RATE
+    mp3 = path.suffix.lower() == ".mp3"
+    if not mp3 and len(frames) + 44 > MAX_BYTES:
+        raise ValueError("%.1f s is too long for a WAV sound (at most %.0f s): write .mp3, shorten "
+                         "the message or use fewer whoops" % (seconds, (MAX_BYTES - 44) / 2.0 / RATE))
     path.parent.mkdir(parents=True, exist_ok=True)
+    if mp3:
+        data = _encode_mp3(frames)
+        if len(data) > MAX_BYTES:
+            raise ValueError("%.1f s is too long for one sound (%d bytes as MP3, at most %d)"
+                             % (seconds, len(data), MAX_BYTES))
+        path.write_bytes(data)
+        return path, len(data)
     with wave.open(str(path), "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(RATE)
         w.writeframes(frames)
     return path, len(frames) + 44
+
+
+def _encode_mp3(frames):
+    """MP3 bytes (MP3_KBPS, mono, MP3_RATE) of 16-bit RATE mono frames,
+    by ffmpeg with LAME. The LAME header lets players drop the encoder's
+    padding, so the length stays exact and the loop has no extra gap."""
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        raise ValueError("ffmpeg is needed to write MP3; install it, or write .wav")
+    # To a file, not a pipe: ffmpeg writes the LAME header (encoder delay
+    # and padding) at the end, by seeking back to the start of the file.
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "out.mp3"
+        run = subprocess.run([exe, "-v", "error", "-f", "s16le", "-ar", str(RATE), "-ac", "1", "-i", "-",
+                              "-map_metadata", "-1", "-ar", str(MP3_RATE), "-ac", "1",
+                              "-codec:a", "libmp3lame", "-b:a", "%dk" % MP3_KBPS, str(out)],
+                             input=frames, capture_output=True)
+        if run.returncode != 0 or not out.exists():
+            raise ValueError("ffmpeg could not write MP3: %s"
+                             % run.stderr.decode("utf-8", "replace").strip()[-200:])
+        return out.read_bytes()
 
 
 def write(path, cycles=8, wave_name="square"):
@@ -349,7 +392,7 @@ def chime():
 def write_with_speech(path, speech, whoops=3, wave_name="square", whoop_db=WHOOP_DB,
                       with_chime=False):
     """Whoop cycles (or none), a gong (with_chime), the spoken message,
-    a pause: one WAV file. speech is a file path or RATE mono floats, or
+    a pause: one WAV or MP3 file. speech is a file path or RATE mono floats, or
     a list of those: the same message in several languages, one after
     the other, LANG_GAP_S apart. The whoop gets the loudness of the
     words (BS.1770) plus whoop_db, at most the whoop-only level; the
@@ -376,11 +419,7 @@ def write_with_speech(path, speech, whoops=3, wave_name="square", whoop_db=WHOOP
     if parts:
         parts += [0.0] * int(round(SPEECH_GAP_S * RATE))
     parts += words + [0.0] * int(round(LOOP_GAP_S * RATE))
-    frames = _pcm(parts)
-    if len(frames) + 44 > MAX_BYTES:
-        raise ValueError("%.1f s is too long for one sound (at most %.0f s): shorten the "
-                         "message or use fewer whoops" % (len(parts) / RATE, (MAX_BYTES - 44) / 2 / RATE))
-    return _write_frames(path, frames)
+    return _write_frames(path, _pcm(parts))
 
 
 def main():
@@ -401,15 +440,18 @@ def main():
                     help="with --speech: whoop louder (+) or quieter (-) than the words, "
                          "in LU (default %+.0f)" % WHOOP_DB)
     args = ap.parse_args()
-    if args.speech:
-        path, size = write_with_speech(args.out, args.speech, max(0, args.whoops),
-                                       args.wave, args.whoop_db, args.chime)
-    else:
-        path, size = write(args.out, max(1, args.cycles), args.wave)
+    try:
+        if args.speech:
+            path, size = write_with_speech(args.out, args.speech, max(0, args.whoops),
+                                           args.wave, args.whoop_db, args.chime)
+        else:
+            path, size = write(args.out, max(1, args.cycles), args.wave)
+    except ValueError as exc:
+        ap.exit(1, "error: %s\n" % exc)
     what = [args.wave] if not args.speech or args.whoops > 0 else []
     what += ["chime"] if args.speech and args.chime else []
     what += ["speech"] if args.speech else []
-    print("{}: {} bytes, {:.1f} s, {}".format(path, size, (size - 44) / 2.0 / RATE, " + ".join(what)))
+    print("{}: {} bytes, {}".format(path, size, " + ".join(what)))
 
 
 if __name__ == "__main__":

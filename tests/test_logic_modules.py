@@ -26,6 +26,20 @@ ADMIN_PY = ROOT / "projects" / "sonos_admin_hsl3" / "hsl3_22001_sonos_admin.py"
 SOUND_PY = ROOT / "projects" / "sonos_sound_hsl3" / "hsl3_22002_sonos_sound.py"
 
 
+FFMPEG = __import__("shutil").which("ffmpeg")
+
+
+def decode_mp3(path, rate=22050):
+    """16-bit mono samples of an MP3 at ``rate``, decoded by ffmpeg (the
+    sound files in sounds/ are MP3; tests that look inside them skip
+    without ffmpeg)."""
+    import struct
+    import subprocess
+    out = subprocess.run([FFMPEG, "-v", "error", "-i", str(path), "-ac", "1", "-ar", str(rate),
+                          "-f", "s16le", "-"], capture_output=True, check=True).stdout
+    return struct.unpack("<%dh" % (len(out) // 2), out)
+
+
 def load_module(path: Path, mod_name: str):
     spec = importlib.util.spec_from_file_location(mod_name, path)
     mod = importlib.util.module_from_spec(spec)
@@ -2443,6 +2457,55 @@ class TestSonosAdmin(unittest.TestCase):
                 for k in [k for k, r in self.mod._sounds.items()
                           if r.get("source") != "builtin"]:
                     del self.mod._sounds[k]
+
+    def test_library_from_the_old_limit_stays_and_blocks_uploads(self):
+        """A library saved when 8 MB was allowed loads in full (the alarm
+        sound must not vanish with an update), the page shows it as too
+        large, and new uploads wait until sounds are removed."""
+        import base64
+        class _Slot:
+            def __init__(self, v): self.value = v
+        class _Store:
+            def __init__(self, d): self._d = d
+            def __getitem__(self, k): return _Slot(self._d.get(k, b""))
+        mod = self.mod
+        self.assertEqual((mod.MAX_SOUND_BYTES, mod.MAX_SOUNDS_TOTAL_BYTES), (1 << 20, 3 << 20))
+        fw = StubFramework()
+        lm = mod.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        big = b"RIFF\0\0\0\0WAVE" + b"x" * (1900 * 1024)
+        old = [{"id": "snd_%d" % i, "name": "Alarm %d" % i, "filename": "a%d.wav" % i,
+                "source": "uploaded", "mime": "audio/wav", "num": i + 1,
+                "data_b64": base64.b64encode(big).decode()} for i in range(3)]
+        try:
+            lm._load_persisted(_Store({
+                "PersistedRegistry": json.dumps({"v": 1, "players": [], "stations": [], "groups": [],
+                                                 "defaults": {"alarmSoundId": "snd_0"}}).encode(),
+                "PersistedSounds": json.dumps(old).encode()}))
+            listed = lm.api_list_sounds()
+            self.assertEqual([x["id"] for x in listed["sounds"]], ["snd_0", "snd_1", "snd_2"])
+            self.assertEqual(listed["usedBytes"], 3 * len(big))
+            self.assertEqual(listed["maxTotalBytes"], mod.MAX_SOUNDS_TOTAL_BYTES)
+            self.assertEqual(listed["maxBytes"], mod.MAX_SOUND_BYTES)
+            self.assertEqual(mod.get_alarm_settings()["soundId"], "snd_0")
+            small = base64.b64encode(b"ID3" + b"\0" * 5000).decode()
+            with self.assertRaises(ValueError) as cm:
+                lm.api_add_sound({"name": "Bel", "data_b64": small})
+            self.assertIn("remove a sound first", str(cm.exception))
+            # A single WAV of the old size is refused outright.
+            with self.assertRaises(ValueError) as cm:
+                lm.api_add_sound({"name": "Big", "data_b64": base64.b64encode(big).decode()})
+            self.assertIn("exceeds", str(cm.exception))
+            # Two removed: 1.9 MB left, a small MP3 fits again.
+            lm.api_remove_sound("snd_1")
+            lm.api_remove_sound("snd_2")
+            lm.api_add_sound({"name": "Bel", "data_b64": small})
+            self.assertEqual(lm.api_list_sounds()["usedBytes"], len(big) + 5003)
+        finally:
+            with mod._registry_lock:
+                for k in [k for k, r in mod._sounds.items() if r.get("source") != "builtin"]:
+                    del mod._sounds[k]
+                mod._player_defaults.pop("alarmSoundId", None)
 
     def test_load_persisted_migrates_from_legacy_stores(self):
         """Upgrade path: an installation that persisted under the old
@@ -9787,19 +9850,16 @@ class TestAlarm(unittest.TestCase):
             self.assertEqual(len(tr["translation_inputs"]), len(mod["inputs"]))
             self.assertEqual(len(tr["translation_outputs"]), len(mod["outputs"]))
 
+    @unittest.skipUnless(FFMPEG, "ffmpeg decodes the MP3")
     def test_slow_whoop_file_fits_the_sounds_library(self):
-        import wave
-        path = ROOT / "sounds" / "slow-whoop-nen2575.wav"
+        path = ROOT / "sounds" / "slow-whoop-nen2575.mp3"
         data = path.read_bytes()
         self.assertLessEqual(len(data), self.admin.MAX_SOUND_BYTES)
-        self.assertEqual(self.admin._sniff_audio_mime(data), "audio/wav")
-        with wave.open(str(path)) as w:
-            rate, n = w.getframerate(), w.getnframes()
-            self.assertEqual((w.getnchannels(), w.getsampwidth()), (1, 2))
-            frames = w.readframes(n)
-        import struct
-        s = struct.unpack("<%dh" % n, frames)
-        self.assertAlmostEqual(n / rate, 32.0, places=2)
+        self.assertEqual(self.admin._sniff_audio_mime(data), "audio/mpeg")
+        rate = 22050
+        s = decode_mp3(path, rate)
+        n = len(s)
+        self.assertEqual(n, 32 * rate)          # exact: the LAME header drops the padding
 
         def freq(a, b):
             seg = s[int(a * rate):int(b * rate)]
@@ -9808,8 +9868,8 @@ class TestAlarm(unittest.TestCase):
         for start in (0.0, 4.0, 28.0):
             self.assertAlmostEqual(freq(start + 0.05, start + 0.15), 520, delta=15)
             self.assertAlmostEqual(freq(start + 3.35, start + 3.45), 1180, delta=15)
-            self.assertEqual(max(abs(x) for x in s[int((start + 3.55) * rate):int((start + 3.95) * rate)]), 0)
-        self.assertLess(max(abs(x) for x in s), 32767)
+            self.assertLess(max(abs(x) for x in s[int((start + 3.55) * rate):int((start + 3.95) * rate)]), 330)
+        self.assertLess(max(abs(x) for x in s), 0.85 * 32767)   # 0.8 plus a little MP3 overshoot
 
         # Square wave like an electronic sounder: odd harmonics at 1/k
         # (3rd -9.5 dB, 5th -14 dB), hardly any even ones. A pure sine
@@ -9827,18 +9887,33 @@ class TestAlarm(unittest.TestCase):
         self.assertAlmostEqual(db[5], -14, delta=2)
         self.assertLess(db[2], -30)
 
+    @unittest.skipUnless(FFMPEG, "ffmpeg decodes the MP3")
     def test_slow_whoop_file_is_what_the_script_writes(self):
-        """The WAV in the repo comes from scripts/make_slow_whoop.py with
-        its defaults, byte for byte (the script is deterministic)."""
+        """The MP3 in the repo is scripts/make_slow_whoop.py with its
+        defaults: the same samples, give or take what MP3 changes."""
         import tempfile
         spec = importlib.util.spec_from_file_location(
             "make_slow_whoop", ROOT / "scripts" / "make_slow_whoop.py")
         gen = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(gen)
+        self.assertEqual(gen.DEFAULT_OUT, ROOT / "sounds" / "slow-whoop-nen2575.mp3")
+        want = gen.one_cycle() * 8
+        got = decode_mp3(gen.DEFAULT_OUT)
+        self.assertEqual(len(got), len(want))
+        err = sum((a - b) ** 2 for a, b in zip(want, got))
+        self.assertGreater(10 * math.log10(sum(a * a for a in want) / err), 20)
         with tempfile.TemporaryDirectory() as tmp:
-            out, _size = gen.write(Path(tmp) / "w.wav")
-            self.assertEqual(out.read_bytes(),
-                             (ROOT / "sounds" / "slow-whoop-nen2575.wav").read_bytes())
+            out, size = gen.write(Path(tmp) / "w.mp3")
+            self.assertEqual(size, out.stat().st_size)
+            self.assertLessEqual(size, self.admin.MAX_SOUND_BYTES)
+            self.assertEqual(len(decode_mp3(out)), len(want))
+            # 32 s does not fit as WAV any more: the Admin takes 1 MB.
+            with self.assertRaises(ValueError) as cm:
+                gen.write(Path(tmp) / "w.wav")
+            self.assertIn("write .mp3", str(cm.exception))
+            self.assertFalse((Path(tmp) / "w.wav").exists())
+            out, size = gen.write(Path(tmp) / "short.wav", cycles=5)
+            self.assertEqual(size, 5 * 4 * gen.RATE * 2 + 44)
         with self.assertRaises(ValueError):
             gen.one_cycle("triangle")
 
@@ -9917,36 +9992,35 @@ class TestSlowWhoopSpeech(unittest.TestCase):
         out, _ = g.write_with_speech(self.tmp / "w.wav", self._syllables(), whoops=0)
         self.assertGreater(max(abs(v) for v in self._read(out)[:int(0.3 * rate)]), 0)
 
+    @unittest.skipUnless(FFMPEG, "ffmpeg decodes the MP3")
     def test_spoken_sound_files_fit_the_sounds_library(self):
-        import wave
         g = self.gen
         rate = g.RATE
         adm = load_module(ADMIN_PY, "sonos_admin_22001_sounds_fit")
-        totals = {"nl": 0, "nl-en": 0}
-        for name, whoop in (("slow-whoop-nen2575-spoken-nl.wav", True),
-                            ("slow-whoop-nen2575-drill-nl.wav", True),
-                            ("test-message-nl.wav", False),
-                            ("slow-whoop-nen2575-spoken-nl-en.wav", True),
-                            ("slow-whoop-nen2575-drill-nl-en.wav", True),
-                            ("test-message-nl-en.wav", False)):
+        self.assertEqual(sorted(p.suffix for p in (ROOT / "sounds").iterdir()), [".mp3"] * 7)
+        total = (ROOT / "sounds" / "slow-whoop-nen2575.mp3").stat().st_size
+        for name, whoop in (("slow-whoop-nen2575-spoken-nl.mp3", True),
+                            ("slow-whoop-nen2575-drill-nl.mp3", True),
+                            ("test-message-nl.mp3", False),
+                            ("slow-whoop-nen2575-spoken-nl-en.mp3", True),
+                            ("slow-whoop-nen2575-drill-nl-en.mp3", True),
+                            ("test-message-nl-en.mp3", False)):
             with self.subTest(name):
                 path = ROOT / "sounds" / name
-                size = path.stat().st_size
-                self.assertLessEqual(size, adm.MAX_SOUND_BYTES)
-                both = name.endswith("-nl-en.wav")
-                totals["nl-en" if both else "nl"] += size
-                with wave.open(str(path)) as w:
-                    self.assertEqual((w.getnchannels(), w.getsampwidth(), w.getframerate()),
-                                     (1, 2, rate))
-                s = [v / 32767.0 for v in self._read(path)]
-                self.assertLessEqual(max(abs(v) for v in s), g.LEVEL + 1e-4)
+                data = path.read_bytes()
+                self.assertLessEqual(len(data), adm.MAX_SOUND_BYTES)
+                self.assertEqual(adm._sniff_audio_mime(data), "audio/mpeg")
+                both = name.endswith("-nl-en.mp3")
+                total += len(data)
+                s = [v / 32767.0 for v in decode_mp3(path, rate)]
+                self.assertLessEqual(max(abs(v) for v in s), g.LEVEL + 0.05)   # MP3 overshoot
                 self.assertEqual(max(abs(v) for v in s[-int(0.95 * rate):]), 0)   # loop pause
                 head = s[int(0.05 * rate):int(0.45 * rate)]
                 if whoop:
                     # Three whoops, 0.5 s pause each, then the words.
                     for k in range(3):
-                        self.assertEqual(max(abs(v) for v in s[int((4 * k + 3.55) * rate):
-                                                               int((4 * k + 3.95) * rate)]), 0)
+                        self.assertLess(max(abs(v) for v in s[int((4 * k + 3.55) * rate):
+                                                              int((4 * k + 3.95) * rate)]), 0.01)
                     self.assertGreater(max(abs(v) for v in s[int(12.7 * rate):int(13.5 * rate)]), 0.3)
                     self.assertLess(self._tone(head, 783.99), 0.01)
                 else:
@@ -9957,14 +10031,12 @@ class TestSlowWhoopSpeech(unittest.TestCase):
                 start = int((12 + g.SPEECH_GAP_S if whoop else 1.9 + g.SPEECH_GAP_S) * rate)
                 gaps, run = [], 0
                 for v in s[start:-int(1.1 * rate)]:
-                    run = run + 1 if v == 0 else 0
-                    if run == int(1.1 * rate):
+                    run = run + 1 if abs(v) < 0.003 else 0
+                    if run == int(1.0 * rate):
                         gaps.append(1)
                 self.assertEqual(len(gaps), 1 if both else 0)
-        # The whoop-only file and one set fit the library together.
-        whoop_only = (ROOT / "sounds" / "slow-whoop-nen2575.wav").stat().st_size
-        for total in totals.values():
-            self.assertLessEqual(total + whoop_only, adm.MAX_SOUNDS_TOTAL_BYTES)
+        # All seven fit the library together, with room to spare.
+        self.assertLessEqual(total, adm.MAX_SOUNDS_TOTAL_BYTES * 0.6)
 
     def test_a_second_language_after_the_first(self):
         g = self.gen
@@ -10188,10 +10260,25 @@ class TestSlowWhoopSpeech(unittest.TestCase):
         self.assertGreater(len(self._read(out)), 4 * 22050)
 
     def test_refuses_what_does_not_fit(self):
+        from unittest import mock
         g = self.gen
+        long_words = [0.3 * math.sin(i / 3.0) for i in range(22050 * 45)]
         with self.assertRaises(ValueError) as cm:
-            g.write_with_speech(self.tmp / "c.wav", [0.3 * math.sin(i / 3.0) for i in range(22050 * 45)])
+            g.write_with_speech(self.tmp / "c.wav", long_words)
         self.assertIn("too long", str(cm.exception))
+        if FFMPEG:
+            # As MP3 the same message fits (1 MB is about 2 minutes).
+            out, size = g.write_with_speech(self.tmp / "c.mp3", long_words)
+            self.assertLessEqual(size, g.MAX_BYTES)
+            self.assertGreater(len(decode_mp3(out)), 45 * 22050)
+            with mock.patch.object(g, "MAX_BYTES", 1000):
+                with self.assertRaises(ValueError) as cm:
+                    g.write_with_speech(self.tmp / "d.mp3", long_words)
+                self.assertIn("as MP3", str(cm.exception))
+            with mock.patch.object(g.shutil, "which", lambda _n: None):
+                with self.assertRaises(ValueError) as cm:
+                    g.write_with_speech(self.tmp / "e.mp3", self._syllables())
+                self.assertIn("ffmpeg", str(cm.exception))
         for bad in ([], [0.0] * 500):
             with self.assertRaises(ValueError):
                 g.write_with_speech(self.tmp / "d.wav", bad)

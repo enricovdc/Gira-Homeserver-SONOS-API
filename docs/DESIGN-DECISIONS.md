@@ -652,10 +652,10 @@ Wi-Fi and can be switched off. The help and the Admin page say so.
   speaker is stopped and muted instead), `ALARM_SOUND_NOT_FOUND`,
   `ALARM_SOUND_NOT_PLAYING` (three starts, never heard playing: the
   speaker cannot fetch the file), `ALARM_PLAY_FAILED`.
-- **The sound.** `scripts/make_slow_whoop.py` writes the slow whoop as
-  a 16-bit mono WAV at 22.05 kHz: a tone rising linearly from 500 to
-  1200 Hz in 3.5 s, then 0.5 s of silence, 8 cycles (32 s, 1.4 MB,
-  under the 2 MB per sound). Sounder tables (Eaton, Siemens, Auer)
+- **The sound.** `scripts/make_slow_whoop.py` makes the slow whoop at
+  22.05 kHz and writes it as MP3: a tone rising linearly from 500 to
+  1200 Hz in 3.5 s, then 0.5 s of silence, 8 cycles (32 s, 0.25 MB).
+  See "Sounds as MP3" below. Sounder tables (Eaton, Siemens, Auer)
   give these values; some give a 3 s rise. Check the current NEN text
   when the exact timing matters. The tone is a square wave, as
   electronic sounders drive their transducer with one: its odd
@@ -706,9 +706,8 @@ Wi-Fi and can be switched off. The help and the Admin page say so.
 - **Dutch, then English.** For buildings with people who do not speak
   Dutch, `--speech` takes a second recording: the same message in
   English 1.2 s after the Dutch, each language levelled on its own
-  (`...-nl-en.wav`). The alarm in both languages is 42 s, still under
-  the 2 MB per sound; the whoop-only file and one set (Dutch, or Dutch
-  then English) fit the 8 MB library together. English voice:
+  (`...-nl-en.mp3`). The alarm in both languages is 42 s, 0.34 MB; all
+  seven files together are 1.6 MB. English voice:
   `en_GB-cori-high` (LibriVox recordings, public domain); the English
   text uses "lifts" and "emergency response team" for BHV. Voices with
   a non-commercial data set (Piper's alan, ryan, hfc, semaine) are not
@@ -726,3 +725,26 @@ Wi-Fi and can be switched off. The help and the Admin page say so.
   option stays in the script, with one seed per sentence (`--seed
   1,3,1`) to redo a sentence that came out wrong, but its output has to
   be listened to sentence by sentence before use.
+- **Sounds as MP3, 1 MB per sound, 3 MB together.** The Admin keeps all
+  uploaded sounds in one retentive store and writes it again in full
+  (base64, a third larger) after every upload, rename or removal, in
+  the node context that every Sonos block of the project shares; the
+  SDK gives no size limit for a store. After the spoken sounds were
+  uploaded as WAV (1.1 to 1.9 MB each; the old limit of 8 MB is an
+  11 MB store) on a HomeServer, every Sonos block stood still for
+  minutes: the Player blocks stopped reporting to the Admin, their
+  outputs stayed at their initial values, and later the Admin page
+  said its block was not running. The store writes are the likely
+  cause (nothing in the code blocks, also not with 30 simulated
+  speakers and the alarm on). So the sounds in `sounds/` are MP3 (64
+  kbit/s mono at 44.1 kHz, MPEG-1, which every Sonos plays; the LAME
+  header keeps the length exact, so the loop has no extra gap): the
+  seven files are 1.6 MB instead of 8.8 MB, with the same loudness
+  (within 0.5 LU), no clipping and the same Whisper transcript. The
+  Admin takes at most 1 MB per sound (2 minutes of MP3) and 3 MB
+  together. A library saved under the old limit still loads in full,
+  so an alarm sound never disappears with an update; the Sounds section
+  shows it as too large, and uploads are refused until sounds are
+  removed. `make_slow_whoop.py` writes MP3 through ffmpeg when the
+  name ends in `.mp3` (written to a file, not a pipe: ffmpeg puts the
+  LAME header in afterwards); a WAV can be at most 23 s.

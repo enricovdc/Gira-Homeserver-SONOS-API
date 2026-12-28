@@ -115,12 +115,13 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
   player ducks the music, plays the clip, and resumes automatically.
   On S1 hardware (no AudioClip service) it falls back to a snapshot /
   play / restore cycle. Library starts empty; drop in any MP3 / WAV /
-  AAC / M4A / OGG / FLAC (checked by file content) up to 2 MB per
-  clip, 8 MB in total (kept in the HomeServer's retentive store).
+  AAC / M4A / OGG / FLAC (checked by file content) up to 1 MB per
+  clip, 3 MB in total (kept in the HomeServer's retentive store, which
+  is written again in full after every change: use MP3, not WAV).
 - **Evacuation alarm.** One KNX group address on the `Alarm` input of
   every Player block: while it is 1 every speaker leaves its group, is
   unmuted and plays the alarm sound (e.g. the slow whoop in
-  `sounds/slow-whoop-nen2575.wav`) at the alarm volume, over and over;
+  `sounds/slow-whoop-nen2575.mp3`) at the alarm volume, over and over;
   whatever someone changes in the Sonos app is put right within a few
   seconds. At 0 volume, mute and source go back as they were, without
   playing. `AlarmActive` confirms it per room. `AlarmDrill` and
@@ -182,13 +183,13 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
 │   ├── make_slow_whoop.py       writes the whoop files in sounds/ (--speech adds a message)
 │   └── make_spoken_message.py   alarm / drill / test text to speech, Dutch or English (Piper, Chatterbox)
 ├── sounds/                      to upload under Sounds
-│   ├── slow-whoop-nen2575.wav           evacuation tone
-│   ├── slow-whoop-nen2575-spoken-nl.wav whoop + spoken evacuation message
-│   ├── slow-whoop-nen2575-drill-nl.wav  whoop + "dit is een oefening"
-│   ├── test-message-nl.wav              gong + "dit is een test"
-│   └── *-nl-en.wav                      the same three, Dutch then English
+│   ├── slow-whoop-nen2575.mp3           evacuation tone
+│   ├── slow-whoop-nen2575-spoken-nl.mp3 whoop + spoken evacuation message
+│   ├── slow-whoop-nen2575-drill-nl.mp3  whoop + "dit is een oefening"
+│   ├── test-message-nl.mp3              gong + "dit is een test"
+│   └── *-nl-en.mp3                      the same three, Dutch then English
 ├── tests/
-│   └── test_logic_modules.py    442 unit tests with a stubbed framework
+│   └── test_logic_modules.py    443 unit tests with a stubbed framework
 └── dist/
     ├── 22000_sonos_player.hslz  deployable archive (committed)
     ├── 22001_sonos_admin.hslz
@@ -240,7 +241,7 @@ on a machine that has the SDK.
 python3 tests/test_logic_modules.py
 ```
 
-442 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
+443 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
 URI normalisation, play-mode composition, transport-actions parsing,
 iso-8859-15 encoding), the
 `LogicModule` IO contract (string outputs are bytes, numeric outputs
