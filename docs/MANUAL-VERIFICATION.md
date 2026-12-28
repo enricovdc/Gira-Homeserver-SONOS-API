@@ -581,6 +581,19 @@ interface) and tell the people in the building first.
 - [ ] `AlarmDrill` = 1 with no drill sound chosen: the alarm sound.
 - [ ] Every speaker model in the building plays the MP3 alarm sounds
       (64 kbit/s mono, 44.1 kHz), and the loop has no extra gap.
+- [ ] After the update to Admin 1.1.25: the debug page shows *Saved
+      state* "save 1 in bank B" (the layout before was read and written
+      into the banks once); players, presets and alarm settings are all
+      there. Restart the HomeServer from Expert: still all there, and
+      *Saved state* names the same save.
+- [ ] Sounds uploaded, HomeServer restarted from Expert: every sound is
+      still in the list and plays (they are files in
+      `/tmp/gira-sonos-admin/sounds` now). After a firmware update: the
+      sounds are there, or the list says *file lost* and LastError
+      `SOUNDS_MISSING`; uploading the same name fills it in again.
+- [ ] With the alarm sound's file lost (or chosen and then the file
+      removed by hand on a test system): `Alarm` = 1 plays the built-in
+      slow whoop everywhere, Player LastError `ALARM_SOUND_NOT_FOUND`.
 - [ ] Uploading the seven sounds one after the other: Player blocks keep
       answering (a volume change from KNX arrives within a second) and
       the Admin shows every Player block; *Sounds* shows "Library: 1.52 MB

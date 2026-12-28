@@ -7,6 +7,7 @@ create_debug_section / run_in_context), and HTTP calls are monkeypatched so
 nothing reaches a real Sonos player.
 """
 
+import base64
 import importlib.util
 import json
 import math
@@ -19,6 +20,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 PLAYER_PY = ROOT / "projects" / "sonos_player_hsl3" / "hsl3_22000_sonos_player.py"
@@ -40,12 +42,25 @@ def decode_mp3(path, rate=22050):
     return struct.unpack("<%dh" % (len(out) // 2), out)
 
 
+# The Admin keeps uploaded sounds as files; tests keep them in a
+# directory of their own, never in the HomeServer's path.
+TEST_SOUND_DIR = __import__("tempfile").mkdtemp(prefix="sonos-admin-test-sounds-")
+
+
 def load_module(path: Path, mod_name: str):
     spec = importlib.util.spec_from_file_location(mod_name, path)
     mod = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = mod
     spec.loader.exec_module(mod)
+    if hasattr(mod, "SOUND_DIR"):
+        mod.SOUND_DIR = TEST_SOUND_DIR
     return mod
+
+
+def saved_registry(adm, stores):
+    """The registry an Admin saved into ``stores`` (its banks), or None."""
+    state, _gen, _bank, data, _problems = adm.sb_load(lambda k: stores.get(k) or b"")
+    return json.loads(data.decode("ascii")) if state == "loaded" else None
 
 
 # ---------------------------------------------------------------------------
@@ -2337,21 +2352,15 @@ class TestSonosAdmin(unittest.TestCase):
             self.mod._cloud["clientSecret"] = "topsecret"
         # Persist (runs synchronously in test because run_in_context is sync).
         lm._persist()
-        # One envelope store — atomic write; the old per-registry stores
-        # are gone so a crash mid-persist can't leave half-updated state.
-        self.assertIn("PersistedRegistry", fw.stores)
-        self.assertIsInstance(fw.stores["PersistedRegistry"], bytes)
-        # Legacy stores must NOT be written any more: that was the whole
-        # point of the envelope. (They're still declared in config.json
-        # so the migration path can read them from an older install.)
-        self.assertNotIn("PersistedPlayers", fw.stores)
-        self.assertNotIn("PersistedStations", fw.stores)
-        self.assertNotIn("PersistedGroups", fw.stores)
-        self.assertNotIn("PersistedCloud", fw.stores)
-        self.assertNotIn("PersistedPlayerDefaults", fw.stores)
-        # Uploaded sounds have their own store so megabytes of audio
-        # can never block persisting players/presets.
-        self.assertIn("PersistedSounds", fw.stores)
+        # One save: packed into the three stores of one bank (B first),
+        # every store below the 10,000 bytes a HomeServer keeps; the other
+        # bank and the old sounds store are not touched.
+        bank_b = ("PersistedGroups", "PersistedCloud", "PersistedPlayerDefaults")
+        self.assertEqual(sorted(fw.stores), sorted(bank_b))
+        self.assertTrue(fw.stores["PersistedGroups"].startswith(b"SSB1 1 1 1 "))
+        self.assertTrue(all(len(v) <= 9000 and v.isascii() for v in fw.stores.values()))
+        self.assertNotIn(b"topsecret", fw.stores["PersistedGroups"])      # packed
+        self.assertEqual(saved_registry(self.mod, fw.stores)["cloud"]["clientSecret"], "topsecret")
         # Wipe registries to simulate a fresh start.
         with self.mod._registry_lock:
             self.mod._players.clear()
@@ -2423,7 +2432,7 @@ class TestSonosAdmin(unittest.TestCase):
                 "mac": "", "uuid": "RINCON_P1", "model": "", "source": "ssdp",
                 "lastSeen": 1.0}
         lm._persist()
-        self.assertEqual(sorted(writes), ["PersistedRegistry", "PersistedSounds"])
+        self.assertEqual(writes, ["PersistedGroups", "PersistedCloud", "PersistedPlayerDefaults"])
         writes.clear()
         with self.mod._registry_lock:
             self.mod._players["p1"]["lastSeen"] = 2.0
@@ -2431,8 +2440,8 @@ class TestSonosAdmin(unittest.TestCase):
         self.assertEqual(writes, [])
         with self.mod._registry_lock:
             self.mod._players["p1"]["zoneName"] = "Keuken"
-        lm._persist()
-        self.assertEqual(writes, ["PersistedRegistry"])
+        lm._persist()               # the other bank: the save before stays whole
+        self.assertEqual(writes, ["PersistedRegistry", "PersistedPlayers", "PersistedStations"])
 
     def test_add_sound_rejects_over_total_budget(self):
         import base64
@@ -2483,7 +2492,7 @@ class TestSonosAdmin(unittest.TestCase):
                                                  "defaults": {"alarmSoundId": "snd_0"}}).encode(),
                 "PersistedSounds": json.dumps(old).encode()}))
             listed = lm.api_list_sounds()
-            self.assertEqual([x["id"] for x in listed["sounds"]], ["snd_0", "snd_1", "snd_2"])
+            self.assertEqual([x["id"] for x in listed["sounds"]], ["snd_0", "snd_1", "snd_2", "builtin_whoop"])
             self.assertEqual(listed["usedBytes"], 3 * len(big))
             self.assertEqual(listed["maxTotalBytes"], mod.MAX_SOUNDS_TOTAL_BYTES)
             self.assertEqual(listed["maxBytes"], mod.MAX_SOUND_BYTES)
@@ -2690,9 +2699,8 @@ class TestSonosAdmin(unittest.TestCase):
         self.assertEqual(snap["callbackBase"], "http://hs:8082")
 
         # Persistence — _sync_async should have written the dict as part
-        # of the atomic PersistedRegistry envelope.
-        self.assertIn("PersistedRegistry", fw.stores)
-        self.assertIn(b'"defaults"', fw.stores["PersistedRegistry"])
+        # of the saved registry.
+        self.assertEqual(saved_registry(self.mod, fw.stores)["defaults"]["pollInterval"], 30)
         # Wipe and reload through _load_persisted; values must come back.
         with self.mod._registry_lock:
             self.mod._player_defaults.update({
@@ -3557,10 +3565,8 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
             fw = StubFramework()
             lm = adm.LogicModule(fw)
             lm._persist()
-            raw = fw.stores["PersistedRegistry"]
-            raw = raw.decode("iso-8859-15") if isinstance(raw, bytes) else raw
-            self.assertNotIn("geheim123", raw)
-            env = json.loads(raw)
+            env = saved_registry(adm, fw.stores)
+            self.assertNotIn("geheim123", json.dumps(env))
             self.assertTrue(env["access"]["pwHash"])
             # Wipe, reload, and the same password still works.
             with adm._registry_lock:
@@ -3584,13 +3590,15 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
             adm._sounds["snd_seed"] = {
                 "id": "snd_seed", "name": "S", "filename": "s.wav",
                 "mime": "audio/wav", "source": "uploaded", "size": 8,
+                "sha256": __import__("hashlib").sha256(b"RIFFxxxx").hexdigest(),
                 "_data": b"RIFFxxxx",
             }
         try:
+            adm._write_sound_file("snd_seed", b"RIFFxxxx")
             fw = StubFramework()
             lm = adm.LogicModule(fw)
             lm._persist()
-            self.assertIn("PersistedRegistry", fw.stores)
+            self.assertIsNotNone(saved_registry(adm, fw.stores))
 
             class _Slot:
                 def __init__(self, v): self.value = v
@@ -3603,9 +3611,11 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
             fw2.set_store = lambda k, v: writes.append(k)
             lm2._persist()
             self.assertEqual(writes, [])
+            self.assertEqual(adm.get_sound_bytes("snd_seed"), b"RIFFxxxx")
         finally:
             with adm._registry_lock:
                 adm._sounds.pop("snd_seed", None)
+            adm._remove_sound_file("snd_seed")
 
     def test_lan_page_refuses_foreign_host_names(self):
         """DNS-rebinding guard: a browser that reaches the HS through
@@ -4065,9 +4075,9 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
         with adm._registry_lock:
             self.assertNotIn("old", adm._players)
         lm._persist()                                    # e.g. a discovery
-        self.assertNotIn("PersistedRegistry", fw.stores)
+        self.assertEqual(fw.stores, {})
         lm._persist(user_change=True)                    # user edits in the UI
-        self.assertIn("PersistedRegistry", fw.stores)
+        self.assertIsNotNone(saved_registry(adm, fw.stores))
 
     def test_legacy_stores_cleared_after_migration(self):
         adm = self.admin
@@ -4082,9 +4092,12 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
             adm._players.clear()
         try:
             lm._load_persisted({"PersistedPlayers": _Slot(legacy.encode())})
+            self.assertTrue(lm._sb_force)
             lm._persist()
-            self.assertIn("PersistedRegistry", fw.stores)
-            self.assertEqual(fw.stores["PersistedPlayers"], b"")
+            self.assertEqual([p["id"] for p in saved_registry(adm, fw.stores)["players"]], ["mig"])
+            # The banks overwrite the old stores; nothing else clears them
+            # (they are bank stores now).
+            self.assertNotIn("PersistedPlayers", fw.stores)
         finally:
             with adm._registry_lock:
                 adm._players.clear()
@@ -4648,17 +4661,20 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
         self.assertEqual(r["sound"]["name"], "Doorbell")
         self.assertEqual(r["sound"]["size"], len(payload))
         self.assertEqual(r["sound"]["source"], "uploaded")
-        # data_b64 must NOT round-trip through the public listing
+        # data_b64 must NOT round-trip through the public listing; the
+        # built-in slow whoop is always listed too.
         listing = lm.api_list_sounds()
-        self.assertEqual(len(listing["sounds"]), 1)
+        self.assertEqual([x["source"] for x in listing["sounds"]], ["uploaded", "builtin"])
         self.assertNotIn("data_b64", listing["sounds"][0])
         # Module-level get_sound_bytes returns the bytes
         sid = r["sound"]["id"]
         self.assertEqual(self.admin.get_sound_bytes(sid), payload)
-        # The publish/persist happened in node context; sounds have
-        # their own store, outside the players/presets envelope.
-        self.assertIn("PersistedSounds", fw.stores)
-        self.assertNotIn(b'"sounds"', fw.stores["PersistedRegistry"])
+        # The bytes are a file; the saved registry holds what it is.
+        with open(self.admin._sound_file(sid), "rb") as fh:
+            self.assertEqual(fh.read(), payload)
+        meta = saved_registry(self.admin, fw.stores)["sounds"]
+        self.assertEqual([(m["id"], m["size"]) for m in meta], [(sid, len(payload))])
+        self.assertNotIn("PersistedSounds", fw.stores)
         # Round-trip through the retentive store
         with self.admin._registry_lock:
             self.admin._sounds.clear()
@@ -4668,10 +4684,13 @@ class TestPlayerStationFromAdmin(unittest.TestCase):
             def __getitem__(self, k): return _Slot(fw.stores.get(k, b""))
         lm._load_persisted(_Store())
         self.assertEqual(self.admin.get_sound_bytes(sid), payload)
-        # Remove
+        # Remove: the file goes too.
         lm.api_remove_sound(sid)
         with self.admin._registry_lock:
-            self.assertEqual(len(self.admin._sounds), 0)
+            self.assertEqual([r for r in self.admin._sounds.values() if r.get("source") != "builtin"], [])
+        self.assertFalse(os.path.exists(self.admin._sound_file(sid)))
+        with self.assertRaises(ValueError):
+            lm.api_remove_sound(self.admin.BUILTIN_WHOOP_ID)
 
     def test_admin_api_add_sound_rejects_oversized(self):
         fw = StubFramework()
@@ -7069,7 +7088,7 @@ class TestScaleAndRobustness(unittest.TestCase):
             self._scan_with(ssdp, topo, udn)
             self.assertEqual(adm._players, {})
             # Kept across a restart.
-            snap = json.loads(lm._persist_snapshot()[0])
+            snap = json.loads(lm._persist_snapshot())
             self.assertEqual(snap["ignored"], ["RINCON_A", "RINCON_V"])
             # Added back by hand: found by scans again.
             orig_get, orig_mac = adm._http, adm._resolve_mac_for_ip
@@ -7206,7 +7225,7 @@ class TestLifecycleAndUiFixes(unittest.TestCase):
         self.assertEqual(fw._debug.fields.get("Persist failures"), 1.0)
         fw.set_store = orig
         lm._persist()               # the next call retries the write
-        self.assertIn("PersistedRegistry", fw.stores)
+        self.assertIsNotNone(saved_registry(self.admin, fw.stores))
         self.assertEqual(fw.outputs["LastError"], b"")
 
     def test_most_important_error_is_shown(self):
@@ -9706,6 +9725,40 @@ class TestAlarm(unittest.TestCase):
         lm._alarm_input(0, 3)
         self.assertEqual(sp.mute, False)
 
+    def test_a_lost_alarm_sound_plays_the_built_in_whoop(self):
+        """The chosen sound's file is gone (a restart, a firmware update):
+        the Admin's built-in slow whoop sounds instead, LastError says
+        why; a test message without its sound only stops and mutes."""
+        with self.admin._registry_lock:
+            self.admin._sounds["snd_w"]["missing"] = True
+            self.admin._sounds["snd_w"]["_data"] = b""
+        fw, lm, sp = self._block()
+        lm._alarm_input(1)
+        self.assertEqual(self._path(sp.uri), "/sounds/builtin_whoop/slow-whoop.wav")
+        self.assertEqual((sp.state, sp.volume, sp.mute), ("PLAYING", 60, False))
+        self.assertEqual(fw.outputs["LastError"], b"ALARM_SOUND_NOT_FOUND")
+        lm._alarm_kick()
+        self.assertEqual(fw.outputs["AlarmActive"], 1)
+        lm._alarm_input(0)
+        with self.admin._registry_lock:
+            self.admin._player_defaults["testSoundId"] = "snd_w"
+        fw, lm, sp = self._block(_FakeSpeaker(state="PLAYING", mute=False))
+        lm._alarm_input(1, 3)
+        self.assertEqual((sp.state, sp.mute), ("STOPPED", True))
+        self.assertEqual(fw.outputs["LastError"], b"ALARM_SOUND_NOT_FOUND")
+
+    def test_the_kept_state_stays_below_what_a_store_keeps(self):
+        """A store keeps 10,000 bytes across a restart: metadata full of
+        non-ASCII titles (escaped six-fold in JSON) is dropped first."""
+        meta = "<DIDL-Lite><dc:title>" + "\u00e9\u00e8\u00ea" * 600 + "</dc:title></DIDL-Lite>"
+        fw, lm, sp = self._block(_FakeSpeaker(meta=meta[:4900]))
+        lm._alarm_input(1)
+        stored = fw.stores["PersistedAlarm"]
+        self.assertLessEqual(len(stored), 9000)
+        kept = json.loads(stored.decode())
+        self.assertEqual((kept["meta"], kept["uri"], kept["volume"]), ("", _FakeSpeaker.RADIO, 20))
+        self.assertEqual(lm._alarm_restore["meta"], meta[:4900])     # still in memory
+
     # --- after a test message the music goes on --------------------------
 
     QUEUE = "x-rincon-queue:RINCON_AL1#0"
@@ -9913,7 +9966,7 @@ class TestAlarm(unittest.TestCase):
         lm = adm.LogicModule(StubFramework())
         lm._sync_async = lambda: None
         get = adm.get_alarm_settings
-        self.assertEqual(get(self.SPEC), {"volume": 60, "soundId": "snd_w",
+        self.assertEqual(get(self.SPEC), {"volume": 60, "soundId": "snd_w", "fallback": False,
                                           "soundIndex": 1, "soundName": "Slow whoop"})
         lm.api_set_player_defaults({"alarmVolume": 150})
         self.assertEqual(get(self.SPEC)["volume"], 100)
@@ -10057,6 +10110,333 @@ class TestAlarm(unittest.TestCase):
             self.assertEqual(size, 5 * 4 * gen.RATE * 2 + 44)
         with self.assertRaises(ValueError):
             gen.one_cycle("triangle")
+
+
+class _HsStore(dict):
+    """The stores as a HomeServer gives them back after a restart: each
+    value cut to its first 10,000 bytes (measured on the owner's
+    HomeServer: set_store takes more without an error)."""
+
+    def __init__(self, stores, keep=10000):
+        dict.__init__(self, {k: (v[:keep] if isinstance(v, bytes) else v) for k, v in stores.items()})
+
+    def __getitem__(self, k):
+        return StubSlot(dict.get(self, k, b""))
+
+
+class TestStorageOnTheHomeServer(unittest.TestCase):
+    """The registry in two banks of stores below 10,000 bytes each, the
+    sounds as files, the built-in slow whoop."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.modules.setdefault("requests", _make_requests_stub())
+        cls.adm = load_module(ADMIN_PY, "sonos_admin_22001_storage")
+
+    def setUp(self):
+        adm = self.adm
+        self._saved = {k: dict(getattr(adm, k)) for k in ("_players", "_stations", "_groups", "_sounds",
+                                                          "_player_defaults")}
+        with adm._registry_lock:
+            for k in ("_players", "_stations", "_groups", "_sounds"):
+                getattr(adm, k).clear()
+
+    def tearDown(self):
+        adm = self.adm
+        with adm._registry_lock:
+            for k, v in self._saved.items():
+                getattr(adm, k).clear()
+                getattr(adm, k).update(v)
+
+    def _admin(self):
+        fw = StubFramework()
+        lm = self.adm.LogicModule(fw)
+        lm.debug = fw.create_debug_section()
+        return fw, lm
+
+    def _restart(self, stores, keep=10000):
+        """A new Admin block loading what the HomeServer kept."""
+        adm = self.adm
+        with adm._registry_lock:
+            for k in ("_players", "_stations", "_groups", "_sounds"):
+                getattr(adm, k).clear()
+        fw, lm = self._admin()
+        fw.stores.update(stores)
+        lm._persist_blocked = True
+        lm._load_persisted(_HsStore(stores, keep))
+        if not lm._envelope_corrupt:
+            lm._seed_persist_cache()
+            lm._persist_blocked = False
+        adm._ensure_builtin_sounds()
+        lm._check_sounds()
+        return fw, lm
+
+    def _school(self, n=120):
+        """n speakers with a household token each (it hardly packs: about
+        100 bytes per speaker in the stores, so 120 take two pieces)."""
+        adm = self.adm
+        rnd = __import__("random").Random(n)
+        with adm._registry_lock:
+            for i in range(n):
+                pid = "RINCON_%012X01400" % (0x5CAA00000000 + i)
+                adm._players[pid] = {"id": pid, "uuid": pid, "ip": "10.20.%d.%d" % (i // 200, i % 200 + 10),
+                                     "mac": "", "name": "", "zoneName": "Lokaal %d" % i, "model": "Era 100",
+                                     "source": "ssdp", "token": "%064x" % rnd.getrandbits(256)}
+            for k in range(30):
+                adm._stations["s%d" % k] = {"id": "s%d" % k, "name": "Station %d" % k,
+                                            "uri": "x-sonosapi-stream:s%d?sid=254" % k,
+                                            "metadata": "<DIDL-Lite><item><dc:title>Station %d</dc:title>"
+                                                        "</item></DIDL-Lite>" % k}
+
+    def _upload(self, lm, name, data):
+        return lm.api_add_sound({"name": name, "filename": name + ".mp3",
+                                 "data_b64": base64.b64encode(data).decode()})["sound"]["id"]
+
+    # --- the registry in banks -------------------------------------------
+
+    def test_a_school_registry_survives_a_restart(self):
+        """120 speakers and 30 stations: about 30 KB of JSON, three times
+        what one store keeps. Packed into one bank of stores below 9,000
+        bytes it comes back whole."""
+        self._school()
+        fw, lm = self._admin()
+        lm._persist()
+        raw = lm._persist_snapshot()
+        self.assertGreater(len(raw), 20000)
+        self.assertTrue(all(len(v) <= 9000 for v in fw.stores.values()))
+        fw2, lm2 = self._restart(fw.stores)
+        self.assertFalse(lm2._envelope_corrupt)
+        self.assertEqual(len(self.adm._players), 120)
+        self.assertEqual(len(self.adm._stations), 30)
+        # What 1.1.24 wrote (one JSON store) did not: cut at 10,000 bytes.
+        fw3, lm3 = self._restart({"PersistedRegistry": raw.encode()})
+        self.assertTrue(lm3._envelope_corrupt)
+
+    def test_banks_take_turns_and_keep_the_save_before(self):
+        adm = self.adm
+        self._school(120)                               # two pieces per save
+        fw, lm = self._admin()
+        lm._persist()                                   # save 1 in bank B
+        with adm._registry_lock:
+            adm._players["RINCON_5CAA0000000001400"]["zoneName"] = "Aula"
+        # Save 2 into bank A fails after its first store.
+        orig, calls = fw.set_store, []
+
+        def flaky(key, value):
+            calls.append(key)
+            if len(calls) == 2:
+                raise IOError("flash error")
+            orig(key, value)
+        fw.set_store = flaky
+        lm._persist()
+        self.assertEqual(fw.outputs["LastError"], b"PERSIST_FAILED: registry")
+        fw2, lm2 = self._restart(fw.stores)
+        self.assertEqual((lm2._sb_gen, lm2._sb_bank), (1, 1))      # save 1, bank B
+        self.assertEqual(adm._players["RINCON_5CAA0000000001400"]["zoneName"], "Lokaal 0")
+        # The next save goes into bank A again, as save 2.
+        lm2._persist(user_change=True)
+        with adm._registry_lock:
+            adm._players["RINCON_5CAA0000000001400"]["zoneName"] = "Aula"
+        lm2._persist()
+        self.assertEqual((lm2._sb_gen, lm2._sb_bank), (2, 0))
+        fw3, lm3 = self._restart(fw2.stores)
+        self.assertEqual(adm._players["RINCON_5CAA0000000001400"]["zoneName"], "Aula")
+
+    def test_a_save_kept_only_in_part_falls_back_to_the_one_before(self):
+        adm = self.adm
+        self._school(120)
+        fw, lm = self._admin()
+        lm._persist()                                   # save 1, bank B
+        with adm._registry_lock:
+            adm._players["RINCON_5CAA0000000001400"]["zoneName"] = "Aula"
+        lm._persist()                                   # save 2, bank A (2 stores)
+        self.assertTrue(fw.stores["PersistedPlayers"].startswith(b"SSB1 2 2 "))
+        kept = dict(fw.stores)
+        kept["PersistedPlayers"] = b""                  # flash got only the first store
+        fw2, lm2 = self._restart(kept)
+        self.assertEqual((lm2._sb_gen, lm2._sb_bank), (1, 1))
+        self.assertEqual(adm._players["RINCON_5CAA0000000001400"]["zoneName"], "Lokaal 0")
+        self.assertTrue(any("incomplete" in p for p in lm2._sb_problems))
+        # A piece changed: the digest refuses it, the other bank loads.
+        kept = dict(fw.stores)
+        kept["PersistedRegistry"] = kept["PersistedRegistry"][:500] + b"A" + kept["PersistedRegistry"][501:]
+        fw3, lm3 = self._restart(kept)
+        self.assertEqual(lm3._sb_gen, 1)
+        # Both banks damaged: start empty, overwrite nothing until a change.
+        kept["PersistedGroups"] = kept["PersistedGroups"][:-10]
+        fw4, lm4 = self._restart(kept)
+        self.assertTrue(lm4._envelope_corrupt)
+        self.assertEqual(adm._players, {})
+        before = dict(fw4.stores)
+        lm4._persist()
+        self.assertEqual(fw4.stores, before)
+
+    def test_too_large_a_registry_keeps_the_last_save(self):
+        adm = self.adm
+        fw, lm = self._admin()
+        with adm._registry_lock:
+            adm._players["p1"] = {"id": "p1", "uuid": "RINCON_P1", "ip": "10.0.0.1", "mac": "",
+                                  "zoneName": "Keuken", "source": "manual"}
+        lm._persist()
+        with adm._registry_lock:
+            adm._players["p1"]["notes"] = base64.b64encode(os.urandom(40000)).decode()
+        lm._persist()
+        self.assertTrue(fw.outputs["LastError"].startswith(b"PERSIST_FAILED: registry too large"))
+        self.assertEqual(saved_registry(adm, fw.stores)["players"][0].get("notes"), None)
+
+    def test_the_layout_before_moves_into_banks_and_files(self):
+        """1.1.24: one JSON envelope, the sounds with their bytes in
+        PersistedSounds. Read once, written into the banks and files at
+        once; the sounds store is emptied after that."""
+        adm = self.adm
+        data = b"ID3" + bytes(range(256)) * 80         # its store above 10,000 bytes
+        old_env = {"v": 1, "players": [{"id": "p1", "uuid": "RINCON_P1", "ip": "10.0.0.1",
+                                        "mac": "", "zoneName": "Aula", "source": "ssdp"}],
+                   "stations": [], "groups": [], "cloud": {}, "ignored": [],
+                   "defaults": {"alarmSoundId": "snd_old", "alarmVolume": 70}, "access": {}}
+        old_sounds = [{"id": "snd_old", "name": "Ontruiming", "filename": "o.mp3", "source": "uploaded",
+                       "mime": "audio/mpeg", "num": 1, "size": len(data),
+                       "data_b64": base64.b64encode(data).decode()}]
+        stores = {"PersistedRegistry": json.dumps(old_env).encode(),
+                  "PersistedSounds": json.dumps(old_sounds).encode()}
+        fw, lm = self._restart(stores, keep=10 ** 9)    # not cut: no restart since the upload
+        self.assertTrue(lm._sb_force)
+        lm._persist()
+        self.assertEqual(fw.stores["PersistedSounds"], b"")
+        self.assertEqual(saved_registry(adm, fw.stores)["defaults"]["alarmSoundId"], "snd_old")
+        with open(adm._sound_file("snd_old"), "rb") as fh:
+            self.assertEqual(fh.read(), data)
+        fw2, lm2 = self._restart(fw.stores)
+        self.assertEqual(adm.get_sound_bytes("snd_old"), data)
+        self.assertEqual(adm.get_alarm_settings()["soundIndex"], 1)
+        # After a restart 1.1.24's sounds store was cut and is no use: the
+        # registry still loads, the sounds are gone (they were already).
+        stores["PersistedSounds"] = stores["PersistedSounds"][:10000]
+        adm._remove_sound_file("snd_old")
+        fw3, lm3 = self._restart(stores)
+        self.assertEqual(list(adm._players), ["p1"])
+        self.assertNotIn("snd_old", adm._sounds)
+
+    def test_an_alarm_sound_lost_before_the_update_plays_the_whoop(self):
+        """1.1.24 lost its sounds at every restart, but kept the alarm
+        settings that chose them: the first start of 1.1.25 finds ids that
+        are in no list. The alarm plays the built-in whoop, LastError says
+        so, and the Alarm section can still be saved."""
+        adm = self.adm
+        old_env = {"v": 1, "players": [], "stations": [], "groups": [], "cloud": {}, "ignored": [],
+                   "defaults": {"alarmSoundId": "snd_gone", "testSoundId": "snd_gone2", "alarmVolume": 70},
+                   "access": {}}
+        fw, lm = self._restart({"PersistedRegistry": json.dumps(old_env).encode(),
+                                "PersistedSounds": b'[{"id":"snd_gone","name":"Ontruiming","data_b64":"SUQz'})
+        self.assertEqual(fw.outputs["LastError"], b"SOUNDS_MISSING: 2 sounds lost at a restart; upload them again")
+        cfg = adm.get_alarm_settings()
+        self.assertEqual((cfg["soundIndex"], cfg["fallback"]), (adm.BUILTIN_WHOOP_NUM, True))
+        self.assertEqual(adm.get_alarm_settings(None, "test")["soundIndex"], 0)
+        lm.api_set_player_defaults({"alarmSoundId": "snd_gone", "alarmVolume": 75})    # unchanged: fine
+        with self.assertRaises(ValueError):
+            lm.api_set_player_defaults({"drillSoundId": "snd_other"})                   # not there: refused
+        lm.api_set_player_defaults({"alarmSoundId": adm.BUILTIN_WHOOP_ID, "testSoundId": ""})
+        self.assertEqual(fw.outputs["LastError"], b"")
+        self.assertEqual(adm.get_alarm_settings()["fallback"], False)
+        with self.assertRaises(ValueError):
+            lm.api_set_player_defaults({"testSoundId": adm.BUILTIN_WHOOP_ID})
+
+    # --- sounds as files -------------------------------------------------
+
+    def test_sounds_come_back_from_their_files(self):
+        adm = self.adm
+        fw, lm = self._admin()
+        a = b"ID3" + os.urandom(3000)
+        b = b"ID3" + os.urandom(2000)
+        sa, sb = self._upload(lm, "Bel", a), self._upload(lm, "Ontruiming", b)
+        lm.api_set_player_defaults({"alarmSoundId": sb})
+        self.assertNotIn("PersistedSounds", fw.stores)
+        self.assertTrue(all(len(v) <= 9000 for v in fw.stores.values()))
+        fw2, lm2 = self._restart(fw.stores)
+        self.assertEqual((adm.get_sound_bytes(sa), adm.get_sound_bytes(sb)), (a, b))
+        self.assertEqual(fw2.outputs.get("LastError", b""), b"")
+        self.assertEqual(adm.get_sound(1)["name"], "Bel")
+        adm._remove_sound_file(sa)
+        adm._remove_sound_file(sb)
+
+    def test_a_lost_file_is_shown_and_healed_by_uploading_it_again(self):
+        adm = self.adm
+        fw, lm = self._admin()
+        data = b"ID3" + os.urandom(4000)
+        sid = self._upload(lm, "Ontruiming", data)
+        other = self._upload(lm, "Bel", b"ID3" + os.urandom(100))
+        lm.api_set_player_defaults({"alarmSoundId": sid, "drillSoundId": sid, "testSoundId": sid})
+        num = adm._sounds[sid]["num"]
+        adm._remove_sound_file(sid)                     # a firmware update, say
+        with open(adm._sound_file(other), "ab") as fh:
+            fh.write(b"x")                              # changed: does not match its digest
+        fw2, lm2 = self._restart(fw.stores)
+        listed = {x["id"]: x for x in lm2.api_list_sounds()["sounds"]}
+        self.assertTrue(listed[sid]["missing"] and listed[other]["missing"])
+        self.assertEqual(lm2.api_list_sounds()["missing"], 2)
+        self.assertEqual(fw2.outputs["LastError"],
+                         b"SOUNDS_MISSING: 2 sounds lost at a restart; upload them again")
+        self.assertIsNone(adm.get_sound_bytes(sid))
+        self.assertEqual(adm.get_sound_url(num, "10.0.0.2", 8080), "")
+        # The alarm and the drill play the built-in whoop meanwhile; a test none.
+        for kind in ("alarm", "drill"):
+            cfg = adm.get_alarm_settings(None, kind)
+            self.assertEqual((cfg["soundIndex"], cfg["fallback"], cfg["soundId"]),
+                             (adm.BUILTIN_WHOOP_NUM, True, sid))
+        self.assertEqual(adm.get_alarm_settings(None, "test")["soundIndex"], 0)
+        # Uploaded again under its name: same id, number and alarm place.
+        self.assertEqual(self._upload(lm2, "ontruiming", data), sid)
+        self.assertEqual(adm._sounds[sid]["num"], num)
+        self.assertNotIn("missing", adm._sounds[sid])
+        self.assertEqual(adm.get_alarm_settings()["soundIndex"], num)
+        lm2.api_remove_sound(other)
+        self.assertEqual(fw2.outputs["LastError"], b"")
+        fw3, lm3 = self._restart(fw2.stores)
+        self.assertEqual(adm.get_sound_bytes(sid), data)
+        adm._remove_sound_file(sid)
+
+    def test_an_upload_the_homeserver_cannot_save_is_refused(self):
+        adm = self.adm
+        fw, lm = self._admin()
+        with mock.patch.object(adm, "_write_sound_file", side_effect=PermissionError(13, "Permission denied")):
+            with self.assertRaises(ValueError) as cm:
+                self._upload(lm, "Bel", b"ID3" + b"\0" * 100)
+        self.assertIn("did not let the Admin save the file (Permission denied)", str(cm.exception))
+        self.assertEqual([r for r in adm._sounds.values() if r.get("source") != "builtin"], [])
+
+    # --- the built-in slow whoop -----------------------------------------
+
+    def test_the_built_in_whoop_is_the_scripts_whoop(self):
+        adm = self.adm
+        spec = importlib.util.spec_from_file_location("msw_builtin", ROOT / "scripts" / "make_slow_whoop.py")
+        gen = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gen)
+        self.assertEqual(adm._whoop_cycle(), gen.one_cycle())
+        wav = adm._builtin_whoop_wav()
+        self.assertEqual(len(wav), adm.WHOOP_WAV_BYTES)
+        self.assertEqual(adm._sniff_audio_mime(wav), "audio/wav")
+        self.assertIs(adm._builtin_whoop_wav(), wav)     # made once
+        adm._ensure_builtin_sounds()
+        self.assertEqual(adm.get_sound_bytes(adm.BUILTIN_WHOOP_ID), wav)
+        self.assertTrue(adm.get_sound_url(adm.BUILTIN_WHOOP_NUM, "10.0.0.2", 8080).endswith(
+            "/sounds/builtin_whoop/slow-whoop.wav"))
+
+    def test_the_built_in_whoop_takes_no_number_from_uploads(self):
+        adm = self.adm
+        fw, lm = self._admin()
+        adm._ensure_builtin_sounds()
+        sid = self._upload(lm, "Bel", b"ID3" + b"\0" * 100)
+        self.assertEqual(adm._sounds[sid]["num"], 1)
+        self.assertEqual(adm.get_sound_count(), 1)
+        listed = lm.api_list_sounds()
+        self.assertEqual([x["index"] for x in listed["sounds"]], [1, adm.BUILTIN_WHOOP_NUM])
+        self.assertEqual(listed["usedBytes"], 103)
+        with self.assertRaises(ValueError):
+            lm.api_update_sound(adm.BUILTIN_WHOOP_ID, {"name": "Mine"})
+        with self.assertRaises(ValueError):
+            lm.api_update_sound(sid, {"index": adm.BUILTIN_WHOOP_NUM})
+        self.assertNotIn("builtin", json.dumps(saved_registry(adm, fw.stores)["sounds"]))
+        adm._remove_sound_file(sid)
 
 
 class TestSlowWhoopSpeech(unittest.TestCase):

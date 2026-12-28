@@ -732,7 +732,10 @@ ALARM_RESTORE_GIVE_UP_S = 24 * 3600
 ALARM_PASS_STUCK_S = 120       # a check this old no longer blocks the next
 ALARM_VOLUME_DEFAULT = 60      # no Admin on the canvas
 ALARM_VOLUME_RETRY_S = 60      # a volume the speaker keeps lower: set again this often
-ALARM_META_MAX = 8000          # metadata kept to put the old source back
+ALARM_META_MAX = 5000          # metadata kept to put the old source back
+# A store keeps only its first 10,000 bytes across a restart on a
+# HomeServer (cut short without an error): PersistedAlarm stays below.
+ALARM_STORE_MAX = 9000
 # The three alarm inputs, most important first: a real alarm always wins
 # over a drill, a drill over a test message.
 ALARM_INPUTS = ((1, "Alarm", "alarm"), (2, "AlarmDrill", "drill"), (3, "AlarmTest", "test"))
@@ -3643,6 +3646,10 @@ class LogicModule:
         if cfg.get("soundIndex"):
             if not url:
                 note = "ALARM_SOUND_NOT_FOUND"
+            elif cfg.get("fallback"):
+                # The chosen sound's file is gone: the Admin's built-in
+                # slow whoop plays, and LastError says why.
+                note = "ALARM_SOUND_NOT_FOUND"
         else:
             # No Admin, no alarm sound chosen, or the chosen one is gone:
             # the speaker is only stopped and muted.
@@ -3937,9 +3944,18 @@ class LogicModule:
         """PersistedAlarm = the state from before the alarm, "" when there
         is none (node context). JSON escapes everything to ASCII."""
         try:
-            payload = ("" if self._alarm_restore is None else
-                       json.dumps(dict(self._alarm_restore, worst=self._alarm_worst),
-                                  separators=(",", ":")))
+            payload = ""
+            if self._alarm_restore is not None:
+                kept = dict(self._alarm_restore, worst=self._alarm_worst)
+                payload = json.dumps(kept, separators=(",", ":"))
+                for drop in ("meta", "uri"):
+                    # JSON escapes non-ASCII six-fold: drop what is
+                    # least needed until it fits (a source without its
+                    # metadata may not come back; volume and mute do).
+                    if len(payload) <= ALARM_STORE_MAX:
+                        break
+                    kept[drop] = ""
+                    payload = json.dumps(kept, separators=(",", ":"))
             self.fw.set_store("PersistedAlarm", payload.encode("ascii", "replace"))
         except Exception:  # noqa: BLE001 — best effort, like the preset store
             pass
@@ -4820,7 +4836,7 @@ class LogicModule:
         try:
             payload = json.dumps({
                 "idx":  int(self._active_station or 0),
-                "name": self._active_station_name or "",
+                "name": (self._active_station_name or "")[:1000],   # a store keeps 10,000 bytes
             }, separators=(",", ":"))
             self.fw.set_store(
                 "PersistedActivePreset",

@@ -2,10 +2,10 @@
 
 Every user-facing function the integration exposes, and where it lives
 in the HSL3 modules. Refreshed against the modules shipped in this
-repo: **LBS 22000 Sonos Player** v1.1.17 with 28 inputs / 29 outputs
-and two retentive stores, **LBS 22001 Sonos Admin** v1.1.24 with 8
-inputs / 8 outputs (envelope store `PersistedRegistry` +
-`PersistedSounds`), and **LBS 22002 Sonos Sound Enhancement** v1.1.11
+repo: **LBS 22000 Sonos Player** v1.1.18 with 28 inputs / 29 outputs
+and two retentive stores, **LBS 22001 Sonos Admin** v1.1.25 with 8
+inputs / 8 outputs (the registry in two banks of three stores, sounds
+as files), and **LBS 22002 Sonos Sound Enhancement** v1.1.11
 (optional companion) with 16 inputs / 20 outputs and no persistent
 state.
 
@@ -213,21 +213,24 @@ overrides via the same `get_player_tunables(spec)` lookup.
 
 | Store | Holds | Survives HS restart |
 | --- | --- | --- |
-| `PersistedRegistry` (LBS 22001) | One JSON envelope, written in a single atomic `set_store`: players (incl. per-player presets), global preset library (incl. DIDL-Lite metadata + type tag), group presets, Sonos Cloud credentials + tokens, Player Defaults, remote-access password hash + extra host names | yes |
-| `PersistedSounds` (LBS 22001) | Uploaded notification clips (incl. base64-encoded audio bytes) — separate so a large clip can never block the envelope write | yes |
+| Bank A `PersistedRegistry`, `PersistedPlayers`, `PersistedStations`; bank B `PersistedGroups`, `PersistedCloud`, `PersistedPlayerDefaults` (LBS 22001) | The registry - players (incl. per-player presets), global preset library (incl. DIDL-Lite metadata + type tag), group presets, Sonos Cloud credentials + tokens, Player Defaults, remote-access password hash + extra host names, what the uploaded sounds are (name, number, size, SHA-256) - packed (zlib, base64) in pieces of at most 9,000 bytes; the banks are written in turn (DESIGN-DECISIONS section 21) | yes |
+| `PersistedSounds` (LBS 22001) | Emptied: held the sounds up to 1.1.24 (read once and moved into files) | - |
+| Files in `/tmp/gira-sonos-admin/sounds` (LBS 22001) | The bytes of each uploaded sound, checked against size and SHA-256 at start; one that is gone shows as missing | yes (restart and OS reboot; a firmware update not known) |
 | `PersistedActivePreset` (LBS 22000) | Last ActiveStation index + name, republished at start-up | yes |
 | `PersistedAlarm` (LBS 22000) | The speaker's volume, mute and source from before an alarm, until they are put back; empty otherwise | yes |
 
-The older per-registry stores (`PersistedPlayers`, `PersistedStations`,
-`PersistedGroups`, `PersistedCloud`, `PersistedPlayerDefaults`) are
-read once for migration, then cleared.
+A store keeps only 10,000 bytes across a restart on a HomeServer, and a
+changed store list empties a module's stores at the transfer: the store
+lists never change, every value stays below 9,000 bytes. The layouts of
+1.1.24 (one JSON `PersistedRegistry`, `PersistedSounds`) and before are
+read once and written into the banks at the first start.
 
 Writes go through `_persist()` after every mutation, marshalled into
 node context via `run_in_context` so the HTTP-handler thread doesn't
 trigger `Hsl3ContextError`. Malformed legacy stores are tolerated
-(empty registries). A corrupt `PersistedRegistry` is not loaded and
-not overwritten: `LastError` shows `PERSIST_CORRUPT` until the first
-change in the UI saves again.
+(empty registries). When neither bank holds a complete save, nothing is
+loaded and nothing overwritten: `LastError` shows `PERSIST_CORRUPT`
+until the first change in the UI saves again.
 
 ## Error handling
 

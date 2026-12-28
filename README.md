@@ -100,7 +100,9 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
   DPTs in [docs/KNX-MAPPING.md](docs/KNX-MAPPING.md).
 - **Persistence.** Admin's registries (players, presets, group
   presets, cloud credentials, player defaults) survive HomeServer
-  restarts via HSL3 retentive stores.
+  restarts in HSL3 retentive stores: packed, in pieces below the
+  10,000 bytes a HomeServer keeps per store, in two banks written in
+  turn so a save cut short leaves the one before it whole.
 - **Graceful degradation.** If a listener can't bind, modules fall
   back to timer-based status polling and keep working.
 - **Join presets.** Create a preset in the Admin UI that joins another
@@ -116,8 +118,11 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
   On S1 hardware (no AudioClip service) it falls back to a snapshot /
   play / restore cycle. Library starts empty; drop in any MP3 / WAV /
   AAC / M4A / OGG / FLAC (checked by file content) up to 1 MB per
-  clip, 3 MB in total (kept in the HomeServer's retentive store, which
-  is written again in full after every change: use MP3, not WAV).
+  clip, 3 MB in total, kept as files on the HomeServer's disk (a
+  sound whose file is lost, e.g. after a firmware update, says so and
+  is filled in again by uploading it under the same name). A slow
+  whoop is built in (#900): the alarm plays it when the chosen sound's
+  file is missing.
 - **Evacuation alarm.** One KNX group address on the `Alarm` input of
   every Player block: while it is 1 every speaker leaves its group, is
   unmuted and plays the alarm sound (e.g. the slow whoop in
@@ -189,7 +194,7 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
 │   ├── test-message-nl.mp3              gong + "dit is een test"
 │   └── *-nl-en.mp3                      the same three, Dutch then English
 ├── tests/
-│   └── test_logic_modules.py    450 unit tests with a stubbed framework
+│   └── test_logic_modules.py    463 unit tests with a stubbed framework
 └── dist/
     ├── 22000_sonos_player.hslz  deployable archive (committed)
     ├── 22001_sonos_admin.hslz
@@ -241,7 +246,7 @@ on a machine that has the SDK.
 python3 tests/test_logic_modules.py
 ```
 
-450 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
+463 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
 URI normalisation, play-mode composition, transport-actions parsing,
 iso-8859-15 encoding), the
 `LogicModule` IO contract (string outputs are bytes, numeric outputs

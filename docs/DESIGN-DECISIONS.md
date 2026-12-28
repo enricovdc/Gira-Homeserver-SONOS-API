@@ -115,14 +115,10 @@ The three modules split state differently:
 - **Admin (LBS 22001)** writes players (incl. per-player presets),
   the global preset library (incl. DIDL-Lite metadata for
   cloud-service favorites), group presets, cloud credentials + tokens,
-  project-wide Player Defaults and the remote-access settings into
-  **one** envelope store, `PersistedRegistry`, with a single atomic
-  `set_store` — a power cut can't leave presets pointing at a player
-  that the store no longer holds. Uploaded sounds (audio bytes
-  base64-encoded) live in a separate `PersistedSounds` store so a
-  large clip can never block that write. The older per-registry
-  stores are read once for migration, then cleared. On `on_init` the
-  stores reload; every mutation writes back via `_persist`
+  project-wide Player Defaults, the remote-access settings and what
+  the uploaded sounds are as **one** registry, packed into two banks
+  of stores (section 21); the sounds' bytes are files. On `on_init`
+  the stores reload; every mutation writes back via `_persist`
   (marshalled into node context so HTTP-thread mutations don't trip
   `Hsl3ContextError`).
 
@@ -392,13 +388,16 @@ remote access via `/sonos/` does need the password).
 For an install that runs for years, a problem that only goes to the log
 is a problem nobody sees.
 
-**Storage.** A failed write of the retentive store (store full, flash
-error) sets `LastError = PERSIST_FAILED: registry|sounds` and counts on
-the debug page. The next change or scan retries; a good write clears it.
+**Storage.** A failed write of the retentive stores (flash error, or a
+registry too large for a bank) sets `LastError = PERSIST_FAILED:
+registry|registry too large: ...|sounds` and counts on the debug page.
+The next change or scan retries; a good write clears it. A sound whose
+file is gone sets `SOUNDS_MISSING` (section 21).
 
 **More than one problem at a time.** The Admin keeps every active
 problem by its code and shows the most important one (`PERSIST_CORRUPT`,
-`PERSIST_FAILED`, `DUPLICATE_ADMIN`, `PORT_BIND_FAILED`, `DISCOVERY`).
+`PERSIST_FAILED`, `SOUNDS_MISSING`, `DUPLICATE_ADMIN`, `PORT_BIND_FAILED`,
+`DISCOVERY`).
 With one slot, a scan error used to overwrite `PERSIST_CORRUPT`, and the
 next good scan then cleared `LastError` while saving was still off.
 
@@ -738,11 +737,11 @@ Wi-Fi and can be switched off. The help and the Admin page say so.
   option stays in the script, with one seed per sentence (`--seed
   1,3,1`) to redo a sentence that came out wrong, but its output has to
   be listened to sentence by sentence before use.
-- **Sounds as MP3, 1 MB per sound, 3 MB together.** The Admin keeps all
-  uploaded sounds in one retentive store and writes it again in full
-  (base64, a third larger) after every upload, rename or removal, in
-  the node context that every Sonos block of the project shares; the
-  SDK gives no size limit for a store. After the spoken sounds were
+- **Sounds as MP3, 1 MB per sound, 3 MB together.** Up to 1.1.24 the
+  Admin kept all uploaded sounds in one retentive store and wrote it
+  again in full (base64, a third larger) after every upload, rename or
+  removal, in the node context that every Sonos block of the project
+  shares (since 1.1.25 they are files: section 21). After the spoken sounds were
   uploaded as WAV (1.1 to 1.9 MB each; the old limit of 8 MB is an
   11 MB store) on a HomeServer, every Sonos block stood still for
   minutes: the Player blocks stopped reporting to the Admin, their
@@ -761,3 +760,81 @@ Wi-Fi and can be switched off. The help and the Admin page say so.
   removed. `make_slow_whoop.py` writes MP3 through ffmpeg when the
   name ends in `.mp3` (written to a file, not a pipe: ffmpeg puts the
   LAME header in afterwards); a WAV can be at most 23 s.
+
+## 21. Storage on the HomeServer: stores below 10,000 bytes, sounds as files
+
+**What the HomeServer does.** HSL3 documents no size limit for a store.
+The diagnostics module of the owner's Gira-HomeServer-Matter project
+measured on the owner's HomeServer (that repository's
+docs/SDK-RESEARCH.md, sections 7 and 16; HomeServer-tested):
+
+- a string store keeps only its **first 10,000 bytes** across a restart;
+  `set_store` takes a longer value without an error, and the module sees
+  the whole value until the restart;
+- 24 stores of 9,000 bytes each came back whole, binary-safe;
+- a module whose **store list changed** started with empty stores after
+  the project transfer (a new version with the same list kept them);
+- `/tmp` is an ext4 disk (3.7 GB, not a RAM disk, no clean-up rules)
+  where a module (uid 1000) may write, and a file there survived a
+  restart and an OS reboot from Expert; what a firmware update does to
+  it is not known.
+
+This explains what was seen with 1.1.24: uploaded sounds (one store of
+megabytes) were gone after every reboot, and the Player's
+`PersistedActivePreset` (A26) was empty after the update that added
+`PersistedAlarm` to its store list. It also means that 1.1.24's single
+`PersistedRegistry` envelope would have been cut, and lost, as soon as
+it passed 10,000 bytes: about twenty speakers.
+
+**The registry in two banks.** Since 1.1.25 the Admin packs its
+registry (JSON, then zlib, then base64: ASCII only) and splits it into
+pieces of at most 9,000 bytes over its own seven stores, the same list
+as always: bank A is `PersistedRegistry`, `PersistedPlayers`,
+`PersistedStations`, bank B `PersistedGroups`, `PersistedCloud`,
+`PersistedPlayerDefaults`. Every store says what it holds (`SSB1
+<generation> <index> <count> ` and its piece); a bank is a header line
+(`{"g", "n", "p", "sha256"}`) and the packed registry. A save goes into
+the bank that does not hold the newest complete save, so a save the
+HomeServer keeps only in part (it writes its stores to flash on its own
+schedule) leaves the one before it whole; loading takes the newest bank
+whose pieces are all there, unpack to the size the header names and match
+the digest. A bank holds 26 KB packed: 150 speakers with three own
+presets each, or 300 without, plus 50 stations. A registry that does not
+fit is not written (`PERSIST_FAILED: registry too large`) and the last
+save stays. The layout of 1.1.24 (one JSON `PersistedRegistry`, the
+sounds with their bytes in `PersistedSounds`) and the six-store layout
+before it are read once and written into the banks at the first start;
+`PersistedSounds` is then emptied. The same approach as the Matter
+project's LBS 23001 (`MSB2`), with fewer stores per bank because the
+store list may not change.
+
+**Sounds as files.** The bytes of an uploaded sound are a file in
+`/tmp/gira-sonos-admin/sounds` (written whole or not at all: temporary
+file, fsync, rename), in the HTTP thread: an upload no longer holds up
+the node context that all Sonos blocks share. The registry keeps each
+sound's name, number, size and SHA-256. At start every file is read and
+checked; a file that is gone or changed makes the sound **missing**: it
+stays in the list with its number and its place in the Alarm section,
+the page and `LastError` (`SOUNDS_MISSING: n sounds lost at a restart`)
+say so, and uploading a file under the same name fills it in again. The
+1 MB / 3 MB limits stay (the sounds are held in memory too, and MP3 is
+plenty).
+
+**The built-in slow whoop.** The Admin makes the slow whoop itself, the
+same samples as `scripts/make_slow_whoop.py` (a test checks they are
+equal): no file, no store. It is sound #900 (a number uploads never
+take or count from), selectable as alarm or drill sound, not as test
+sound (a test must not sound like the alarm). Made once, by a thread
+15 s after the start or on first use (about a second of CPU on the
+HomeServer; 1.4 MB WAV in memory). When the chosen alarm or drill sound
+is missing, `get_alarm_settings` gives the whoop instead (`fallback`),
+and the Player plays it with `LastError = ALARM_SOUND_NOT_FOUND`: an
+alarm never goes silent because a file was lost. A test without its
+sound stops and mutes, as before.
+
+**The Player.** Its store list does not change any more either.
+`PersistedAlarm` stays below 9,000 bytes: the source's metadata (JSON
+escapes non-ASCII six-fold) and then the source are left out of the
+store when it would be larger; volume and mute always fit.
+`PersistedActivePreset` keeps at most 1,000 characters of the name.
+

@@ -30,10 +30,13 @@ and LBS 22002 Sonos Admin nodes. Discover's KNX-friendly outputs
 input is the new ``DiscoveryTimeout``.
 """
 
+import base64
+import hashlib
 import html as _html
 import http.client
 import json
 import math
+import os
 import random
 import re
 import socket
@@ -542,15 +545,25 @@ def get_alarm_settings(spec=None, kind="alarm"):
             if not sid and kind == "drill":
                 sid = _player_defaults.get("alarmSoundId") or ""
             snd = _sounds.get(sid) if sid else None
+            fallback = False
+            if sid and (snd is None or snd.get("missing")):
+                if kind in ("alarm", "drill"):
+                    # The chosen sound is gone (its file lost at a restart):
+                    # the built-in slow whoop, never silence.
+                    _ensure_builtin_sounds()
+                    snd, fallback = _sounds.get(BUILTIN_WHOOP_ID), True
+                else:
+                    snd = None          # a test: no whoop that sounds like the alarm
             return {
                 "volume":     vol,
                 "soundId":    sid if isinstance(sid, str) else "",
                 "soundIndex": int(snd.get("num") or 0) if snd else 0,
                 "soundName":  (snd.get("name") or "") if snd else "",
+                "fallback":   fallback,
             }
     except Exception:  # noqa: BLE001 — an alarm must never fail on this
         return {"volume": ALARM_VOLUME_DEFAULT, "soundId": "",
-                "soundIndex": 0, "soundName": ""}
+                "soundIndex": 0, "soundName": "", "fallback": False}
 
 
 def _norm_mac(mac):
@@ -753,15 +766,22 @@ def _assign_nums(registry):
     numbering it had."""
     used = set()
     missing = []
+    # A built-in record (the slow whoop) has a fixed number that no other
+    # record takes and that does not count as "the highest in use".
+    reserved = set(r.get("num") for r in registry.values() if r.get("source") == "builtin")
     for rec in registry.values():
+        if rec.get("source") == "builtin":
+            continue
         n = rec.get("num")
-        if type(n) is int and n >= 1 and n not in used:
+        if type(n) is int and n >= 1 and n not in used and n not in reserved:
             used.add(n)
         else:
             missing.append(rec)
     nxt = max(used) if used else 0
     for rec in sorted(missing, key=lambda r: (r.get("name") or "").lower()):
         nxt += 1
+        while nxt in reserved:
+            nxt += 1
         rec["num"] = nxt
 
 
@@ -781,7 +801,7 @@ def _find_num(registry, n):
 
 def _max_num(registry):
     _assign_nums(registry)
-    return max((r["num"] for r in registry.values()), default=0)
+    return max((r["num"] for r in registry.values() if r.get("source") != "builtin"), default=0)
 
 
 def _set_num(registry, rec, value, shown_offset=0):
@@ -1157,6 +1177,283 @@ LOGIN_MAX_BYTES = 4096
 MAX_SOUNDS_TOTAL_BYTES = 3 * 1024 * 1024
 
 
+# ---------------------------------------------------------------------------
+# Retentive stores. On the owner's HomeServer a string store kept only its
+# first 10,000 bytes across a restart, cut short without an error from
+# set_store, while 24 stores of 9,000 bytes came back whole; and a module
+# whose store list had changed started with empty stores after the
+# project transfer (measured by the diagnostics module of the
+# Gira-HomeServer-Matter project, docs/SDK-RESEARCH.md there, sections 7
+# and 16). So the registry is packed (zlib, then base64: ASCII only) and
+# split into pieces of at most 9,000 bytes over the Admin's own stores -
+# the same list as before, never changed - in two banks of three that are
+# written in turn: a save the HomeServer keeps only in part leaves the one
+# before it whole in the other bank. Each store says what it holds:
+# "SSB1 <generation> <index> <count> " and its piece; the bank is a header
+# line ({"g", "n", "p", "sha256"}) and the packed registry. The seventh
+# store held the sounds before 1.1.25 and is emptied: sounds are files
+# (SOUND_DIR).
+# ---------------------------------------------------------------------------
+
+STORE_BANKS = (("PersistedRegistry", "PersistedPlayers", "PersistedStations"),
+               ("PersistedGroups", "PersistedCloud", "PersistedPlayerDefaults"))
+STORE_SPARE = "PersistedSounds"
+SB_MAGIC = b"SSB1"
+SB_CHUNK_MAX = 9000             # bytes written into one store, prefix included
+SB_PREFIX_MAX = 48              # "SSB1 <generation> <index> <count> " at most
+SB_UNPACKED_MAX = 4 << 20       # bytes a bank may unpack to
+SB_GEN_MAX = (1 << 53) - 1
+SB_CAPACITY = len(STORE_BANKS[0]) * (SB_CHUNK_MAX - SB_PREFIX_MAX) - 200
+
+
+def sb_pack(generation, data):
+    """The values for one bank's stores, in order (unused ones b""),
+    holding ``data`` (ASCII bytes) as save ``generation``. ValueError when
+    it does not fit."""
+    packed = base64.b64encode(zlib.compress(data, 9))
+    head = json.dumps({"g": generation, "n": len(data), "p": len(packed),
+                       "sha256": hashlib.sha256(data).hexdigest()},
+                      sort_keys=True, separators=(",", ":")).encode("ascii")
+    body = head + b"\n" + packed
+    if len(body) > SB_CAPACITY:
+        raise ValueError("it needs %d bytes packed, the stores hold %d" % (len(body), SB_CAPACITY))
+    size = SB_CHUNK_MAX - SB_PREFIX_MAX
+    pieces = [body[i:i + size] for i in range(0, len(body), size)]
+    out = [b""] * len(STORE_BANKS[0])
+    for i, piece in enumerate(pieces):
+        out[i] = b"%s %d %d %d " % (SB_MAGIC, generation, i + 1, len(pieces)) + piece
+    return out
+
+
+def _sb_unpack(generation, body):
+    """(data, "") of a complete bank body, or (None, why not)."""
+    head, sep, packed = body.partition(b"\n")
+    if not sep:
+        return None, "save %d has no header" % generation
+    try:
+        h = json.loads(head.decode("ascii"))
+        n = int(h["n"])
+        if h.get("g") != generation or h.get("p") != len(packed):
+            return None, "save %d was cut short" % generation
+        if not 0 <= n <= SB_UNPACKED_MAX:
+            return None, "save %d is too large" % generation
+        z = zlib.decompressobj()
+        data = z.decompress(base64.b64decode(packed, validate=True), n + 1)
+        if len(data) != n or z.unconsumed_tail:
+            return None, "save %d unpacks to the wrong size" % generation
+        if hashlib.sha256(data).hexdigest() != h.get("sha256"):
+            return None, "save %d does not match its digest" % generation
+        return data, ""
+    except (ValueError, KeyError, TypeError, AttributeError, zlib.error):
+        return None, "save %d is unreadable" % generation
+
+
+def sb_read(values):
+    """(generation, data, problem) of the newest complete save among one
+    bank's store values: (0, None, "") when the bank holds none of this
+    layout, (0, None, why) when it holds only damaged ones."""
+    found = {}
+    for v in values:
+        if not v or not v.startswith(SB_MAGIC + b" "):
+            continue
+        parts = v.split(b" ", 4)
+        if len(parts) != 5:
+            found.setdefault(0, {"bad": True})
+            continue
+        try:
+            gen, idx, count = int(parts[1]), int(parts[2]), int(parts[3])
+        except ValueError:
+            found.setdefault(0, {"bad": True})
+            continue
+        if not (1 <= gen <= SB_GEN_MAX and 1 <= idx <= count <= len(values)):
+            found.setdefault(0, {"bad": True})
+            continue
+        slot = found.setdefault(gen, {"count": count, "pieces": {}})
+        if slot.get("count") != count:
+            slot["bad"] = True
+        slot.setdefault("pieces", {})[idx] = parts[4]
+    if not found:
+        return 0, None, ""
+    problem = "no complete save"
+    for gen in sorted(found, reverse=True):
+        slot = found[gen]
+        if not gen or slot.get("bad"):
+            problem = "a damaged piece"
+            continue
+        if sorted(slot["pieces"]) != list(range(1, slot["count"] + 1)):
+            problem = "save %d is incomplete" % gen
+            continue
+        data, problem = _sb_unpack(gen, b"".join(slot["pieces"][i] for i in range(1, slot["count"] + 1)))
+        if data is not None:
+            return gen, data, ""
+    return 0, None, problem
+
+
+def sb_load(get):
+    """``get(store id) -> bytes``. (state, generation, bank, data,
+    problems): state "loaded" (the newest complete save, ``bank`` its
+    index in STORE_BANKS), "damaged" (pieces of this layout, but no
+    complete save) or "empty" (none of this layout)."""
+    best, problems, seen = None, [], False
+    for b, ids in enumerate(STORE_BANKS):
+        values = [get(sid) or b"" for sid in ids]
+        seen = seen or any(v.startswith(SB_MAGIC + b" ") for v in values)
+        gen, data, problem = sb_read(values)
+        if problem:
+            problems.append("bank %s: %s" % ("AB"[b], problem))
+        if data is not None and (best is None or gen > best[0]):
+            best = (gen, b, data)
+    if best is not None:
+        return "loaded", best[0], best[1], best[2], problems
+    return ("damaged" if seen else "empty"), 0, None, None, problems
+
+
+# ---------------------------------------------------------------------------
+# Sound files. Uploaded sounds are kept as files, not in the stores (a
+# store keeps 10,000 bytes): /tmp on the HomeServer is an ext4 disk (not a
+# RAM disk, no clean-up rules) where a module may write, and a file there
+# survived a restart and an OS reboot (the same Matter diagnostics). Not
+# known: a firmware update. The registry keeps each sound's name, number,
+# size and SHA-256; a file that is gone or changed makes the sound
+# "missing" (it keeps its number and its place in the Alarm section until
+# it is uploaded again under the same name, or removed).
+# ---------------------------------------------------------------------------
+
+SOUND_DIR = "/tmp/gira-sonos-admin/sounds"
+SOUND_FILE_MAX = 4 * 1024 * 1024        # read limit (sounds of the old 2 MB limit included)
+
+
+def _sound_file(sid):
+    return os.path.join(SOUND_DIR, re.sub(r"[^A-Za-z0-9_-]", "_", str(sid))[:80] + ".snd")
+
+
+def _write_sound_file(sid, data):
+    """Write the file whole or not at all (temporary file, fsync,
+    rename). Raises OSError."""
+    os.makedirs(SOUND_DIR, mode=0o700, exist_ok=True)
+    path = _sound_file(sid)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+    try:
+        fd = os.open(SOUND_DIR, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _read_sound_file(sid, size, sha256):
+    """The file's bytes when it is there with that size and digest,
+    else None."""
+    try:
+        with open(_sound_file(sid), "rb") as fh:
+            data = fh.read(SOUND_FILE_MAX + 1)
+    except OSError:
+        return None
+    if len(data) != size or hashlib.sha256(data).hexdigest() != sha256:
+        return None
+    return data
+
+
+def _remove_sound_file(sid):
+    for path in (_sound_file(sid), _sound_file(sid) + ".tmp"):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# The built-in slow whoop: made by the Admin itself (the same tone as
+# scripts/make_slow_whoop.py: 500 -> 1200 Hz in 3.5 s, 0.5 s pause, a
+# band-limited square wave, 8 cycles), so it needs no storage and is
+# always there: selectable as alarm or drill sound, and played instead of
+# a chosen alarm or drill sound whose file is missing. Made once, on first
+# use or by the warm-up thread at start (about a second of CPU on a
+# HomeServer); 1.4 MB WAV in memory.
+# ---------------------------------------------------------------------------
+
+BUILTIN_WHOOP_ID = "builtin_whoop"
+BUILTIN_WHOOP_NUM = 900
+WHOOP_RATE = 22050
+WHOOP_CYCLES = 8
+WHOOP_WAV_BYTES = 44 + WHOOP_CYCLES * 4 * WHOOP_RATE * 2
+_builtin_lock = threading.Lock()
+_builtin_cache = {}
+
+
+def _whoop_cycle():
+    """16-bit samples of one rise and its pause (make_slow_whoop.one_cycle)."""
+    rate, f_low, f_high, rise_s, pause_s, level, fade_s = WHOOP_RATE, 500.0, 1200.0, 3.5, 0.5, 0.8, 0.01
+    top_hz, taper_hz = 10000.0, 8000.0
+    harmonics = [(k, 1.0 / k) for k in range(1, int(top_hz // f_low) + 1, 2)]
+    n_rise, n_fade = int(round(rise_s * rate)), int(round(fade_s * rate))
+    sweep = (f_high - f_low) / rise_s
+    raw = []
+    for i in range(n_rise):
+        t = i / rate
+        phase = 2.0 * math.pi * (f_low * t + 0.5 * sweep * t * t)
+        freq = f_low + sweep * t
+        v = 0.0
+        for k, amp in harmonics:
+            f = k * freq
+            if f <= taper_hz:
+                v += amp * math.sin(k * phase)
+            elif f < top_hz:
+                v += amp * 0.5 * (1.0 + math.cos(math.pi * (f - taper_hz) / (top_hz - taper_hz))) \
+                    * math.sin(k * phase)
+        raw.append(v * min(1.0, i / n_fade, (n_rise - 1 - i) / n_fade))
+    peak = max(abs(v) for v in raw)
+    out = [int(round(32767 * level * v / peak)) for v in raw]
+    out.extend([0] * int(round(pause_s * rate)))
+    return out
+
+
+def _builtin_whoop_wav():
+    """The built-in slow whoop as WAV bytes (made once)."""
+    with _builtin_lock:
+        data = _builtin_cache.get(BUILTIN_WHOOP_ID)
+        if data is None:
+            import struct
+            cycle = _whoop_cycle()
+            frames = struct.pack("<%dh" % len(cycle), *cycle) * WHOOP_CYCLES
+            data = (b"RIFF" + struct.pack("<I", 36 + len(frames)) + b"WAVEfmt "
+                    + struct.pack("<IHHIIHH", 16, 1, 1, WHOOP_RATE, WHOOP_RATE * 2, 2, 16)
+                    + b"data" + struct.pack("<I", len(frames)) + frames)
+            _builtin_cache[BUILTIN_WHOOP_ID] = data
+        return data
+
+
+def _ensure_builtin_sounds():
+    """Put the built-in records into the library (caller may hold
+    _registry_lock: it is reentrant)."""
+    with _registry_lock:
+        if BUILTIN_WHOOP_ID not in _sounds:
+            _sounds[BUILTIN_WHOOP_ID] = {
+                "id": BUILTIN_WHOOP_ID, "name": "Slow whoop (built in)",
+                "filename": "slow-whoop.wav", "mime": "audio/wav", "source": "builtin",
+                "size": WHOOP_WAV_BYTES, "num": BUILTIN_WHOOP_NUM, "_data": b"",
+            }
+
+
+def _missing_sound_count():
+    """Sounds whose file is gone, and sounds still chosen in the Alarm
+    section that are not in the library at all (lost before 1.1.25)."""
+    with _registry_lock:
+        lost = set(r["id"] for r in _sounds.values() if r.get("missing") and not r.get("_writing"))
+        for _kind, key in ALARM_SOUND_KEYS:
+            sid = _player_defaults.get(key)
+            if sid and sid not in _sounds:
+                lost.add(sid)
+        return len(lost)
+
+
 def _uploaded_sound_bytes():
     """Bytes of audio the uploaded sounds hold together (what the
     retentive store carries, before base64)."""
@@ -1202,6 +1499,8 @@ def _public_sound(rec):
     for k in ("id", "name", "filename", "source", "size", "mime"):
         if k in rec:
             out[k] = rec[k]
+    if rec.get("missing"):
+        out["missing"] = True
     return out
 
 
@@ -1212,6 +1511,10 @@ def get_sound_bytes(sound_id):
     with _registry_lock:
         rec = _sounds.get(sound_id)
     if rec is None:
+        return None
+    if rec.get("source") == "builtin":
+        return _builtin_whoop_wav()
+    if rec.get("missing"):
         return None
     return rec.get("_data")
 
@@ -1274,7 +1577,7 @@ def get_sound_url(index_or_name, lan_ip, port):
     if not lan_ip or not port:
         return ""
     rec = get_sound(index_or_name)
-    if not rec:
+    if not rec or rec.get("missing"):
         return ""
     # Percent-encode both path parts: an uploaded "Deur bel #2.mp3"
     # would otherwise turn into a fragment / broken URL that Sonos
@@ -2410,6 +2713,7 @@ section { scroll-margin-top: 48px; }
 .pill.blk-none { border-style: dashed; color: #909090; }
 .pill.blk-many { border-color: #d08000; background: #fff4e0; color: #7a4a00; }
 .player-card .pc-blocks { margin-top: 4px; font-size: 11px; color: #505050; }
+.snd-lost { color: #c0392b; font-weight: bold; }
 .player-card .pc-blocks > span + span::before { content: " \00b7  "; color: #a0a0a0; }
 .blk-unmatched { margin-top: 8px; color: #7a4a00; }
 .blk-unmatched ul { margin: 4px 0; padding-left: 18px; }
@@ -2686,8 +2990,8 @@ input.num { width: 64px; font-weight: bold; }
 
   <section id="sounds-section">
     <h2>Sounds</h2>
-    <p class="muted">Notification clips (doorbell, alarm, …) the Sonos Player block can play via the <code>PlaySound</code> input. Upload an MP3/WAV/AAC/OGG/FLAC, write the row&apos;s <strong>#</strong> into <code>PlaySound</code> on a Player block — the player snapshots its current state, plays the clip, then restores what was playing (preset, queue position, volume, mute). Library starts empty; the file lives in HomeServer retentive storage.</p>
-    <p class="muted">Upload MP3 (64 kbit/s mono is plenty for speech and alarm tones), not WAV: the whole library is saved again after every change, and while the HomeServer writes it every Sonos block waits. Up to 1 MB per sound, 3 MB together.</p>
+    <p class="muted">Notification clips (doorbell, alarm, …) the Sonos Player block can play via the <code>PlaySound</code> input. Upload an MP3/WAV/AAC/OGG/FLAC, write the row&apos;s <strong>#</strong> into <code>PlaySound</code> on a Player block — the player snapshots its current state, plays the clip, then restores what was playing (preset, queue position, volume, mute).</p>
+    <p class="muted">Upload MP3 (64 kbit/s mono is plenty for speech and alarm tones), up to 1 MB per sound and 3 MB together. The files are kept on the HomeServer&apos;s disk (/tmp), which survives a restart; after a firmware update they may be gone: the list then says so, and the alarm plays the built-in slow whoop until you upload them again. The built-in slow whoop (#900) needs no file.</p>
     <p id="snd-usage" class="muted"></p>
     <div class="tscroll"><table id="sounds">
       <thead><tr>
@@ -3175,18 +3479,28 @@ const ALARM_SELECTS = [['al-sound', 'alarmSoundId', 'None - only stop and mute t
 function renderAlarm() {
   if (!_alarmSounds || !_alarmDefaults) return;
   const opts = _alarmSounds.map(s => '<option value="' + esc(s.id) + '">#' + esc(s.index) + ' ' +
-                                     esc(s.name) + '</option>').join('');
+                                     esc(s.name) + (s.missing ? ' (file lost)' : '') + '</option>').join('');
+  // No whoop as the test message: it must not sound like the alarm.
+  const testOpts = _alarmSounds.filter(s => s.source !== 'builtin').map(s => '<option value="' + esc(s.id) + '">#' +
+                     esc(s.index) + ' ' + esc(s.name) + (s.missing ? ' (file lost)' : '') + '</option>').join('');
+  const gone = k => _alarmDefaults[k] && !_alarmSounds.some(s => s.id === _alarmDefaults[k]);
   for (const [id, key, none] of ALARM_SELECTS) {
     if (_dirty.has(id)) continue;
     const sel = document.getElementById(id);
-    sel.innerHTML = '<option value="">' + esc(none) + '</option>' + opts;
+    // Chosen, but no longer in the library (lost before it was a file).
+    const lostOpt = gone(key) ? '<option value="' + esc(_alarmDefaults[key]) + '">Sound lost at a restart (' +
+      (key === 'testSoundId' ? 'stops and mutes' : 'the built-in slow whoop plays') + ')</option>' : '';
+    sel.innerHTML = '<option value="">' + esc(none) + '</option>' + lostOpt + (key === 'testSoundId' ? testOpts : opts);
     sel.value = _alarmDefaults[key] || '';
   }
   const want = _alarmDefaults.alarmSoundId || '';
   setField('al-vol', _alarmDefaults.alarmVolume || 60);
   if (!ALARM_SELECTS.some(a => _dirty.has(a[0])) && !_dirty.has('al-vol')) {
-    document.getElementById('al-state').textContent = want ? '' :
-      (_alarmSounds.length ? 'No alarm sound chosen.' : 'Upload a sound under Sounds first.');
+    const lost = ALARM_SELECTS.filter(a => a[1] !== 'testSoundId' && (gone(a[1]) ||
+      _alarmSounds.some(s => s.missing && s.id === _alarmDefaults[a[1]])));
+    document.getElementById('al-state').textContent = lost.length
+      ? 'The file of a chosen sound was lost: the built-in slow whoop plays instead until it is uploaded again.'
+      : want ? '' : 'No alarm sound chosen.';
   }
 }
 function fmtSize(n) {
@@ -3208,13 +3522,21 @@ async function refreshSounds() {
   tbody.innerHTML = '';
   for (const s of (r.sounds || [])) {
     const tr = document.createElement('tr');
+    const builtin = s.source === 'builtin';
+    const lock = builtin ? ' disabled' : '';
     tr.innerHTML =
-      '<td><input class="num" type="number" min="1" data-snd-edit="' + esc(s.id) + '" data-field="index" value="' + esc(s.index) + '"></td>' +
-      '<td><input data-snd-edit="' + esc(s.id) + '" data-field="name" value="' + esc(s.name) + '"></td>' +
+      '<td><input class="num" type="number" min="1" data-snd-edit="' + esc(s.id) + '" data-field="index" value="' + esc(s.index) + '"' + lock + '></td>' +
+      '<td><input data-snd-edit="' + esc(s.id) + '" data-field="name" value="' + esc(s.name) + '"' + lock + '></td>' +
       '<td><code>' + esc(s.filename) + '</code></td>' +
-      '<td>' + fmtSize(s.size) + '</td>' +
-      '<td><button class="danger small" title="Remove" data-del-sound="' + esc(s.id) + '" aria-label="Remove">&times;</button></td>';
+      '<td>' + (s.missing ? '<span class="snd-lost" title="The file was lost at a restart. Upload it again under this name: it keeps its number and its place in the Alarm section.">file lost</span>'
+                : builtin ? 'built in' : fmtSize(s.size)) + '</td>' +
+      '<td>' + (builtin ? '' : '<button class="danger small" title="Remove" data-del-sound="' + esc(s.id) + '" aria-label="Remove">&times;</button>') + '</td>';
     tbody.appendChild(tr);
+  }
+  if (r.missing) {
+    usage.textContent = usage.textContent.replace(/\.?$/, '. ') + r.missing + (r.missing === 1 ? ' sound was' : ' sounds were') +
+      ' lost at a restart: upload the file again under the same name.';
+    usage.style.color = '#c0392b';
   }
   if (!(r.sounds || []).length) {
     tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#808080;padding:12px">' +
@@ -4992,9 +5314,15 @@ class LogicModule:
         # What was last written to each store, so _persist only touches
         # flash when the content actually changed.
         self._persisted_core = None
-        self._persisted_sound_sig = None
         self._loaded_core_raw = ""
-        self._sounds_from_store = False
+        # The registry's banks (see STORE_BANKS): the newest complete
+        # save's generation and bank, whether the next save must be
+        # written whatever it holds (an older layout was read), whether
+        # PersistedSounds still holds the sounds of before 1.1.25.
+        self._sb_gen, self._sb_bank, self._sb_force = 0, None, False
+        self._sb_problems = []
+        self._spare_dirty = False
+        self._sound_files_failed = False
         # True while the stores must not be written: during on_init
         # until they have been read (an early discovery or UI request
         # would otherwise overwrite the saved registry with an empty
@@ -5002,7 +5330,6 @@ class LogicModule:
         # something (see _load_persisted).
         self._persist_blocked = False
         self._envelope_corrupt = False
-        self._legacy_to_clear = False
         self._has_error = False
         self._error_code = ""
         # Last on_init / Tick of this block (monotonic); 0 = not started.
@@ -5064,6 +5391,11 @@ class LogicModule:
         finally:
             if not self._envelope_corrupt:
                 self._persist_blocked = False
+        _ensure_builtin_sounds()
+        # The whoop is made in the background, so the first alarm does not
+        # wait for it (about a second of CPU on a HomeServer).
+        threading.Thread(target=self._warm_builtin_sounds, name="sonos-admin-whoop",
+                         daemon=True).start()
         # Cloud settings: a value filled in on the block's inputs wins
         # over the stored one (otherwise changing E6..E8 in the GPA had
         # no effect once anything had been saved); empty inputs leave
@@ -5102,6 +5434,19 @@ class LogicModule:
         self._publish_counters()
         if self._envelope_corrupt:
             self._write_error("PERSIST_CORRUPT")
+        self._check_sounds()
+        if self.debug is not None:
+            try:
+                self.debug.set("Saved state", "save %d in bank %s" % (self._sb_gen, "AB"[self._sb_bank])
+                               if self._sb_bank is not None else "older layout read" if self._sb_force
+                               else "none yet")
+                if self._sb_problems:
+                    self.debug.set("Saved state problems", "; ".join(self._sb_problems)[:300])
+            except Exception:  # noqa: BLE001
+                pass
+        if self._sb_force and not self._persist_blocked:
+            # Read from the layout before 1.1.25: into the banks at once.
+            self._persist()
 
     def on_calc(self, inputs):
         # Allow the integrator to re-tune at runtime; HTTP server stays bound.
@@ -5682,17 +6027,19 @@ class LogicModule:
         simply start empty and the next discovery / UI add re-
         populates them.
         """
-        def _read_str(key):
+        def _read_bytes(key):
             try:
                 v = store[key].value
             except Exception:
-                return ""
+                return b""
             if isinstance(v, bytes):
-                try:
-                    return v.decode("iso-8859-15", errors="replace")
-                except Exception:
-                    return ""
-            return v or ""
+                return v
+            if isinstance(v, str):
+                return v.encode("iso-8859-15", "replace")
+            return b""
+
+        def _read_str(key):
+            return _read_bytes(key).decode("iso-8859-15", errors="replace")
 
         def _safe_json(s, fallback):
             if not s:
@@ -5702,30 +6049,51 @@ class LogicModule:
             except (ValueError, TypeError):
                 return fallback
 
-        # Envelope first. Its presence is the signal that this
-        # installation has been persisted at least once by the new
-        # code; absence (or empty) means fall back to the legacy
-        # six-store layout and migrate on the next write.
-        raw_envelope = _read_str("PersistedRegistry")
         self._loaded_core_raw = ""
-        self._sounds_from_store = False
-        envelope = _safe_json(raw_envelope, None)
-        self._envelope_corrupt = bool(raw_envelope.strip()) and not isinstance(envelope, dict)
+        self._sb_gen, self._sb_bank, self._sb_force = 0, None, False
+        self._spare_dirty = bool(_read_bytes(STORE_SPARE).strip())
+        state, gen, bank, data, problems = sb_load(_read_bytes)
+        self._sb_problems = problems
+        envelope, legacy_sounds = None, None
+        self._envelope_corrupt = False
+        if state == "loaded":
+            text = data.decode("ascii", "replace")
+            envelope = _safe_json(text, None)
+            if isinstance(envelope, dict):
+                self._sb_gen, self._sb_bank = gen, bank
+                self._loaded_core_raw = text
+            else:
+                envelope = None
+                self._envelope_corrupt = True
+        elif state == "damaged":
+            # Pieces of this layout, but neither bank holds a complete save.
+            self._envelope_corrupt = True
+        else:
+            # Before 1.1.25: one JSON envelope in PersistedRegistry (cut to
+            # 10,000 bytes by a restart when it was larger), the sounds in
+            # PersistedSounds. Read once; the first save writes the banks.
+            raw_envelope = _read_str("PersistedRegistry")
+            envelope = _safe_json(raw_envelope, None)
+            if raw_envelope.strip() and not isinstance(envelope, dict):
+                envelope = None
+                self._envelope_corrupt = True
+            legacy_sounds = _safe_json(_read_str(STORE_SPARE), None)
         if self._envelope_corrupt:
-            # Written by this version but unreadable. Do NOT fall back to
-            # the legacy stores: they hold the state from before the
-            # upgrade, and loading them would resurrect removed players
-            # and presets — then the next save would make that final.
-            # Start empty, keep the stored bytes untouched and say so;
-            # the first change the user makes in the UI saves again.
+            # Unreadable. Do NOT fall back to the legacy stores: they hold
+            # the state from before the upgrade, and loading them would
+            # resurrect removed players and presets - then the next save
+            # would make that final. Start empty, keep the stored bytes
+            # untouched and say so; the first change the user makes in
+            # the UI saves again.
             try:
-                self.logger.error("Admin: PersistedRegistry is corrupt; "
-                                  "not loading and not overwriting it")
+                self.logger.error("Admin: the saved registry is damaged (%s); "
+                                  "not loading and not overwriting it",
+                                  "; ".join(problems) or "not readable")
             except Exception:
                 pass
             players_data = stations_data = groups_data = ignored_data = []
             cloud_data = defaults_data = access_data = {}
-            sounds_data = _safe_json(_read_str("PersistedSounds"), [])
+            sounds_meta = []
         elif isinstance(envelope, dict):
             players_data  = envelope.get("players", [])
             stations_data = envelope.get("stations", [])
@@ -5734,33 +6102,21 @@ class LogicModule:
             defaults_data = envelope.get("defaults", {})
             access_data   = envelope.get("access", {})
             ignored_data  = envelope.get("ignored", [])
-            # Sounds live in their own store; an envelope written by the
-            # short-lived build that bundled them is still honoured.
-            self._loaded_core_raw = raw_envelope
-            sounds_data   = _safe_json(_read_str("PersistedSounds"), None)
-            self._sounds_from_store = isinstance(sounds_data, list)
-            if sounds_data is None:
-                sounds_data = envelope.get("sounds", [])
+            sounds_meta   = envelope.get("sounds", [])
+            self._sb_force = state != "loaded"
         else:
-            # Legacy per-store layout. Each store can be out of sync
-            # with the others (that's exactly the bug we're fixing),
-            # but we read them anyway — the first _persist after
-            # on_init re-writes everything into the envelope, so any
-            # inconsistency clears itself within one node-context
-            # cycle.
+            # Legacy per-store layout (before the envelope). Each store can
+            # be out of sync with the others, but the first save writes
+            # everything into the banks.
             players_data  = _safe_json(_read_str("PersistedPlayers"), [])
             stations_data = _safe_json(_read_str("PersistedStations"), [])
             groups_data   = _safe_json(_read_str("PersistedGroups"), [])
             cloud_data    = _safe_json(_read_str("PersistedCloud"), {})
             defaults_data = _safe_json(_read_str("PersistedPlayerDefaults"), {})
-            sounds_data   = _safe_json(_read_str("PersistedSounds"), [])
             access_data   = {}
             ignored_data  = []
-            # Once the envelope is written the legacy stores are dead
-            # data; clear them so a later envelope problem can never
-            # bring this old state back.
-            self._legacy_to_clear = any(
-                _read_str(k).strip() for k in _LEGACY_STORES)
+            sounds_meta   = []
+            self._sb_force = any(_read_str(k).strip() for k in _LEGACY_STORES)
 
         with _registry_lock:
             if isinstance(ignored_data, list):
@@ -5824,36 +6180,62 @@ class LogicModule:
                     v = access_data.get(k)
                     if isinstance(v, str):
                         _web_access[k] = v
-            # Uploaded sounds — the audio bytes ride along as base64 in
-            # the same JSON blob so a HomeServer restart inherits both
-            # the metadata AND the playable data. Built-in sounds are
-            # NOT persisted; they're re-seeded from _BUILTIN_SOUNDS on
-            # every on_init.
-            import base64 as _b64
-            if isinstance(sounds_data, list):
-                for rec in sounds_data:
-                    if not isinstance(rec, dict) or not rec.get("id"):
-                        continue
-                    if rec.get("source") == "builtin":
-                        continue  # defensive — never restore over a builtin
-                    b64 = rec.pop("data_b64", "") or ""
-                    if not b64:
-                        continue
+            # Sounds: the registry holds name, number, size and digest; the
+            # bytes come from the files. Records with the bytes inside
+            # (PersistedSounds before 1.1.25, or an envelope of the build
+            # that bundled them) are moved into files.
+            to_write = []
+            records = list(sounds_meta) if isinstance(sounds_meta, list) else []
+            if isinstance(legacy_sounds, list):
+                records += [r for r in legacy_sounds if isinstance(r, dict) and r.get("data_b64")]
+            for m in records:
+                if not isinstance(m, dict) or not isinstance(m.get("id"), str) or not m.get("id"):
+                    continue
+                if m.get("source") == "builtin" or m["id"] in _sounds:
+                    continue
+                rec = {k: m[k] for k in ("id", "name", "filename", "mime", "source", "num") if k in m}
+                rec["name"] = str(rec.get("name") or rec["id"])
+                b64 = m.get("data_b64") or ""
+                if b64:
                     try:
-                        data = _b64.b64decode(b64)
-                    except Exception:
+                        data = base64.b64decode(b64)
+                    except Exception:  # noqa: BLE001
                         continue
-                    rec["_data"] = data
-                    rec["size"] = len(data)
-                    _sounds[rec["id"]] = rec
+                    if not data:
+                        continue
+                    rec.update(size=len(data), sha256=hashlib.sha256(data).hexdigest(), _data=data)
+                    to_write.append((rec["id"], data))
+                    self._sb_force = True
+                else:
+                    try:
+                        size = int(m.get("size") or 0)
+                    except (TypeError, ValueError):
+                        size = 0
+                    sha = m.get("sha256") if isinstance(m.get("sha256"), str) else ""
+                    data = _read_sound_file(rec["id"], size, sha) if sha else None
+                    rec.update(size=size, sha256=sha, _data=data or b"")
+                    if data is None:
+                        rec["missing"] = True
+                _sounds[rec["id"]] = rec
             # Libraries saved before stable numbers existed get them now,
             # in the alphabetical order they were numbered by until then.
             for reg in (_stations, _groups, _sounds):
                 _assign_nums(reg)
+        # Sounds moved out of the old store into files (once).
+        self._sound_files_failed = False
+        for sid, data in to_write:
+            try:
+                _write_sound_file(sid, data)
+            except OSError as exc:
+                self._sound_files_failed = True
+                try:
+                    self.logger.warning("Admin: could not write sound file %s: %s", sid, exc)
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _persist_snapshot(self):
-        """(core_json, uploaded sounds, sound signature) of the current
-        registries, or None when serialisation failed."""
+        """The registry as the JSON a save writes (sounds without their
+        bytes), or None when serialisation failed."""
         with _registry_lock:
             for reg in (_stations, _groups, _sounds):
                 _assign_nums(reg)
@@ -5870,17 +6252,12 @@ class LogicModule:
                 "defaults": dict(_player_defaults),
                 "access":   dict(_web_access),
                 "ignored":  sorted(_ignored),
+                # Uploaded sounds: what they are, not their bytes (files).
+                "sounds":   [{k: r.get(k) for k in ("id", "name", "filename", "mime",
+                                                    "source", "num", "size", "sha256")}
+                             for r in _sounds.values()
+                             if r.get("source") != "builtin" and not r.get("_writing")],
             }
-            # Uploaded sounds go to their own store: they can be megabytes
-            # of base64, and keeping them out of the envelope means a
-            # sound problem can never block persisting players/presets.
-            # Bytes are immutable, so the refs stay valid outside the lock.
-            uploaded = [
-                (r["id"], r["name"], r.get("filename", ""),
-                 r.get("source", "uploaded"), r.get("mime", "audio/wav"),
-                 r["num"], r.get("_data") or b"")
-                for r in _sounds.values() if r.get("source") != "builtin"
-            ]
             try:
                 core_json = json.dumps(envelope, separators=(",", ":"),
                                        sort_keys=True)
@@ -5893,32 +6270,27 @@ class LogicModule:
                 except Exception:
                     pass
                 return None
-        sound_sig = tuple(sorted((sid, name, fn, src, mime, num, len(data))
-                              for sid, name, fn, src, mime, num, data in uploaded))
-        return core_json, uploaded, sound_sig
+        return core_json
 
     def _seed_persist_cache(self):
-        """Right after loading, the stores already hold what _persist
-        would write: remember that, so the first save after a reboot
-        does not rewrite the envelope and up to ~4 MB of sounds for
-        nothing (flash wear, and a large allocation in node context)."""
-        snap = self._persist_snapshot()
-        if snap is None:
+        """Right after loading, the banks already hold what _persist
+        would write: remember that, so the first save after a reboot does
+        not rewrite the stores for nothing (flash wear). Not after reading
+        an older layout: that is written in the banks at once."""
+        if self._sb_force or not self._loaded_core_raw:
             return
-        core_json, _uploaded, sound_sig = snap
+        core_json = self._persist_snapshot()
+        if core_json is None:
+            return
         # Compare by value: loading normalises some fields (an int
         # expiresAt comes back as 0.0), which changes the text but not
         # what would be stored.
-        same = False
-        if self._loaded_core_raw:
-            try:
-                same = json.loads(core_json) == json.loads(self._loaded_core_raw)
-            except ValueError:
-                same = False
+        try:
+            same = json.loads(core_json) == json.loads(self._loaded_core_raw)
+        except ValueError:
+            same = False
         if same:
             self._persisted_core = core_json
-        if self._sounds_from_store:
-            self._persisted_sound_sig = sound_sig
 
     def _persist(self, user_change=False):
         """Serialize every registry to the single envelope store
@@ -5940,50 +6312,49 @@ class LogicModule:
             self._envelope_corrupt = False
             self._persist_blocked = False
             self._clear_error("PERSIST_CORRUPT")
-        snap = self._persist_snapshot()
-        if snap is None:
+        core_json = self._persist_snapshot()
+        if core_json is None:
             return
-        core_json, uploaded, sound_sig = snap
         failed = ""
         if core_json != self._persisted_core:
+            # Into the bank that does not hold the newest complete save.
+            bank = 1 if self._sb_bank is None else 1 - self._sb_bank
+            gen = self._sb_gen + 1
             try:
-                self.fw.set_store(
-                    "PersistedRegistry",
-                    core_json.encode("iso-8859-15", "replace"),
-                )
-                self._persisted_core = core_json
-            except Exception as exc:  # noqa: BLE001
-                failed = "registry"
+                values = sb_pack(gen, core_json.encode("ascii"))
+            except ValueError as exc:
+                failed = "registry too large: %s" % exc
+                values = None
+            if values is not None:
                 try:
-                    self.logger.warning("Persist set_store failed: %s", exc)
-                except Exception:
-                    pass
-        if self._legacy_to_clear and self._persisted_core is not None:
-            for key in _LEGACY_STORES:
-                try:
-                    self.fw.set_store(key, b"")
-                except Exception:
-                    pass
-            self._legacy_to_clear = False
-        if sound_sig != self._persisted_sound_sig:
-            import base64 as _b64
-            payload = [{
-                "id": sid, "name": name, "filename": fn, "source": src,
-                "size": len(data), "mime": mime, "num": num,
-                "data_b64": _b64.b64encode(data).decode("ascii"),
-            } for sid, name, fn, src, mime, num, data in uploaded]
+                    for sid, value in zip(STORE_BANKS[bank], values):
+                        self.fw.set_store(sid, value)
+                except Exception as exc:  # noqa: BLE001
+                    failed = "registry"
+                    try:
+                        self.logger.warning("Persist set_store failed: %s", exc)
+                    except Exception:
+                        pass
+                else:
+                    self._sb_gen, self._sb_bank = gen, bank
+                    self._persisted_core = core_json
+                    if self.debug is not None:
+                        try:
+                            self.debug.set("Saved state", "save %d in bank %s, %.1f of %.1f KB"
+                                           % (gen, "AB"[bank], sum(len(v) for v in values) / 1024.0,
+                                              SB_CAPACITY / 1024.0))
+                        except Exception:  # noqa: BLE001
+                            pass
+        if not failed and self._spare_dirty and self._persisted_core is not None:
+            # The sounds' store from before 1.1.25: empty it once the banks
+            # hold the registry (its sounds are in files now).
             try:
-                self.fw.set_store(
-                    "PersistedSounds",
-                    json.dumps(payload, separators=(",", ":")).encode("ascii"),
-                )
-                self._persisted_sound_sig = sound_sig
-            except Exception as exc:  # noqa: BLE001
-                failed = failed or "sounds"
-                try:
-                    self.logger.warning("Persist sounds failed: %s", exc)
-                except Exception:
-                    pass
+                self.fw.set_store(STORE_SPARE, b"")
+                self._spare_dirty = False
+            except Exception:  # noqa: BLE001
+                pass
+        if not failed and getattr(self, "_sound_files_failed", False):
+            failed = "sounds"
         # A write that fails (store full, flash error) must not only go
         # to the log: the UI keeps working from memory and everything
         # since the last good write would be gone after a reboot. The
@@ -6007,12 +6378,34 @@ class LogicModule:
         def _do():
             self._publish_counters()
             self._persist(user_change=True)
+            self._check_sounds()
         self.fw.run_in_context(_do, ())
 
     # Which problem LastError shows when several are active: a registry
     # that is not being saved outranks a port or a scan problem.
-    _ERROR_RANK = ("PERSIST_CORRUPT", "PERSIST_FAILED", "DUPLICATE_ADMIN",
+    _ERROR_RANK = ("PERSIST_CORRUPT", "PERSIST_FAILED", "SOUNDS_MISSING", "DUPLICATE_ADMIN",
                    "PORT_BIND_FAILED", "DISCOVERY")
+
+    def _warm_builtin_sounds(self):
+        time.sleep(15)          # after the start, which has more to do
+        try:
+            _builtin_whoop_wav()
+        except Exception:  # noqa: BLE001 — made on first use then
+            pass
+
+    def _check_sounds(self):
+        """SOUNDS_MISSING while a sound's file is gone (node context)."""
+        n = _missing_sound_count()
+        if n:
+            self._write_error("SOUNDS_MISSING: %d sound%s lost at a restart; upload %s again"
+                              % (n, "" if n == 1 else "s", "it" if n == 1 else "them"))
+        else:
+            self._clear_error("SOUNDS_MISSING")
+        if self.debug is not None:
+            try:
+                self.debug.set("Sounds missing", n)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _write_error(self, msg):
         """Node context. Every active problem is kept by its code (the
@@ -6647,8 +7040,15 @@ class LogicModule:
             for kind, key in ALARM_SOUND_KEYS:
                 if key in body:
                     sid = body[key] or ""
-                    if not isinstance(sid, str) or (sid and sid not in _sounds):
+                    # A sound that is gone may stay chosen (saved before it was
+                    # lost: the alarm plays the built-in whoop meanwhile);
+                    # choosing one that is not there is refused.
+                    if not isinstance(sid, str) or (sid and sid not in _sounds
+                                                    and sid != _player_defaults.get(key)):
                         raise ValueError("unknown {} sound (removed?) - reload the page".format(kind))
+                    if kind == "test" and sid == BUILTIN_WHOOP_ID:
+                        # A test message must not sound like the alarm.
+                        raise ValueError("the slow whoop cannot be the test sound")
             if "pollInterval" in body:
                 try:
                     _player_defaults["pollInterval"] = max(10, int(body["pollInterval"] or 0) or 60)
@@ -6690,15 +7090,17 @@ class LogicModule:
     # ----- Sounds library --------------------------------------------------
 
     def api_list_sounds(self):
+        _ensure_builtin_sounds()
         with _registry_lock:
-            sorted_sounds = _by_num(_sounds)
+            sorted_sounds = [r for r in _by_num(_sounds) if not r.get("_writing")]
         out = []
         for rec in sorted_sounds:
             pub = _public_sound(rec)
             pub["index"] = rec["num"]
             out.append(pub)
         return {"ok": True, "sounds": out, "maxBytes": MAX_SOUND_BYTES,
-                "usedBytes": _uploaded_sound_bytes(), "maxTotalBytes": MAX_SOUNDS_TOTAL_BYTES}
+                "usedBytes": _uploaded_sound_bytes(), "maxTotalBytes": MAX_SOUNDS_TOTAL_BYTES,
+                "missing": sum(1 for x in out if x.get("missing"))}
 
     def api_add_sound(self, body):
         """Upload a sound. ``body`` is JSON with:
@@ -6733,34 +7135,55 @@ class LogicModule:
         # The filename ends up in the URL the speaker fetches; keep it
         # to plain characters (the id in the path keeps it unique).
         filename = re.sub(r"[^A-Za-z0-9._ -]", "_", filename)[:80] or "sound"
-        rec = {
-            "id":       "",
-            "name":     name,
-            "filename": filename,
-            "mime":     mime,
-            "source":   "uploaded",
-            "size":     len(data),
-            "_data":    data,
-        }
+        sha = hashlib.sha256(data).hexdigest()
         with _registry_lock:
+            # A sound whose file was lost, uploaded again under its name,
+            # keeps its id and number (and its place in the Alarm section).
+            lost = next((r for r in _sounds.values() if r.get("missing")
+                         and (r.get("name") or "").lower() == name.lower()), None)
             used = _uploaded_sound_bytes()
             if used + len(data) > MAX_SOUNDS_TOTAL_BYTES:
                 raise ValueError(
                     "total uploaded audio would exceed {} bytes; "
                     "remove a sound first".format(MAX_SOUNDS_TOTAL_BYTES)
                 )
-            sid = _new_id("snd_", _sounds)
-            rec["id"] = sid
-            _sounds[sid] = rec
-            _assign_nums(_sounds)
+            sid = lost["id"] if lost else _new_id("snd_", _sounds)
+            if not lost:
+                # Hold the id while the file is written (outside the lock).
+                _sounds[sid] = {"id": sid, "name": name, "filename": filename, "mime": mime,
+                                "source": "uploaded", "size": len(data), "sha256": sha,
+                                "_data": b"", "missing": True, "_writing": True}
+                _assign_nums(_sounds)
+        # The file first, the registry after: a restart in between leaves
+        # at most a file nobody refers to, never a sound without its file.
+        try:
+            _write_sound_file(sid, data)
+        except OSError as exc:
+            with _registry_lock:
+                if not lost and _sounds.get(sid, {}).get("_writing"):
+                    _sounds.pop(sid, None)
+            raise ValueError("the HomeServer did not let the Admin save the file ({})".format(
+                exc.strerror or exc))
+        with _registry_lock:
+            rec = _sounds.get(sid)
+            if rec is None:                     # removed meanwhile
+                _remove_sound_file(sid)
+                raise ValueError("the sound was removed while it was uploading")
+            rec.update(name=name, filename=filename, mime=mime, source="uploaded",
+                       size=len(data), sha256=sha, _data=data)
+            rec.pop("missing", None)
+            rec.pop("_writing", None)
+            pub = _public_sound(rec)
         self._sync_async()
-        return {"ok": True, "sound": _public_sound(rec)}
+        return {"ok": True, "sound": pub}
 
     def api_update_sound(self, sid, body):
         with _registry_lock:
             rec = _sounds.get(sid)
             if rec is None:
                 raise ValueError("unknown sound id")
+            if rec.get("source") == "builtin":
+                raise ValueError("the built-in sound cannot be changed")
             name = None
             if "name" in body:
                 name = (body["name"] or "").strip()
@@ -6775,6 +7198,8 @@ class LogicModule:
 
     def api_remove_sound(self, sid):
         with _registry_lock:
+            if (_sounds.get(sid) or {}).get("source") == "builtin":
+                raise ValueError("the built-in sound cannot be removed")
             removed = _sounds.pop(sid, None)
             for _kind, key in ALARM_SOUND_KEYS:
                 if removed is not None and _player_defaults.get(key) == sid:
@@ -6784,6 +7209,7 @@ class LogicModule:
                     _player_defaults[key] = ""
         if removed is None:
             raise ValueError("unknown sound id")
+        _remove_sound_file(sid)
         self._sync_async()
         return {"ok": True}
 
