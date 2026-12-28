@@ -126,7 +126,7 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
   seconds. At 0 volume, mute and source go back as they were, without
   playing. `AlarmActive` confirms it per room. `AlarmDrill` and
   `AlarmTest` do the same with a drill or test sound; the alarm always
-  wins. Ready-made spoken versions, Dutch or Dutch then English, are in
+  wins. After a test message alone the music goes on where it was. Ready-made spoken versions, Dutch or Dutch then English, are in
   `sounds/`. An extra on
   top of a certified evacuation system (NEN 2575 / EN 54), not a
   replacement.
@@ -189,7 +189,7 @@ firmware **4.13+** (HSL3 / Python 3.9 logic-module SDK).
 │   ├── test-message-nl.mp3              gong + "dit is een test"
 │   └── *-nl-en.mp3                      the same three, Dutch then English
 ├── tests/
-│   └── test_logic_modules.py    443 unit tests with a stubbed framework
+│   └── test_logic_modules.py    450 unit tests with a stubbed framework
 └── dist/
     ├── 22000_sonos_player.hslz  deployable archive (committed)
     ├── 22001_sonos_admin.hslz
@@ -241,7 +241,7 @@ on a machine that has the SDK.
 python3 tests/test_logic_modules.py
 ```
 
-443 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
+450 tests covering: pure helpers (SOAP fault extraction, NOTIFY parsing,
 URI normalisation, play-mode composition, transport-actions parsing,
 iso-8859-15 encoding), the
 `LogicModule` IO contract (string outputs are bytes, numeric outputs

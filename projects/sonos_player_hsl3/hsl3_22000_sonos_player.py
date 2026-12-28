@@ -737,6 +737,10 @@ ALARM_META_MAX = 8000          # metadata kept to put the old source back
 # over a drill, a drill over a test message.
 ALARM_INPUTS = ((1, "Alarm", "alarm"), (2, "AlarmDrill", "drill"), (3, "AlarmTest", "test"))
 ALARM_KINDS = dict((mode, kind) for mode, _key, kind in ALARM_INPUTS)
+# After an episode with only test messages the music that was playing
+# continues; after an alarm or a drill (also one during a test) the
+# speaker stays silent.
+ALARM_RESUME_MODE = 3
 # Commands the block ignores while the alarm is on.
 _ALARM_LOCKED_INPUTS = (
     "Play", "Pause", "PlayPause", "Stop", "Next", "Prev", "NextPrev",
@@ -1781,10 +1785,14 @@ class LogicModule:
         # that wins (0 = none, see ALARM_INPUTS) and _alarm_on whether
         # there is one; _alarm_gen changes with every switch so a check
         # that began before it knows it is out of date. _alarm_restore is
-        # the speaker's state from before (volume, mute, source), also in
-        # the PersistedAlarm store, until it has been put back.
+        # the speaker's state from before (volume, mute, source, playing,
+        # track and position), also in the PersistedAlarm store, until it
+        # has been put back. _alarm_worst is the most important mode since
+        # that state was kept (lowest number; 0 = none): only after test
+        # messages alone does the music continue (ALARM_RESUME_MODE).
         self._alarm_flags = dict((mode, False) for mode in ALARM_KINDS)
         self._alarm_mode = 0
+        self._alarm_worst = 0
         self._alarm_on = False
         self._alarm_gen = 0
         self._alarm_restore = None
@@ -3488,6 +3496,11 @@ class LogicModule:
         self._alarm_restore_tries = 0
         self._set_out("AlarmActive", 0)
         if on:
+            worst = min(self._alarm_worst or want, want)
+            if worst != self._alarm_worst:
+                self._alarm_worst = worst
+                if self._alarm_restore is not None:
+                    self._persist_alarm()   # a restart must not resume after an alarm
             # Nothing under way may land on top of the alarm: commands
             # still queued, a preset half-way, a sound clip whose restore
             # would put the music back.
@@ -3520,6 +3533,7 @@ class LogicModule:
             self._persist_alarm()
             if not self._alarm_on:
                 self._debug_alarm("off")
+        self._alarm_worst = self._alarm_mode
         if self._alarm_on:
             self._alarm_gen += 1
             self._alarm_note = ""
@@ -3591,6 +3605,7 @@ class LogicModule:
                 # A day without an answer: the speaker is gone or was
                 # replaced. Stop trying (and stop writing the store).
                 self._alarm_restore = None
+                self._alarm_worst = 0
                 self._persist_alarm()
                 self._debug_alarm("off (volume not restored)")
                 self._write_error("ALARM_RESTORE_FAILED")
@@ -3648,9 +3663,18 @@ class LogicModule:
         if self._alarm_restore is None:
             # What to put back afterwards: read before anything changes.
             meta = unescape_xml(extract_response_field(body, "CurrentURIMetaData") or "") if ok else ""
+            ok_t, body_t, _e = self._soap("AVTransport", "GetTransportInfo", ENV_GET_TRANSPORT)
+            was = (extract_response_field(body_t, "CurrentTransportState") or "") if ok_t else ""
+            ok_p, body_p, _e = self._soap("AVTransport", "GetPositionInfo", ENV_GET_POSITION)
+            try:
+                track = int(extract_response_field(body_p, "Track") or 0) if ok_p else 0
+            except ValueError:
+                track = 0
+            rel = (extract_response_field(body_p, "RelTime") or "") if ok_p else ""
             self.fw.run_in_context(self._alarm_keep_restore, ({
                 "spec": self._host_spec, "volume": vol, "mute": mute,
                 "uri": uri[:2048], "meta": meta if len(meta) <= ALARM_META_MAX else "",
+                "state": was[:32], "track": max(0, track), "rel": rel[:16],
             },))
         if not current():
             return
@@ -3783,13 +3807,22 @@ class LogicModule:
         def current():
             return gen == self._alarm_gen and not self._alarm_on
 
+        # Only test messages since the state was kept: the music goes on.
+        resume = self._alarm_worst == ALARM_RESUME_MODE
         ok, body, err = self._soap("AVTransport", "GetMediaInfo", ENV_GET_MEDIA)
         if not ok and err in self._ALARM_DOWN:
             return
         uri = unescape_xml(extract_response_field(body, "CurrentURI") or "") if ok else ""
+        playable = False
+        if resume:
+            if not current():
+                return
+            done, playable = self._alarm_resume_source(snap, uri, ok)
+            if not done:
+                return
         # Source not known (the speaker answered with an error): it may
         # be the alarm sound, so it is stopped all the same.
-        if (_is_admin_sound_uri(uri) or not ok) and current():
+        elif (_is_admin_sound_uri(uri) or not ok) and current():
             # The alarm sound is the source: stop it, and give the
             # speaker its old source back without playing it (or its own,
             # maybe empty, queue): Play pressed on the speaker later must
@@ -3827,14 +3860,76 @@ class LogicModule:
                 return
             if ok:
                 self.fw.run_in_context(self._mark_mute, (m,))
+        if playable and current() and snap.get("state") in ("PLAYING", "TRANSITIONING"):
+            # Last, at the old volume: play what was playing.
+            ok, _b, err = self._soap("AVTransport", "Play", ENV_PLAY)
+            if not ok and err in self._ALARM_DOWN:
+                return
+            if ok:
+                self.fw.run_in_context(self._mark_state, ("TRANSITIONING",))
         if current():
             self.fw.run_in_context(self._alarm_restored, (gen,))
+
+    def _alarm_resume_source(self, snap, uri, uri_known):
+        """After test messages (worker thread): the source from before
+        back, with the track and position in a queue; a group member
+        back into its group. Not played yet: that comes after volume and
+        mute. (done, playable): done False when the speaker did not
+        answer (try again later), playable when Play may follow."""
+        back = snap.get("uri") or ""
+        if _is_admin_sound_uri(back):
+            back = ""           # a clip (doorbell) was playing: not again
+        if back and uri_known and uri == back:
+            # Still its source (a test without a sound: only stopped).
+            if _is_group_join_uri(back):
+                return True, False
+            self._alarm_seek_back(snap, back)
+            return True, True
+        if not back:
+            if _is_admin_sound_uri(uri) or not uri_known:
+                ok, _b, err = self._soap("AVTransport", "Stop", ENV_STOP)
+                if not ok and err in self._ALARM_DOWN:
+                    return False, False
+                self.fw.run_in_context(self._mark_state, ("STOPPED",))
+            return True, False
+        env = (ENV_SET_URI.replace("{uri}", _xml_escape(back))
+               .replace("{meta}", _xml_escape(snap.get("meta") or "")))
+        ok, _b, err = self._soap("AVTransport", "SetAVTransportURI", env)
+        if not ok:
+            if err in self._ALARM_DOWN:
+                return False, False
+            # Refused (the group's coordinator is gone, a service logged
+            # out): the speaker's own queue, so no test sound stays on.
+            uuid = self._resolve_uuid()
+            if uuid:
+                env = (ENV_SET_URI.replace("{uri}", _xml_escape("x-rincon-queue:{}#0".format(uuid)))
+                       .replace("{meta}", ""))
+                self._soap("AVTransport", "SetAVTransportURI", env)
+            self.fw.run_in_context(self._mark_state, ("STOPPED",))
+            return True, False
+        if _is_group_join_uri(back):
+            return True, False      # back in the group: it plays what the group plays
+        self._alarm_seek_back(snap, back)
+        self.fw.run_in_context(self._mark_state, ("STOPPED",))
+        return True, True
+
+    def _alarm_seek_back(self, snap, back):
+        """The track and position from before, in a queue (worker)."""
+        if not back.startswith("x-rincon-queue:"):
+            return              # radio, TV, line-in: nothing to seek
+        track = snap.get("track") or 0
+        if track > 1:
+            self._soap("AVTransport", "Seek", ENV_SEEK_TRACK_NR.format(track=track))
+        rel = snap.get("rel") or ""
+        if rel and rel not in ("0:00:00", "NOT_IMPLEMENTED"):
+            self._soap("AVTransport", "Seek", ENV_SEEK_REL_TIME.format(pos=rel))
 
     def _alarm_restored(self, gen):
         if gen != self._alarm_gen or self._alarm_on:
             return          # on again meanwhile: keep the state from before
         self._alarm_restore = None
         self._alarm_restore_tries = 0
+        self._alarm_worst = 0
         self._persist_alarm()
         self._debug_alarm("off")
 
@@ -3843,7 +3938,8 @@ class LogicModule:
         is none (node context). JSON escapes everything to ASCII."""
         try:
             payload = ("" if self._alarm_restore is None else
-                       json.dumps(self._alarm_restore, separators=(",", ":")))
+                       json.dumps(dict(self._alarm_restore, worst=self._alarm_worst),
+                                  separators=(",", ":")))
             self.fw.set_store("PersistedAlarm", payload.encode("ascii", "replace"))
         except Exception:  # noqa: BLE001 — best effort, like the preset store
             pass
@@ -3873,13 +3969,24 @@ class LogicModule:
                 return None
         mute = data.get("mute")
         uri, meta = data.get("uri"), data.get("meta")
+        state, rel = data.get("state"), data.get("rel")
+        try:
+            track = max(0, min(100000, int(data.get("track") or 0)))
+        except (TypeError, ValueError, OverflowError):
+            track = 0
         self._alarm_restore = {
             "spec": self._host_spec,
             "volume": level(data.get("volume")),
             "mute": mute if isinstance(mute, bool) else None,
             "uri": uri[:2048] if isinstance(uri, str) else "",
             "meta": meta[:ALARM_META_MAX] if isinstance(meta, str) else "",
+            "state": state[:32] if isinstance(state, str) else "",
+            "track": track,
+            "rel": rel[:16] if isinstance(rel, str) else "",
         }
+        # Kept by an older version (no "worst"): as after an alarm, silent.
+        worst = data.get("worst")
+        self._alarm_worst = worst if worst in ALARM_KINDS else min(ALARM_KINDS)
 
     def _alarm_label(self):
         """"on" for the alarm, "drill" or "test" for the others."""

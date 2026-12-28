@@ -570,7 +570,14 @@ interface) and tell the people in the building first.
 - [ ] Drill sound and test sound chosen, `AlarmTest` = 1: gong and
       test message everywhere, no whoop. Then `Alarm` = 1 as well: the
       alarm sound within a second or two. `Alarm` = 0: back to the test
-      message. `AlarmTest` = 0: everything as before the test.
+      message. `AlarmTest` = 0: volume and mute as before the test,
+      silent (an alarm came in between).
+- [ ] Music playing (a playlist half-way a track, a radio station, two
+      rooms grouped), `AlarmTest` = 1, then 0 with no alarm or drill in
+      between: within a second or two the playlist goes on at the same
+      track and about the same position, the radio plays, the group is
+      back, at the old volume (never a moment at the alarm volume). A
+      room that was paused stays paused.
 - [ ] `AlarmDrill` = 1 with no drill sound chosen: the alarm sound.
 - [ ] Every speaker model in the building plays the MP3 alarm sounds
       (64 kbit/s mono, 44.1 kHz), and the loop has no extra gap.

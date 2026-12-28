@@ -677,6 +677,19 @@ Wi-Fi and can be switched off. The help and the Admin page say so.
   state from before the first, so a test that becomes an alarm and ends
   still puts the music back. `AlarmActive` does not say which one
   sounds: the inputs do.
+- **After a test the music goes on.** A test message is part of normal
+  use (an installation being tested), not an evacuation: when only test
+  messages sounded since the state was kept (`_alarm_worst` is
+  `ALARM_RESUME_MODE`, stored with that state so a restart keeps it),
+  the speaker gets its source back, a queue its track and position
+  (kept with `GetTransportInfo` / `GetPositionInfo` at the first check,
+  before anything changes), a group member its group, and plays again
+  if it was playing: Play only after volume and mute are back, so it
+  never sounds for a moment at the alarm volume. A clip that was
+  playing (a doorbell) is not played again. After an alarm or a drill,
+  also one that came during a test, the speaker stays silent as
+  before: the building is being evacuated. A state kept by an older
+  version has no record of what sounded and counts as an alarm.
 - **Spoken messages.** `make_slow_whoop.py --speech` puts a spoken
   message after three whoops, in one file the Player repeats (whoops,
   0.6 s, the words, 1 s). The words are levelled like a public address

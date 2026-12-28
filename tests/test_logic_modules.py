@@ -9181,6 +9181,7 @@ class _FakeSpeaker:
                  state="PLAYING", unescape=None):
         self.volume, self.mute, self.uri, self.meta = volume, mute, uri, meta
         self.state = state
+        self.track, self.rel = 1, "0:00:00"     # queue position
         self.limit = 100        # volume limit set in the Sonos app
         self.loads = True       # Play gets the clip going
         self.down = False
@@ -9207,16 +9208,28 @@ class _FakeSpeaker:
                           "</CurrentURIMetaData>" % (_xesc(self.uri), _xesc(self.meta))), ""
         if action == "GetTransportInfo":
             return True, "<CurrentTransportState>%s</CurrentTransportState>" % self.state, ""
+        if action == "GetPositionInfo":
+            return True, "<Track>%d</Track><RelTime>%s</RelTime>" % (self.track, self.rel), ""
+        if action == "Seek":
+            if field("Unit") == "TRACK_NR":
+                self.track, self.rel = int(field("Target")), "0:00:00"
+            elif not self.uri.startswith("x-rincon-queue:"):
+                return False, "", "UPNP_ERROR_711"     # a stream cannot seek
+            else:
+                self.rel = field("Target")
+            return True, "", ""
         if action == "BecomeCoordinatorOfStandaloneGroup":
             if self.uri.startswith("x-rincon:"):
                 self.uri, self.meta, self.state = "x-rincon-queue:RINCON_AL1#0", "", "STOPPED"
         elif action == "SetAVTransportURI":
             self.uri, self.meta = field("CurrentURI"), field("CurrentURIMetaData")
             self.state = "STOPPED"
+            self.track, self.rel = 1, "0:00:00"
         elif action == "Play":
             self.state = "PLAYING" if self.loads else "STOPPED"
         elif action == "Stop":
             self.state = "STOPPED"
+            self.rel = "0:00:00"
         elif action == "SetVolume":
             self.volume = min(self.limit, int(field("DesiredVolume")))
         elif action == "SetMute":
@@ -9692,6 +9705,134 @@ class TestAlarm(unittest.TestCase):
         self.assertEqual(fw.outputs["LastError"], b"ALARM_NO_SOUND")
         lm._alarm_input(0, 3)
         self.assertEqual(sp.mute, False)
+
+    # --- after a test message the music goes on --------------------------
+
+    QUEUE = "x-rincon-queue:RINCON_AL1#0"
+
+    def _playing_queue(self, **kw):
+        sp = _FakeSpeaker(volume=20, mute=False, uri=self.QUEUE, meta="", state="PLAYING", **kw)
+        sp.track, sp.rel = 4, "0:01:23"
+        return sp
+
+    def test_after_a_test_message_the_music_goes_on(self):
+        self._drill_and_test_sounds()
+        fw, lm, sp = self._block(self._playing_queue())
+        lm._alarm_input(1, 3)
+        self.assertEqual(self._path(sp.uri), self.TEST)
+        self.assertEqual(json.loads(fw.stores["PersistedAlarm"].decode())["worst"], 3)
+        snap = lm._alarm_restore
+        self.assertEqual((snap["state"], snap["track"], snap["rel"]), ("PLAYING", 4, "0:01:23"))
+        lm._alarm_kick()
+        sp.calls.clear()
+        lm._alarm_input(0, 3)
+        self.assertEqual((sp.uri, sp.track, sp.rel, sp.state), (self.QUEUE, 4, "0:01:23", "PLAYING"))
+        self.assertEqual((sp.volume, sp.mute), (20, False))
+        changes = sp.changes()
+        self.assertEqual(changes[0], "SetAVTransportURI")
+        # Play comes last, after the volume is back: no burst at 60.
+        self.assertEqual(changes[-1], "Play")
+        self.assertLess(changes.index("SetVolume"), changes.index("Play"))
+        self.assertIsNone(lm._alarm_restore)
+        self.assertEqual(lm._alarm_worst, 0)
+        self.assertEqual(fw.stores["PersistedAlarm"], b"")
+        self.assertEqual(fw._debug.fields["Alarm"], "off")
+
+    def test_radio_goes_on_and_a_paused_speaker_stays_paused(self):
+        self._drill_and_test_sounds()
+        fw, lm, sp = self._block(_FakeSpeaker(volume=20, mute=False, state="PLAYING"))
+        lm._alarm_input(1, 3)
+        lm._alarm_input(0, 3)
+        self.assertEqual((sp.uri, sp.meta, sp.state), (_FakeSpeaker.RADIO, _FakeSpeaker.RADIO_META, "PLAYING"))
+        self.assertNotIn("Seek", sp.actions())            # nothing to seek in a stream
+        for state in ("PAUSED_PLAYBACK", "STOPPED"):
+            with self.subTest(state):
+                fw, lm, sp = self._block(self._playing_queue())
+                sp.state = state
+                lm._alarm_input(1, 3)
+                lm._alarm_input(0, 3)
+                self.assertEqual((sp.uri, sp.track, sp.state), (self.QUEUE, 4, "STOPPED"))
+                self.assertNotIn("Play", sp.changes()[-1:])
+
+    def test_after_an_alarm_or_drill_the_speakers_stay_silent(self):
+        """Also an alarm or a drill that came during the test: afterwards
+        the building is being evacuated, no music."""
+        self._drill_and_test_sounds()
+        for steps in (((1, 1), (0, 1)), ((1, 2), (0, 2)), ((1, 3), (1, 1), (0, 1), (0, 3)),
+                      ((1, 3), (1, 2), (0, 2), (0, 3))):
+            with self.subTest(steps):
+                fw, lm, sp = self._block(self._playing_queue())
+                for value, mode in steps:
+                    lm._alarm_input(value, mode)
+                self.assertFalse(lm._alarm_on)
+                self.assertEqual((sp.uri, sp.state, sp.volume), (self.QUEUE, "STOPPED", 20))
+                self.assertIsNone(lm._alarm_restore)
+                self.assertEqual(lm._alarm_worst, 0)
+        # The next test after that resumes again.
+        lm._alarm_input(1, 3)
+        sp.state = "PLAYING"
+        lm._alarm_restore["state"] = "PLAYING"
+        lm._alarm_input(0, 3)
+        self.assertEqual(sp.state, "PLAYING")
+
+    def test_a_group_member_goes_back_into_its_group_after_a_test(self):
+        self._drill_and_test_sounds()
+        fw, lm, sp = self._block(_FakeSpeaker(uri="x-rincon:RINCON_MASTER", meta="", state="PLAYING"))
+        lm._alarm_input(1, 3)
+        self.assertEqual(self._path(sp.uri), self.TEST)
+        lm._alarm_input(0, 3)
+        self.assertEqual(sp.uri, "x-rincon:RINCON_MASTER")
+        self.assertNotIn("Play", sp.changes()[-3:])     # it plays what its group plays
+        # The group's coordinator gone: its own queue, silent.
+        fw, lm, sp = self._block(_FakeSpeaker(uri="x-rincon:RINCON_GONE", meta="", state="PLAYING"))
+        lm._alarm_input(1, 3)
+        sp.fail.add("SetAVTransportURI")
+        lm._alarm_input(0, 3)
+        self.assertNotIn("Play", sp.actions()[-3:])
+        self.assertIsNone(lm._alarm_restore)
+
+    def test_a_test_without_a_sound_plays_on_where_it_was(self):
+        self._drill_and_test_sounds(test=False)
+        fw, lm, sp = self._block(self._playing_queue())
+        lm._alarm_input(1, 3)
+        self.assertEqual((sp.state, sp.mute, sp.uri), ("STOPPED", True, self.QUEUE))
+        sp.calls.clear()
+        lm._alarm_input(0, 3)
+        self.assertNotIn("SetAVTransportURI", sp.actions())
+        self.assertEqual((sp.state, sp.mute, sp.track, sp.rel), ("PLAYING", False, 4, "0:01:23"))
+        changes = sp.changes()
+        self.assertLess(changes.index("SetMute"), changes.index("Play"))
+
+    def test_a_doorbell_clip_before_the_test_does_not_play_again(self):
+        self._drill_and_test_sounds()
+        bell = "http://10.0.0.5:8080/sounds/snd_b/bell.mp3"
+        fw, lm, sp = self._block(_FakeSpeaker(uri=bell, meta="", state="PLAYING"))
+        lm._alarm_input(1, 3)
+        lm._alarm_input(0, 3)
+        self.assertEqual(sp.state, "STOPPED")
+        self.assertNotIn("Play", sp.actions()[-2:])
+
+    def test_a_restart_remembers_whether_it_was_only_a_test(self):
+        self._drill_and_test_sounds()
+        fw, lm, sp = self._block(self._playing_queue())
+        lm._alarm_input(1, 3)
+        stored = fw.stores["PersistedAlarm"]
+        fw2, lm2 = self._restarted(stored, 0, sp)       # the test ended while the HS was down
+        self.assertEqual((sp.uri, sp.track, sp.state, sp.volume), (self.QUEUE, 4, "PLAYING", 20))
+        # An alarm on top of the test, then a restart: silent.
+        fw, lm, sp = self._block(self._playing_queue())
+        lm._alarm_input(1, 3)
+        lm._alarm_input(1, 1)
+        stored = fw.stores["PersistedAlarm"]
+        self.assertEqual(json.loads(stored.decode())["worst"], 1)
+        fw2, lm2 = self._restarted(stored, 0, sp)
+        self.assertEqual((sp.uri, sp.state), (self.QUEUE, "STOPPED"))
+        # Kept by an older version (no "worst"): silent too.
+        old = json.loads(stored.decode())
+        del old["worst"]
+        sp = self._playing_queue()
+        fw2, lm2 = self._restarted(json.dumps(old).encode(), 0, sp)
+        self.assertNotIn("Play", sp.actions())
 
     def test_drill_and_test_inputs_on_the_block(self):
         self._drill_and_test_sounds()
